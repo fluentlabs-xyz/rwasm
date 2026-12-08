@@ -1373,10 +1373,17 @@ impl InstructionTranslator {
             // runtime, after the drop/keep shuffle has already run
             drop_keep.keep += 1;
             builder.bump_fuel_consumption(|| FuelCosts::CALL)?;
+            // The func index is still on the runtime stack while the shuffle runs, so the
+            // shuffle's temporary sits one slot above the emulated height. Put the index back for
+            // the duration of the shuffle: otherwise `StackCheck` reserves one slot too few, and
+            // the VM traps `StackOverflow` as soon as that push crosses the value stack's current
+            // allocation, on a call the Wasmtime backend executes.
+            builder.stack_height.push1();
             drop_keep.translate_drop_keep(
                 &mut builder.alloc.instruction_set,
                 &mut builder.stack_height,
             );
+            builder.stack_height.pop1();
             let signature_idx = builder
                 .alloc
                 .func_type_registry

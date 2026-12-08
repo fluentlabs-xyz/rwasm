@@ -7,6 +7,18 @@ minor version moves only when the instruction set changes (a module compiled by 
 not run on an older VM), the patch version for everything else. The rule and the release procedure
 are in `.claude/skills/bump-version/SKILL.md`.
 
+## [Unreleased]
+
+### Fixed
+- `return_call_indirect` reserved one value-stack slot too few. The compiler dropped the function
+  index from its emulated stack height before shuffling the callee's arguments down over the
+  caller's frame, while the index is still on the runtime stack during that shuffle, so the
+  shuffle's temporary was not counted and `StackCheck` came out one short. The push then landed
+  outside the reserved window, and the rwasm VM trapped `StackOverflow` as soon as it crossed the
+  value stack's current allocation: a recursion through an indirect tail call failed from a depth
+  of 27 on, while the Wasmtime backend ran it. The `StackCheck` immediate of a function whose peak
+  is that shuffle grows by one; no other emitted byte changes. `return_call` was not affected.
+
 ## [0.7.3] - 2026-11-24
 
 No new opcodes, no change to the emitted bytes or the fuel schedule. The new `memory-pool` feature
