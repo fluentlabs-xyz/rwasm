@@ -1347,6 +1347,72 @@ mod tests {
         );
     }
 
+    /// `return_call_indirect` shuffles its arguments down over the caller's frame while the
+    /// function index is still on the stack, so the shuffle's temporary sits one slot above the
+    /// Wasm operand peak. `StackCheck` has to reserve that slot. When it did not, the push landed
+    /// outside the reserved window, and the VM trapped `StackOverflow` as soon as it crossed the
+    /// value stack's current allocation (first at a recursion depth of 27), on a module the
+    /// Wasmtime backend executes.
+    #[test]
+    fn return_call_indirect_reserves_its_shuffle_temporary() {
+        use crate::Value;
+        // `$a` calls `$b`, which tail-calls `$a` through the table: one call frame per round
+        let module = |depth: u32| {
+            wat::parse_str(format!(
+                r#"(module
+                    (type $t (func (param i32) (result i32)))
+                    (table 1 funcref)
+                    (elem (i32.const 0) $a)
+                    (func $a (type $t)
+                      (if (result i32) (i32.eqz (local.get 0))
+                        (then (i32.const 7))
+                        (else (call $b (i32.sub (local.get 0) (i32.const 1))))))
+                    (func $b (type $t)
+                      (return_call_indirect (type $t) (local.get 0) (i32.const 0)))
+                    (func (export "main") (result i32) (call $a (i32.const {depth}))))"#
+            ))
+            .unwrap()
+        };
+        let config = || CompilationConfig::default().with_entrypoint_name("main".into());
+
+        // `$b` holds its argument and the function index, plus the temporary of the shuffle
+        let compiled = RwasmModule::compile(config(), &module(1)).unwrap().0;
+        let tail_call = compiled
+            .code_section
+            .iter()
+            .position(|op| matches!(op, Opcode::ReturnCallIndirect(_)))
+            .expect("`$b` ends in a `ReturnCallIndirect`");
+        let stack_check = compiled.code_section[..tail_call]
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Opcode::StackCheck(height) => Some(*height),
+                _ => None,
+            })
+            .expect("`$b` carries a StackCheck");
+        assert_eq!(
+            stack_check, 3,
+            "the frame must cover the shuffle's temporary above the function index"
+        );
+
+        // the recursion returns at every depth, on both sides of the first reallocation
+        let depths = [1, 26, 27, 28, 100, 500];
+        let outcomes: Vec<_> = depths
+            .into_iter()
+            .map(|depth| {
+                let mut result = [Value::I32(0)];
+                let outcome =
+                    run_on_the_vm(&module(depth), config(), &mut result).map(|_| result[0].clone());
+                (depth, outcome)
+            })
+            .collect();
+        let expected: Vec<_> = depths
+            .into_iter()
+            .map(|depth| (depth, Ok(Value::I32(7))))
+            .collect();
+        assert_eq!(outcomes, expected);
+    }
+
     /// `return_call` to an import the linker replaces with an intrinsic must still leave the
     /// function through a `Return`: the intrinsic body is spliced in place of the call, and the
     /// translator treats the rest of the body as unreachable, so nothing else emits one. Without
