@@ -4,12 +4,17 @@ use crate::{
     v2::{
         module::{Body, Parts, Signature},
         testgen::{corpus, generate},
-        ValueType,
+        Function, ValueType,
     },
     CompilationConfig, ImportLinker, StrategyDefinition, StrategyExecutor, Value,
     N_DEFAULT_MAX_MEMORY_PAGES,
 };
-use alloc::{string::String, sync::Arc};
+use alloc::{
+    borrow::ToOwned,
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    sync::Arc,
+};
 
 /// The results of `main`, or its trap, and the memory it left.
 type Outcome = (Result<Vec<i32>, TrapCode>, Vec<u8>);
@@ -125,6 +130,63 @@ fn generated_programs_run_as_on_v1() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// The fixed sample reaches every instruction family, back edges and early returns, and holds
+/// runs that return as well as runs that end in each trap, except the two rare ones: the overflow
+/// of a division and of the call depth.
+#[test]
+fn generated_programs_reach_every_instruction_family_and_trap() {
+    let mut families = BTreeSet::new();
+    let mut shapes = BTreeSet::new();
+    let mut traps = BTreeMap::new();
+    let mut runs = 0;
+    for seed in 0..300 {
+        let program = generate(seed);
+        let module = compile(&program.wasm);
+        for code in module.functions().iter().map(Function::code) {
+            for (pc, instruction) in code.iter().enumerate() {
+                let family = format!("{:?}", instruction.family());
+                families.insert(family.split(' ').next().unwrap().to_owned());
+                if instruction.target().is_some_and(|to| to as usize <= pc) {
+                    shapes.insert("back edge");
+                }
+                if matches!(instruction, Instruction::Return { .. }) && pc + 1 < code.len() {
+                    shapes.insert("early return");
+                }
+            }
+        }
+        let mut instance = Instance::new(&module);
+        for input in &program.inputs {
+            runs += 1;
+            if let Err(code) = run_v2(&mut instance, input) {
+                *traps.entry(code as u8).or_insert(0) += 1;
+            }
+        }
+    }
+    let expected =
+        "Binary Binary64 Br BrCmp BrEqz BrNez BrTable Call CallIndirect Const GlobalGet \
+        GlobalSet Load MemoryCopy MemoryGrow MemorySize Move Move64 Offset Return Select Select64 \
+        Store Trap Unary Unary64";
+    assert_eq!(
+        families.into_iter().collect::<Vec<_>>(),
+        expected.split(' ').collect::<Vec<_>>()
+    );
+    assert_eq!(shapes.len(), 2, "{shapes:?}");
+    assert_eq!(
+        traps.keys().copied().collect::<Vec<_>>(),
+        [
+            TrapCode::UnreachableCodeReached,
+            TrapCode::MemoryOutOfBounds,
+            TrapCode::TableOutOfBounds,
+            TrapCode::IndirectCallToNull,
+            TrapCode::IntegerDivisionByZero,
+            TrapCode::BadSignature,
+        ]
+        .map(|code| code as u8)
+    );
+    let trapped: i32 = traps.values().sum();
+    assert!(trapped < runs / 2, "{trapped} of {runs} runs trapped");
 }
 
 fn compile(wasm: &[u8]) -> Module {

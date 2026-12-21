@@ -1,7 +1,11 @@
 //! The hand corpus: programs that each reach one translation rule or operator edge, with the
 //! inputs to run them on. Every program exports `main`.
 
-use super::{BINARY, UNARY};
+mod calls;
+mod memory;
+mod wide;
+
+use super::{ARITHMETIC, BINARY, UNARY};
 use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 
 /// Fibonacci: `main(n)` is the `n`-th Fibonacci number, wrapping.
@@ -625,7 +629,7 @@ fn fused_comparisons() -> Vec<Case> {
         .iter()
         .flat_map(|&a| edges.iter().map(move |&b| vec![a, b]))
         .collect();
-    BINARY[15..]
+    BINARY[ARITHMETIC..]
         .iter()
         .flat_map(|op| ["local.get 1", "i32.const 5"].map(|rhs| (op, rhs)))
         .map(|(op, rhs)| Case {
@@ -647,5 +651,8 @@ pub fn cases() -> Vec<Case> {
     cases.extend(control());
     cases.extend(carries());
     cases.extend(fused_comparisons());
+    cases.extend(wide::cases());
+    cases.extend(memory::cases());
+    cases.extend(calls::cases());
     cases
 }
