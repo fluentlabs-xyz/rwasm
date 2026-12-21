@@ -1,0 +1,136 @@
+use crate::TrapCode;
+use alloc::string::String;
+use core::fmt::{self, Formatter};
+use wasmparser::BinaryReaderError;
+
+/// Everything that can fail in [`crate::v2`]: compiling, decoding, the module check and
+/// execution.
+#[derive(Debug)]
+pub enum Error {
+    /// The Wasm binary is malformed or invalid.
+    Wasm(BinaryReaderError),
+    /// The module uses a Wasm feature outside the v2 subset; the string names it.
+    Unsupported(&'static str),
+    /// A function uses an operator outside the v2 subset; the string is the operator.
+    UnsupportedOperator(String),
+    /// No function is exported under the requested entry name.
+    MissingEntry,
+    /// A function needs more instructions than a `u16` target reaches.
+    FunctionTooLarge { instructions: usize },
+    /// A function needs more registers than a `u16` register operand names.
+    TooManyRegisters { registers: usize },
+    /// The bytes are not a v2 module encoding.
+    Decode(DecodeError),
+    /// A module failed the check every [`crate::v2::Module`] has passed.
+    Check(CheckError),
+    /// The number of params given differs from the entry function's.
+    ParamCount { expected: u16, given: usize },
+    /// The number of result slots given differs from the entry function's.
+    ResultCount { expected: u16, given: usize },
+    /// Execution trapped.
+    Trap(TrapCode),
+}
+
+/// Why bytes do not decode as a v2 module.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    MagicMismatch,
+    UnsupportedVersion(u8),
+    UnexpectedEnd,
+    TrailingBytes,
+    UnknownOpcode(u16),
+    UnknownTrapCode(u16),
+    /// A field the instruction does not use holds a nonzero value.
+    NonzeroUnusedField {
+        opcode: u16,
+    },
+}
+
+/// The rule of the module check a module breaks.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CheckError {
+    NoFunctions,
+    EntryOutOfRange { entry: u32, functions: usize },
+    Function { function: u32, rule: FunctionRule },
+}
+
+/// The rule of the module check a function breaks; `pc` is the offending instruction.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FunctionRule {
+    FrameTooSmall {
+        params: u16,
+        locals: u16,
+        registers: u16,
+    },
+    CodeLength {
+        len: usize,
+    },
+    RegisterOutOfRange {
+        pc: usize,
+        reg: u16,
+    },
+    ReturnOutOfRange {
+        pc: usize,
+    },
+    ReturnCount {
+        pc: usize,
+        count: u16,
+    },
+    TargetOutOfRange {
+        pc: usize,
+        target: u16,
+    },
+    EmptyBranchTable {
+        pc: usize,
+    },
+    BranchTableRecords {
+        pc: usize,
+    },
+    NoTerminator,
+}
+
+impl From<BinaryReaderError> for Error {
+    fn from(err: BinaryReaderError) -> Self {
+        Self::Wasm(err)
+    }
+}
+
+impl From<CheckError> for Error {
+    fn from(err: CheckError) -> Self {
+        Self::Check(err)
+    }
+}
+
+impl From<DecodeError> for Error {
+    fn from(err: DecodeError) -> Self {
+        Self::Decode(err)
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wasm(err) => write!(f, "malformed wasm binary ({err})"),
+            Self::Unsupported(what) => write!(f, "rwasm v2 does not support {what}"),
+            Self::UnsupportedOperator(op) => write!(f, "rwasm v2 does not support operator {op}"),
+            Self::MissingEntry => write!(f, "missing entrypoint"),
+            Self::FunctionTooLarge { instructions } => {
+                write!(f, "function needs {instructions} instructions, above 65536")
+            }
+            Self::TooManyRegisters { registers } => {
+                write!(f, "function needs {registers} registers, above 65535")
+            }
+            Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),
+            Self::Check(err) => write!(f, "rwasm v2 module fails the module check ({err:?})"),
+            Self::ParamCount { expected, given } => {
+                write!(f, "entry takes {expected} params, {given} given")
+            }
+            Self::ResultCount { expected, given } => {
+                write!(f, "entry returns {expected} results, {given} slots given")
+            }
+            Self::Trap(code) => write!(f, "{code}"),
+        }
+    }
+}
