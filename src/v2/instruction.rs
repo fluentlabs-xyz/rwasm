@@ -179,6 +179,38 @@ macro_rules! define_instructions {
         }
 
         impl Instruction {
+            /// This instruction by its family, with the operation it performs.
+            pub fn family(self) -> Family {
+                match self {
+                    Self::Const { dst, value } => Family::Const { dst, value },
+                    Self::Move { dst, src } => Family::Move { dst, src },
+                    $( Self::$u_var { dst, src } => Family::Unary { op: UnaryOp::$u_op, dst, src }, )*
+                    $(
+                        Self::$b_var { dst, lhs, rhs } => {
+                            Family::Binary { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Reg(rhs) }
+                        }
+                        Self::$bi_var { dst, lhs, rhs } => {
+                            Family::Binary { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Imm(rhs) }
+                        }
+                    )*
+                    Self::Select { dst, src, cond } => Family::Select { dst, src, cond },
+                    Self::Br { target } => Family::Br { target },
+                    Self::BrEqz { cond, target } => Family::BrEqz { cond, target },
+                    Self::BrNez { cond, target } => Family::BrNez { cond, target },
+                    $(
+                        Self::$c_var { lhs, rhs, target } => {
+                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Reg(rhs), target }
+                        }
+                        Self::$ci_var { lhs, rhs, target } => {
+                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Imm(rhs), target }
+                        }
+                    )*
+                    Self::BrTable { index, len } => Family::BrTable { index, len },
+                    Self::Return { base, count } => Family::Return { base, count },
+                    Self::Trap { code } => Family::Trap { code },
+                }
+            }
+
             /// Redirects the register this instruction writes; `false` for one that writes none.
             pub(crate) fn set_result(&mut self, reg: Reg) -> bool {
                 match self {
@@ -270,6 +302,72 @@ macro_rules! define_instructions {
 
 for_each_instruction_family!(define_instructions);
 
+/// The right operand of a binary operation or a compare-branch: a register, or the immediate
+/// of the `…Imm` form, sign-extended to i32.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Rhs {
+    Reg(Reg),
+    Imm(i16),
+}
+
+/// An [`Instruction`] by its family: the unary, binary and compare-branch instructions carry
+/// their operation instead of one variant per operation and form.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Family {
+    Const {
+        dst: Reg,
+        value: u32,
+    },
+    Move {
+        dst: Reg,
+        src: Reg,
+    },
+    Unary {
+        op: UnaryOp,
+        dst: Reg,
+        src: Reg,
+    },
+    Binary {
+        op: BinaryOp,
+        dst: Reg,
+        lhs: Reg,
+        rhs: Rhs,
+    },
+    Select {
+        dst: Reg,
+        src: Reg,
+        cond: Reg,
+    },
+    Br {
+        target: Target,
+    },
+    BrEqz {
+        cond: Reg,
+        target: Target,
+    },
+    BrNez {
+        cond: Reg,
+        target: Target,
+    },
+    BrCmp {
+        op: CmpOp,
+        lhs: Reg,
+        rhs: Rhs,
+        target: Target,
+    },
+    BrTable {
+        index: Reg,
+        len: u16,
+    },
+    Return {
+        base: Reg,
+        count: u16,
+    },
+    Trap {
+        code: TrapCode,
+    },
+}
+
 // the executor dispatches on the enum and the codec maps it onto 8-byte records
 const _: () = assert!(core::mem::size_of::<Instruction>() == 8);
 
@@ -314,6 +412,100 @@ impl CmpOp {
             Self::LeU => Self::GtU,
             Self::GeS => Self::LtS,
             Self::GeU => Self::LtU,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! check_families {
+        (
+            unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
+            binary { $($b_code:literal $bi_code:literal $b_var:ident $bi_var:ident $b_op:ident $b_eval:ident $b_kind:ident,)* }
+            compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
+        ) => {
+            $(
+                assert_eq!(
+                    Instruction::$u_var { dst: 1, src: 2 }.family(),
+                    Family::Unary { op: UnaryOp::$u_op, dst: 1, src: 2 },
+                );
+            )*
+            $(
+                assert_eq!(
+                    Instruction::$b_var { dst: 1, lhs: 2, rhs: 3 }.family(),
+                    Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Reg(3) },
+                );
+                assert_eq!(
+                    Instruction::$bi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
+                    Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Imm(-3) },
+                );
+            )*
+            $(
+                assert_eq!(
+                    Instruction::$c_var { lhs: 1, rhs: 2, target: 3 }.family(),
+                    Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Reg(2), target: 3 },
+                );
+                assert_eq!(
+                    Instruction::$ci_var { lhs: 1, rhs: -2, target: 3 }.family(),
+                    Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Imm(-2), target: 3 },
+                );
+            )*
+        };
+    }
+
+    #[test]
+    fn every_instruction_names_its_family_and_operation() {
+        for_each_instruction_family!(check_families);
+        for (instruction, family) in [
+            (
+                Instruction::Const { dst: 1, value: 7 },
+                Family::Const { dst: 1, value: 7 },
+            ),
+            (
+                Instruction::Move { dst: 1, src: 2 },
+                Family::Move { dst: 1, src: 2 },
+            ),
+            (
+                Instruction::Select {
+                    dst: 1,
+                    src: 2,
+                    cond: 3,
+                },
+                Family::Select {
+                    dst: 1,
+                    src: 2,
+                    cond: 3,
+                },
+            ),
+            (Instruction::Br { target: 4 }, Family::Br { target: 4 }),
+            (
+                Instruction::BrEqz { cond: 1, target: 4 },
+                Family::BrEqz { cond: 1, target: 4 },
+            ),
+            (
+                Instruction::BrNez { cond: 1, target: 4 },
+                Family::BrNez { cond: 1, target: 4 },
+            ),
+            (
+                Instruction::BrTable { index: 1, len: 3 },
+                Family::BrTable { index: 1, len: 3 },
+            ),
+            (
+                Instruction::Return { base: 1, count: 2 },
+                Family::Return { base: 1, count: 2 },
+            ),
+            (
+                Instruction::Trap {
+                    code: TrapCode::UnreachableCodeReached,
+                },
+                Family::Trap {
+                    code: TrapCode::UnreachableCodeReached,
+                },
+            ),
+        ] {
+            assert_eq!(instruction.family(), family);
         }
     }
 }

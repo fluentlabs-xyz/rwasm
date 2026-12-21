@@ -15,5 +15,5 @@ pub mod testgen;
 
 pub use error::{CheckError, DecodeError, Error, FunctionRule};
 pub use executor::Executor;
-pub use instruction::{BinaryOp, CmpOp, Instruction, Reg, Target, UnaryOp};
+pub use instruction::{BinaryOp, CmpOp, Family, Instruction, Reg, Rhs, Target, UnaryOp};
 pub use module::{Function, Module, MAX_INSTRUCTIONS, MAX_REGISTERS, RWASM_VERSION_V2};
