@@ -7,7 +7,7 @@ use crate::{
         Function, ValueType,
     },
     CompilationConfig, ImportLinker, StrategyDefinition, StrategyExecutor, Value,
-    N_DEFAULT_MAX_MEMORY_PAGES,
+    N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::{
     borrow::ToOwned,
@@ -58,6 +58,32 @@ fn run_v2(instance: &mut Instance, inputs: &[i32]) -> Result<Vec<i32>, TrapCode>
     }
 }
 
+/// The words of the module's mutable globals in v1's store, in the order of v2's cells: v1 keeps
+/// the high word of an i64 global `i` in word `2 * i` and its low word after it.
+fn mutable_globals_v1(executor: &StrategyExecutor<()>, wasm: &[u8]) -> Vec<u32> {
+    let StrategyExecutor::Rwasm { store, .. } = executor else {
+        unreachable!("the tests run v1 on the rWasm VM");
+    };
+    let mut words = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let wasmparser::Payload::GlobalSection(section) = payload.unwrap() else {
+            continue;
+        };
+        for (i, global) in section.into_iter().enumerate() {
+            let ty = global.unwrap().ty;
+            let word = i as u32 * 2;
+            match ty.content_type {
+                _ if !ty.mutable => {}
+                wasmparser::ValType::I64 => {
+                    words.extend([word + 1, word].map(|word| store.global_word_bits(word)))
+                }
+                _ => words.push(store.global_word_bits(word)),
+            }
+        }
+    }
+    words
+}
+
 /// Runs `wasm` on every input in turn, on one instance of v1 and one of v2 that keep their
 /// memory and globals between runs, and describes each disagreement.
 fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
@@ -81,6 +107,13 @@ fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String>
                 "on {input:?}: memories of {} and {} bytes differ at {at:?}",
                 memory.len(),
                 v2.memory().len()
+            ));
+        }
+        let globals = mutable_globals_v1(&v1, wasm);
+        if v2.globals() != globals {
+            differences.push(format!(
+                "on {input:?}: v1 left the globals {globals:?}, v2 {:?}",
+                v2.globals()
             ));
         }
     }
@@ -262,6 +295,20 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
         let grown = inputs.map(|input| run_v2(&mut instance, &input));
         assert_eq!(grown.last(), Some(&Ok(vec![pages])));
     }
+}
+
+#[test]
+fn no_limit_lets_a_memory_pass_v1s_cap() {
+    let wasm = wat::parse_str(
+        r#"(module (memory 0) (func (export "main") (param i32) (result i32)
+            local.get 0 memory.grow))"#,
+    )
+    .unwrap();
+    let above = N_MAX_ALLOWED_MEMORY_PAGES + 1;
+    let inputs = [vec![above as i32], vec![1]];
+    assert_eq!(differences(&wasm, &inputs, above), Vec::<String>::new());
+    let module = Module::compile(&wasm, "main", above).unwrap();
+    assert_eq!(module.memory().page_limit, N_MAX_ALLOWED_MEMORY_PAGES);
 }
 
 #[test]

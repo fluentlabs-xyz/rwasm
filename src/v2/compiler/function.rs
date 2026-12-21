@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     v2::{
-        module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Target, UnaryOp, UnaryOp64,
+        module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
         ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
     },
     TrapCode,
@@ -40,12 +40,6 @@ enum Value {
     Const(u64),
     /// A value held in the register of its own stack slot.
     Temp,
-}
-
-#[derive(Debug, Copy, Clone)]
-enum Rhs {
-    Reg(Reg),
-    Imm(i16),
 }
 
 /// The one instruction that computed the whole top entry, while that still holds.

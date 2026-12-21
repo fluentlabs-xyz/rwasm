@@ -9,7 +9,7 @@ use crate::{
         module::{DataSegment, Memory, Parts, Signature},
         Error, Module, ValueType,
     },
-    CompilationConfig, N_MAX_TABLE_SIZE,
+    CompilationConfig, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
 use alloc::{format, vec, vec::Vec};
 use function::FunctionTranslator;
@@ -197,6 +197,7 @@ fn read_memory(section: &MemorySectionReader, page_limit: u32) -> Result<Memory,
     for ty in section.clone() {
         let ty = ty?;
         memory.initial_pages = ty.initial as u32;
+        let page_limit = page_limit.min(N_MAX_ALLOWED_MEMORY_PAGES);
         memory.page_limit = ty
             .maximum
             .map_or(page_limit, |maximum| page_limit.min(maximum as u32));

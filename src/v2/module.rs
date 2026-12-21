@@ -4,7 +4,7 @@ mod tests;
 
 use crate::{
     v2::{CheckError, Error, Family, FunctionRule, Instruction, ValueType},
-    N_BYTES_PER_MEMORY_PAGE,
+    N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
@@ -14,9 +14,6 @@ pub const MAX_INSTRUCTIONS: usize = 1 << 16;
 
 /// The most registers a function's frame holds: every register is named by a `u16` operand.
 pub const MAX_REGISTERS: usize = u16::MAX as usize;
-
-/// The most pages a memory holds: a 32-bit address reaches every byte of them.
-const MAX_PAGES: u32 = 1 << 16;
 
 /// The type of a function: its parameters and results in order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -203,8 +200,9 @@ impl Module {
 
     /// Compiles the Wasm module `wasm` with its function exported as `entry`.
     ///
-    /// Its memory holds at most `page_limit` pages, or its declared maximum if that is smaller:
-    /// `memory.grow` fails above this bound.
+    /// Its memory holds at most `page_limit` pages, or its declared maximum or
+    /// [`N_MAX_ALLOWED_MEMORY_PAGES`] if one of them is smaller: `memory.grow` fails above this
+    /// bound.
     ///
     /// # Errors
     ///
@@ -258,7 +256,7 @@ fn check_memory(memory: &Memory) -> Result<(), CheckError> {
         page_limit,
         ref data,
     } = memory;
-    if page_limit > MAX_PAGES {
+    if page_limit > N_MAX_ALLOWED_MEMORY_PAGES {
         return Err(CheckError::PageLimitTooLarge { page_limit });
     }
     if initial_pages > page_limit {

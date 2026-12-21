@@ -169,7 +169,11 @@ macro_rules! define_instructions {
         /// - `BrTable`: followed by `len` `Br` records, executes record `min(index, len - 1)`;
         ///   the last record is the default.
         /// - `Call`: calls function `func`; its frame starts at the caller's `r(base)`, so the
-        ///   params are `r(base) ..` before the call and the results after it.
+        ///   params are `r(base) ..` before the call and the results after it. The callee's locals
+        ///   start at zero. What its registers past them hold at entry, and what the caller's
+        ///   from `base` on past the results hold after the call, is unspecified and may differ
+        ///   between implementations: a producer never lets an instruction read them before a
+        ///   write, and the module check does not verify that.
         /// - `CallIndirect`: the same for the function in table entry `r(index)`, which must have
         ///   signature `sig`.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.

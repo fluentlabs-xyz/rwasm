@@ -61,7 +61,7 @@ pub enum CheckError {
     SignatureTooLarge {
         signature: usize,
     },
-    /// The page limit is above the 65,536 pages a 32-bit address reaches.
+    /// The page limit is above [`crate::N_MAX_ALLOWED_MEMORY_PAGES`].
     PageLimitTooLarge {
         page_limit: u32,
     },

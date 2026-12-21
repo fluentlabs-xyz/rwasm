@@ -3,17 +3,16 @@ mod tests;
 
 use crate::{
     v2::{i64_ops, instruction::for_each_instruction_family, Error, Instruction, Module},
-    TrapCode, UntypedValue, N_BYTES_PER_MEMORY_PAGE, N_MAX_RECURSION_DEPTH,
+    GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
 use alloc::{vec, vec::Vec};
 use core::hint::unreachable_unchecked;
 
 /// A module's state: its memory and globals, which persist from run to run, and the buffers its
 /// runs reuse.
-#[derive(Debug)]
 pub struct Instance<'m> {
     module: &'m Module,
-    memory: Vec<u8>,
+    memory: GlobalMemory,
     globals: Vec<u32>,
     /// Room for the largest frame of the module at every call depth. A callee's frame starts
     /// inside its caller's, so no run reaches the end.
@@ -96,33 +95,6 @@ unsafe fn write_pair(pair: *mut u32, value: u64) {
     unsafe { pair.cast::<u64>().write_unaligned(value) }
 }
 
-/// `memory.grow` by `delta` pages: the old page count, or `u32::MAX` above `page_limit` or
-/// when the host has no memory left.
-fn grow(memory: &mut Vec<u8>, delta: u32, page_limit: u32) -> u32 {
-    let page = N_BYTES_PER_MEMORY_PAGE as usize;
-    // the module check bounds the page limit, and so the size, by 65,536 pages
-    let pages = (memory.len() / page) as u32;
-    let within_limit = pages
-        .checked_add(delta)
-        .is_some_and(|new| new <= page_limit);
-    if !within_limit || memory.try_reserve_exact(delta as usize * page).is_err() {
-        return u32::MAX;
-    }
-    memory.resize(memory.len() + delta as usize * page, 0);
-    pages
-}
-
-/// `memory.copy`: both ranges are checked before a byte is written.
-fn copy(memory: &mut [u8], dst: u32, src: u32, len: u32) -> Result<(), TrapCode> {
-    let end = u64::from(dst.max(src)) + u64::from(len);
-    if end > memory.len() as u64 {
-        return Err(TrapCode::MemoryOutOfBounds);
-    }
-    let src = src as usize;
-    memory.copy_within(src..src + len as usize, dst as usize);
-    Ok(())
-}
-
 macro_rules! binary_result {
     (traps, $value:expr) => {
         $value?
@@ -152,12 +124,11 @@ macro_rules! define_run {
             module: &Module,
             registers: &mut [u32],
             calls: &mut Vec<Caller>,
-            memory: &mut Vec<u8>,
+            memory: &mut GlobalMemory,
             globals: &mut [u32],
             observer: &mut O,
         ) -> Result<(), TrapCode> {
             let functions = module.functions();
-            let page_limit = module.memory().page_limit;
             let stack = registers.as_mut_ptr();
             let mut function = module.entry() as usize;
             let mut frame = 0usize;
@@ -221,14 +192,17 @@ macro_rules! define_run {
             }
             macro_rules! load {
                 ($dst:expr, $base:expr, $offset:expr, $memory:ident, $value:ident) => {{
-                    let value = UntypedValue::load_typed::<$memory>(memory, get!($base), $offset)?;
+                    let value =
+                        UntypedValue::load_typed::<$memory>(memory.data(), get!($base), $offset)?;
                     set_value!($value, $dst, value as $value);
                 }};
             }
             macro_rules! store {
                 ($src:expr, $base:expr, $offset:expr, $memory:ident, $value:ident) => {{
                     let value = get_value!($value, $src) as $memory;
-                    UntypedValue::store_typed::<$memory>(memory, get!($base), $offset, value)?;
+                    memory
+                        .store_window(get!($base), $offset, size_of::<$memory>())?
+                        .copy_from_slice(&value.to_le_bytes());
                 }};
             }
             macro_rules! enter {
@@ -310,13 +284,14 @@ macro_rules! define_run {
                     // only ever read by the instruction before it, which steps over it
                     Instruction::Offset { .. } => unreachable_unchecked(),
                     Instruction::MemorySize { dst } => {
-                        set!(dst, (memory.len() / N_BYTES_PER_MEMORY_PAGE as usize) as u32)
+                        set!(dst, u32::from(memory.current_pages()))
                     }
                     Instruction::MemoryGrow { dst, delta } => {
-                        set!(dst, grow(memory, get!(delta), page_limit))
+                        let old = Pages::new(get!(delta)).and_then(|delta| memory.grow(delta));
+                        set!(dst, old.map_or(u32::MAX, u32::from))
                     }
                     Instruction::MemoryCopy { dst, src, len } => {
-                        copy(memory, get!(dst), get!(src), get!(len))?
+                        memory.copy_within(get!(src) as usize, get!(dst) as usize, get!(len) as usize)?
                     }
                     Instruction::GlobalGet { dst, cell } => {
                         set!(dst, *globals.get_unchecked(cell as usize))
@@ -408,11 +383,14 @@ impl<'m> Instance<'m> {
     /// every frame a run can reach.
     pub fn new(module: &'m Module) -> Self {
         let init = module.memory();
-        let mut memory = vec![0; init.initial_pages as usize * N_BYTES_PER_MEMORY_PAGE as usize];
+        let mut memory = GlobalMemory::new(
+            Pages::new_unchecked(init.initial_pages),
+            Pages::new_unchecked(init.page_limit),
+        );
         for segment in &init.data {
-            // the module check bounds every segment by the initial memory
-            let start = segment.offset as usize;
-            memory[start..start + segment.bytes.len()].copy_from_slice(&segment.bytes);
+            memory
+                .write(segment.offset as usize, &segment.bytes)
+                .expect("the module check bounds every segment by the initial memory");
         }
         let frame = module
             .functions()
@@ -512,6 +490,11 @@ impl<'m> Instance<'m> {
 
     /// The linear memory as the last run left it.
     pub fn memory(&self) -> &[u8] {
-        &self.memory
+        self.memory.data()
+    }
+
+    /// The global cells as the last run left them.
+    pub fn globals(&self) -> &[u32] {
+        &self.globals
     }
 }

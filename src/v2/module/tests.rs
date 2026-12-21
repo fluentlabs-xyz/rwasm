@@ -260,10 +260,10 @@ fn the_check_bounds_the_memory_and_its_data() {
             page_limit: 1
         })
     );
-    assert_eq!(check(module(1, 65536, 0)), Ok(()));
+    assert_eq!(check(module(1, 32768, 0)), Ok(()));
     assert_eq!(
-        check(module(1, 65537, 0)),
-        Err(CheckError::PageLimitTooLarge { page_limit: 65537 })
+        check(module(1, 32769, 0)),
+        Err(CheckError::PageLimitTooLarge { page_limit: 32769 })
     );
 }
 
