@@ -151,7 +151,7 @@ fn rejects_each_feature_outside_the_subset() {
         (format!("(func $f) (elem func $f) {main}"), "element segments"),
         (format!("(global i32 (i32.const 0)) {main}"), "globals"),
         (format!("(func $s) (start $s) {main}"), "start functions"),
-        (format!("(func $f) (func (export \"main\") call $f)"), "calls"),
+        (r#"(func $f) (func (export "main") call $f)"#.into(), "calls"),
         (
             r#"(func (export "main") (param i64))"#.into(),
             "types other than i32",
