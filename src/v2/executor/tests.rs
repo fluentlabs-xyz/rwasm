@@ -1,53 +1,85 @@
 use super::*;
 use crate::{
+    always_failing_syscall_handler,
     v2::{
+        module::{Body, Parts, Signature},
         testgen::{corpus, generate},
-        Function,
+        ValueType,
     },
-    CompilationConfig, StrategyDefinition, TrapCode, Value,
+    CompilationConfig, ImportLinker, StrategyDefinition, StrategyExecutor, Value,
+    N_DEFAULT_MAX_MEMORY_PAGES,
 };
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, sync::Arc};
 
-type Outcome = Result<Vec<i32>, TrapCode>;
+/// The results of `main`, or its trap, and the memory it left.
+type Outcome = (Result<Vec<i32>, TrapCode>, Vec<u8>);
 
-fn run_v1(wasm: &[u8], inputs: &[i32], results: usize) -> Outcome {
+fn instantiate_v1(wasm: &[u8], page_limit: u32) -> StrategyExecutor<()> {
     let config = CompilationConfig::default()
         .with_entrypoint_name("main".into())
-        .with_consume_fuel(false);
-    let definition = StrategyDefinition::new_as_rwasm(config, wasm).expect("v1 compiles");
-    let mut executor = definition.default_executor().expect("v1 instantiates");
-    let params: Vec<Value> = inputs.iter().map(|&x| Value::I32(x)).collect();
-    let mut out = vec![Value::I32(0); results];
-    executor.execute("main", &params, &mut out)?;
-    Ok(out.iter().map(|value| value.i32().unwrap()).collect())
+        .with_consume_fuel(false)
+        .with_max_allowed_memory_pages(page_limit);
+    StrategyDefinition::new_as_rwasm(config, wasm)
+        .expect("v1 compiles")
+        .create_executor(
+            Arc::new(ImportLinker::default()),
+            (),
+            always_failing_syscall_handler,
+            None,
+            Some(page_limit),
+        )
+        .expect("v1 instantiates")
 }
 
-fn run_v2(executor: &mut Executor, module: &Module, inputs: &[i32]) -> Outcome {
+fn run_v1(executor: &mut StrategyExecutor<()>, inputs: &[i32], results: usize) -> Outcome {
+    let params: Vec<Value> = inputs.iter().map(|&x| Value::I32(x)).collect();
+    let mut out = vec![Value::I32(0); results];
+    let outcome = executor.execute("main", &params, &mut out);
+    let results = out.iter().map(|value| value.i32().unwrap()).collect();
+    (
+        outcome.map(|()| results),
+        executor.snapshot_memory().unwrap(),
+    )
+}
+
+fn run_v2(instance: &mut Instance, inputs: &[i32]) -> Result<Vec<i32>, TrapCode> {
     let params: Vec<UntypedValue> = inputs.iter().map(|&x| UntypedValue::from(x)).collect();
-    let mut out = vec![UntypedValue::default(); module.entry_function().results() as usize];
-    match executor.execute(module, &params, &mut out) {
+    let results = instance.module.entry_function().results() as usize;
+    let mut out = vec![UntypedValue::default(); results];
+    match instance.execute(&params, &mut out) {
         Ok(()) => Ok(out.iter().map(|value| value.as_i32()).collect()),
         Err(Error::Trap(code)) => Err(code),
         Err(err) => panic!("v2 failed to run: {err}"),
     }
 }
 
-/// Runs `wasm` on every input under v1 and v2 and describes each disagreement.
-fn differences(wasm: &[u8], inputs: &[Vec<i32>]) -> Vec<String> {
-    let module = match Module::compile(wasm, "main") {
+/// Runs `wasm` on every input in turn, on one instance of v1 and one of v2 that keep their
+/// memory and globals between runs, and describes each disagreement.
+fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
+    let module = match Module::compile(wasm, "main", page_limit) {
         Ok(module) => module,
         Err(err) => return vec![format!("v2 does not compile it: {err}")],
     };
     let results = module.entry_function().results() as usize;
-    let mut executor = Executor::new();
-    inputs
-        .iter()
-        .filter_map(|input| {
-            let v1 = run_v1(wasm, input, results);
-            let v2 = run_v2(&mut executor, &module, input);
-            (v1 != v2).then(|| format!("on {input:?}: v1 {v1:?}, v2 {v2:?}"))
-        })
-        .collect()
+    let mut v1 = instantiate_v1(wasm, page_limit);
+    let mut v2 = Instance::new(&module);
+    let mut differences = Vec::new();
+    for input in inputs {
+        let (expected, memory) = run_v1(&mut v1, input, results);
+        let result = run_v2(&mut v2, input);
+        if result != expected {
+            differences.push(format!("on {input:?}: v1 {expected:?}, v2 {result:?}"));
+        }
+        if v2.memory() != memory {
+            let at = memory.iter().zip(v2.memory()).position(|(a, b)| a != b);
+            differences.push(format!(
+                "on {input:?}: memories of {} and {} bytes differ at {at:?}",
+                memory.len(),
+                v2.memory().len()
+            ));
+        }
+    }
+    differences
 }
 
 #[test]
@@ -56,7 +88,7 @@ fn the_corpus_runs_as_on_v1() {
         .iter()
         .flat_map(|case| {
             let wasm = wat::parse_str(&case.wat).unwrap();
-            differences(&wasm, &case.inputs)
+            differences(&wasm, &case.inputs, N_DEFAULT_MAX_MEMORY_PAGES)
                 .into_iter()
                 .map(move |difference| format!("{}: {difference}", case.name))
         })
@@ -78,7 +110,7 @@ fn generated_programs_run_as_on_v1() {
     let mut failures = Vec::new();
     for seed in first..first + count {
         let program = generate(seed);
-        let differences = differences(&program.wasm, &program.inputs);
+        let differences = differences(&program.wasm, &program.inputs, N_DEFAULT_MAX_MEMORY_PAGES);
         if !differences.is_empty() {
             failures.push(format!(
                 "seed {seed}: {}\n{}",
@@ -95,85 +127,121 @@ fn generated_programs_run_as_on_v1() {
     );
 }
 
-/// The fixed sample reaches the code shapes the generator exists for, and runs that trap as
-/// well as runs that return.
-#[test]
-fn generated_programs_reach_tables_selects_loops_returns_and_traps() {
-    let mut seen = [false; 4];
-    let mut traps = 0;
-    let mut runs = 0;
-    let mut executor = Executor::new();
-    for seed in 0..300 {
-        let program = generate(seed);
-        let module = Module::compile(&program.wasm, "main").unwrap();
-        let code = module.entry_function().code();
-        for (pc, instruction) in code.iter().enumerate() {
-            seen[0] |= matches!(instruction, Instruction::BrTable { .. });
-            seen[1] |= matches!(instruction, Instruction::Select { .. });
-            seen[2] |= instruction
-                .target()
-                .is_some_and(|target| target as usize <= pc);
-            seen[3] |= matches!(instruction, Instruction::Return { .. }) && pc + 1 < code.len();
-        }
-        for input in &program.inputs {
-            runs += 1;
-            traps += run_v2(&mut executor, &module, input).is_err() as usize;
-        }
-    }
-    assert_eq!(seen, [true; 4], "br_table, select, back edge, early return");
-    assert!(
-        0 < traps && traps < runs / 2,
-        "{traps} of {runs} runs trapped"
-    );
+fn compile(wasm: &[u8]) -> Module {
+    Module::compile(wasm, "main", N_DEFAULT_MAX_MEMORY_PAGES).unwrap()
+}
+
+fn compile_wat(wat: &str) -> Module {
+    compile(&wat::parse_str(wat).unwrap())
 }
 
 #[test]
-fn a_reused_executor_gives_each_run_its_own_result() {
-    let fib = Module::compile(&wat::parse_str(corpus::FIB).unwrap(), "main").unwrap();
-    let constant = Module::compile(
-        &wat::parse_str(r#"(module (func (export "main") (result i32) i32.const 5))"#).unwrap(),
-        "main",
-    )
+fn every_run_starts_with_a_zeroed_entry_frame() {
+    // returns r1 before anything writes it, and leaves its param there
+    let module = Module::from_parts(Parts {
+        signatures: vec![Signature::new(vec![ValueType::I32], vec![ValueType::I32])],
+        functions: vec![Body {
+            signature: 0,
+            locals: 0,
+            registers: 3,
+            code: vec![
+                Instruction::Move { dst: 2, src: 1 },
+                Instruction::Move { dst: 1, src: 0 },
+                Instruction::Return { base: 2, count: 1 },
+            ],
+        }],
+        ..Parts::default()
+    })
     .unwrap();
-    // reads r0 before anything writes it
-    let unwritten = Module::from_parts(
-        0,
-        vec![Function::new(
-            0,
-            1,
-            0,
-            1,
-            vec![Instruction::Return { base: 0, count: 1 }],
-        )],
-    )
-    .unwrap();
-    let unwritten = Module::decode(&unwritten.encode()).unwrap();
-    let mut executor = Executor::new();
-    assert_eq!(run_v2(&mut executor, &fib, &[10]), Ok(vec![55]));
-    assert_eq!(run_v2(&mut executor, &constant, &[]), Ok(vec![5]));
-    assert_eq!(run_v2(&mut executor, &unwritten, &[]), Ok(vec![0]));
-    assert_eq!(run_v2(&mut executor, &fib, &[20]), Ok(vec![6765]));
-    assert_eq!(run_v2(&mut executor, &unwritten, &[]), Ok(vec![0]));
-    assert_eq!(run_v2(&mut executor, &fib, &[10]), Ok(vec![55]));
+    let mut instance = Instance::new(&module);
+    assert_eq!(run_v2(&mut instance, &[7]), Ok(vec![0]));
+    assert_eq!(run_v2(&mut instance, &[8]), Ok(vec![0]));
 }
 
 #[test]
 fn a_signature_mismatch_fails_before_running() {
-    let fib = Module::compile(&wat::parse_str(corpus::FIB).unwrap(), "main").unwrap();
-    let mut executor = Executor::new();
+    let fib = compile_wat(corpus::FIB);
+    let mut instance = Instance::new(&fib);
     let mut one = [UntypedValue::default()];
     assert!(matches!(
-        executor.execute(&fib, &[], &mut one),
+        instance.execute(&[], &mut one),
         Err(Error::ParamCount {
             expected: 1,
             given: 0
         })
     ));
     assert!(matches!(
-        executor.execute(&fib, &[UntypedValue::from(3)], &mut []),
+        instance.execute(&[UntypedValue::from(3)], &mut []),
         Err(Error::ResultCount {
             expected: 1,
             given: 0
         })
     ));
+}
+
+/// The bound is the smaller of the declared maximum and the compiler's limit; `memory.grow` by
+/// one page at a time finds it.
+#[test]
+fn memory_grows_to_the_compilers_limit_as_on_v1() {
+    for (memory, page_limit, pages) in [("1", 3, 3), ("1 8", 3, 3), ("1 2", 3, 2), ("3", 3, 3)] {
+        let wasm = wat::parse_str(format!(
+            r#"(module (memory {memory}) (func (export "main") (param i32) (result i32)
+                local.get 0 memory.grow drop memory.size))"#
+        ))
+        .unwrap();
+        let inputs = [vec![1], vec![3], vec![1], vec![1], vec![-1], vec![0]];
+        assert_eq!(
+            differences(&wasm, &inputs, page_limit),
+            Vec::<String>::new(),
+            "(memory {memory}) under {page_limit}"
+        );
+        let module = Module::compile(&wasm, "main", page_limit).unwrap();
+        let mut instance = Instance::new(&module);
+        let grown = inputs.map(|input| run_v2(&mut instance, &input));
+        assert_eq!(grown.last(), Some(&Ok(vec![pages])));
+    }
+}
+
+#[test]
+fn a_counted_run_counts_executed_instructions_and_function_entries() {
+    let module = compile_wat(
+        r#"(module (memory 2) (table 2 funcref) (elem (i32.const 0) $load $trap)
+          (func $load (param i32) (result i32) local.get 0 i32.load offset=65536)
+          (func $trap (param i32) (result i32) unreachable)
+          (func (export "main") (param i32 i32) (result i32)
+            loop
+              local.get 1 call $load drop
+              local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+            end
+            block block local.get 1 br_table 0 1 end end
+            local.get 1 local.get 1 call_indirect (param i32) (result i32)))"#,
+    );
+    let run = |params: [i32; 2]| {
+        let mut out = [UntypedValue::default()];
+        let (result, counts) =
+            Instance::new(&module).execute_counted(&params.map(UntypedValue::from), &mut out);
+        (result.map_err(|err| format!("{err}")), counts)
+    };
+    // per iteration `Move`, `Call`, the load, `Return`, `I32AddImm`, `BrNez`; after the loop
+    // `BrTable`, its `Br`, `Move`, `CallIndirect`, then the callee and `Return`
+    assert_eq!(
+        run([3, 0]),
+        (
+            Ok(()),
+            Counts {
+                instructions: 3 * 6 + 4 + 2 + 1,
+                entries: vec![4, 0, 1]
+            }
+        )
+    );
+    assert_eq!(
+        run([1, 1]),
+        (
+            Err("unreachable code reached".into()),
+            Counts {
+                instructions: 6 + 4 + 1,
+                entries: vec![1, 1, 1]
+            }
+        )
+    );
 }

@@ -2,7 +2,10 @@ mod codec;
 #[cfg(test)]
 mod tests;
 
-use crate::v2::{CheckError, Error, Family, FunctionRule, Instruction};
+use crate::{
+    v2::{CheckError, Error, Family, FunctionRule, Instruction, ValueType},
+    N_BYTES_PER_MEMORY_PAGE,
+};
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
 
@@ -12,9 +15,54 @@ pub const MAX_INSTRUCTIONS: usize = 1 << 16;
 /// The most registers a function's frame holds: every register is named by a `u16` operand.
 pub const MAX_REGISTERS: usize = u16::MAX as usize;
 
-/// One function of a v2 module: its signature, frame size and code.
+/// The most pages a memory holds: a 32-bit address reaches every byte of them.
+const MAX_PAGES: u32 = 1 << 16;
+
+/// The type of a function: its parameters and results in order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Signature {
+    params: Vec<ValueType>,
+    results: Vec<ValueType>,
+}
+
+impl Signature {
+    pub(crate) fn new(params: Vec<ValueType>, results: Vec<ValueType>) -> Self {
+        Self { params, results }
+    }
+
+    pub fn params(&self) -> &[ValueType] {
+        &self.params
+    }
+
+    pub fn results(&self) -> &[ValueType] {
+        &self.results
+    }
+
+    /// The registers the parameters occupy.
+    pub fn param_words(&self) -> usize {
+        self.params.iter().map(|ty| ty.words()).sum()
+    }
+
+    /// The registers the results occupy.
+    pub fn result_words(&self) -> usize {
+        self.results.iter().map(|ty| ty.words()).sum()
+    }
+}
+
+/// What a module holds of a function beside its signature.
+#[derive(Debug, Clone)]
+pub(crate) struct Body {
+    pub(crate) signature: u16,
+    pub(crate) locals: u16,
+    pub(crate) registers: u16,
+    pub(crate) code: Vec<Instruction>,
+}
+
+/// One function of a v2 module: its signature, frame size and code. Parameters, results and
+/// locals are counted in registers, two for an i64.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
+    signature: u16,
     params: u16,
     results: u16,
     locals: u16,
@@ -23,33 +71,22 @@ pub struct Function {
 }
 
 impl Function {
-    pub(crate) fn new(
-        params: u16,
-        results: u16,
-        locals: u16,
-        registers: u16,
-        code: Vec<Instruction>,
-    ) -> Self {
-        Self {
-            params,
-            results,
-            locals,
-            registers,
-            code,
-        }
+    /// The index of the function's signature in [`Module::signatures`].
+    pub fn signature(&self) -> u16 {
+        self.signature
     }
 
-    /// The number of i32 parameters, held in `r0 .. r(params - 1)` at entry.
+    /// The registers of the parameters, `r0 .. r(params - 1)` at entry.
     pub fn params(&self) -> u16 {
         self.params
     }
 
-    /// The number of i32 results every `Return` of the function yields.
+    /// The registers every `Return` of the function yields.
     pub fn results(&self) -> u16 {
         self.results
     }
 
-    /// The number of declared locals, the registers after the parameters, zero at entry.
+    /// The registers of the declared locals, which follow the parameters and are zero at entry.
     pub fn locals(&self) -> u16 {
         self.locals
     }
@@ -62,100 +99,63 @@ impl Function {
     pub fn code(&self) -> &[Instruction] {
         &self.code
     }
+}
 
-    fn check(&self) -> Result<(), FunctionRule> {
-        if self.params as usize + self.locals as usize > self.registers as usize {
-            return Err(FunctionRule::FrameTooSmall {
-                params: self.params,
-                locals: self.locals,
-                registers: self.registers,
-            });
-        }
-        let len = self.code.len();
-        if len == 0 || len > MAX_INSTRUCTIONS {
-            return Err(FunctionRule::CodeLength { len });
-        }
-        let mut pc = 0;
-        while pc < len {
-            let instruction = self.code[pc];
-            let (registers, count) = instruction.registers();
-            if let Some(&reg) = registers[..count].iter().find(|&&r| r >= self.registers) {
-                return Err(FunctionRule::RegisterOutOfRange { pc, reg });
-            }
-            if let Some(target) = instruction.target() {
-                if target as usize >= len {
-                    return Err(FunctionRule::TargetOutOfRange { pc, target });
-                }
-            }
-            match instruction.family() {
-                Family::Return { base, count } => {
-                    if base as usize + count as usize > self.registers as usize {
-                        return Err(FunctionRule::ReturnOutOfRange { pc });
-                    }
-                    if count != self.results {
-                        return Err(FunctionRule::ReturnCount { pc, count });
-                    }
-                }
-                Family::BrTable { len: 0, .. } => {
-                    return Err(FunctionRule::EmptyBranchTable { pc });
-                }
-                Family::BrTable { len: records, .. } => {
-                    let records = pc + 1..pc + 1 + records as usize;
-                    let all_br = self.code.get(records.clone()).is_some_and(|records| {
-                        records
-                            .iter()
-                            .all(|record| matches!(record, Instruction::Br { .. }))
-                    });
-                    if !all_br {
-                        return Err(FunctionRule::BranchTableRecords { pc });
-                    }
-                }
-                Family::Const { .. }
-                | Family::Move { .. }
-                | Family::Unary { .. }
-                | Family::Binary { .. }
-                | Family::Select { .. }
-                | Family::Br { .. }
-                | Family::BrEqz { .. }
-                | Family::BrNez { .. }
-                | Family::BrCmp { .. }
-                | Family::Trap { .. } => {}
-            }
-            pc += 1;
-        }
-        match self.code[len - 1].family() {
-            Family::Br { .. } | Family::Return { .. } | Family::Trap { .. } => Ok(()),
-            Family::Const { .. }
-            | Family::Move { .. }
-            | Family::Unary { .. }
-            | Family::Binary { .. }
-            | Family::Select { .. }
-            | Family::BrEqz { .. }
-            | Family::BrNez { .. }
-            | Family::BrCmp { .. }
-            | Family::BrTable { .. } => Err(FunctionRule::NoTerminator),
-        }
-    }
+/// A linear memory: its size at instantiation, the size `memory.grow` cannot pass, and the data
+/// it starts with. A module without a memory has one of zero pages that cannot grow.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub initial_pages: u32,
+    pub page_limit: u32,
+    /// Copied into the memory in this order; every byte outside them starts at zero.
+    pub data: Vec<DataSegment>,
+}
+
+/// Bytes a memory starts with from `offset` on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataSegment {
+    pub offset: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// The parts of a module before the module check.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Parts {
+    pub(crate) entry: u32,
+    pub(crate) signatures: Vec<Signature>,
+    pub(crate) functions: Vec<Body>,
+    pub(crate) memory: Memory,
+    pub(crate) globals: Vec<u32>,
+    pub(crate) table: Vec<Option<u32>>,
 }
 
 /// A v2 module that has passed the module check.
 ///
 /// The check is what makes the executor's unchecked register access and fetch sound, so a
 /// `Module` can only come out of [`Module::compile`] or [`Module::decode`], both of which run
-/// it, and nothing outside this crate can change one. The check: at least one function and the
-/// entry among them; per function `params + locals <= registers` and 1 to 65,536 instructions;
-/// every register operand below `registers`; every `Return` with `base + count <= registers` and
-/// `count` equal to the function's results; every target inside the code; every `BrTable` with
-/// `len >= 1` followed by `len` `Br` records; a `Br`, `Return` or `Trap` last.
+/// it, and nothing outside this crate can change one. [`CheckError`] and [`FunctionRule`] list
+/// its rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     entry: u32,
+    signatures: Vec<Signature>,
     functions: Vec<Function>,
+    memory: Memory,
+    globals: Vec<u32>,
+    table: Vec<Option<u32>>,
 }
 
 impl Module {
     /// Builds a module from its parts if they pass the module check.
-    pub(crate) fn from_parts(entry: u32, functions: Vec<Function>) -> Result<Self, CheckError> {
+    pub(crate) fn from_parts(parts: Parts) -> Result<Self, CheckError> {
+        let Parts {
+            entry,
+            signatures,
+            functions,
+            memory,
+            globals,
+            table,
+        } = parts;
         if functions.is_empty() {
             return Err(CheckError::NoFunctions);
         }
@@ -165,26 +165,61 @@ impl Module {
                 functions: functions.len(),
             });
         }
-        for (function, body) in (0u32..).zip(&functions) {
-            body.check()
-                .map_err(|rule| CheckError::Function { function, rule })?;
+        let too_large = |signature: &Signature| {
+            signature.param_words().max(signature.result_words()) > MAX_REGISTERS
+        };
+        if let Some(signature) = signatures.iter().position(too_large) {
+            return Err(CheckError::SignatureTooLarge { signature });
         }
-        Ok(Self { entry, functions })
+        check_memory(&memory)?;
+        let null_or_function = |entry: &Option<u32>| {
+            entry.is_none_or(|function| (function as usize) < functions.len())
+        };
+        if let Some(entry) = table.iter().position(|entry| !null_or_function(entry)) {
+            return Err(CheckError::TableEntryOutOfRange { entry });
+        }
+        let context = Context {
+            signatures: &signatures,
+            functions: functions.iter().map(|body| body.signature).collect(),
+            globals: globals.len(),
+        };
+        let functions = (0u32..)
+            .zip(functions)
+            .map(|(function, body)| {
+                context
+                    .check(body)
+                    .map_err(|rule| CheckError::Function { function, rule })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            entry,
+            signatures,
+            functions,
+            memory,
+            globals,
+            table,
+        })
     }
 
-    /// Compiles the subset Wasm module `wasm` with its function exported as `entry`.
+    /// Compiles the Wasm module `wasm` with its function exported as `entry`.
+    ///
+    /// Its memory holds at most `page_limit` pages, or its declared maximum if that is smaller:
+    /// `memory.grow` fails above this bound.
     ///
     /// # Errors
     ///
     /// [`Error::Wasm`] for an invalid binary; [`Error::Unsupported`] or
     /// [`Error::UnsupportedOperator`] for anything outside the subset; [`Error::MissingEntry`]
     /// if no function is exported as `entry`; [`Error::FunctionTooLarge`] or
-    /// [`Error::TooManyRegisters`] for a function past the instruction or register bound.
-    pub fn compile(wasm: &[u8], entry: &str) -> Result<Self, Error> {
-        crate::v2::compiler::compile(wasm, entry)
+    /// [`Error::TooManyRegisters`] for a function past the instruction or register bound;
+    /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
+    /// [`Error::Check`] for a memory that starts above its page limit or a data segment outside
+    /// it.
+    pub fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Self, Error> {
+        crate::v2::compiler::compile(wasm, entry, page_limit)
     }
 
-    /// The index of the function [`crate::v2::Executor`] runs.
+    /// The index of the function [`crate::v2::Instance`] runs.
     pub fn entry(&self) -> u32 {
         self.entry
     }
@@ -193,7 +228,226 @@ impl Module {
         &self.functions[self.entry as usize]
     }
 
+    /// The signatures `CallIndirect` and [`Function::signature`] name by index.
+    pub fn signatures(&self) -> &[Signature] {
+        &self.signatures
+    }
+
     pub fn functions(&self) -> &[Function] {
         &self.functions
+    }
+
+    pub fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    /// The initial values of the global cells `GlobalGet` and `GlobalSet` name by index.
+    pub fn globals(&self) -> &[u32] {
+        &self.globals
+    }
+
+    /// The table `CallIndirect` reads: the index of a function, or `None` for a null entry.
+    pub fn table(&self) -> &[Option<u32>] {
+        &self.table
+    }
+}
+
+fn check_memory(memory: &Memory) -> Result<(), CheckError> {
+    let &Memory {
+        initial_pages,
+        page_limit,
+        ref data,
+    } = memory;
+    if page_limit > MAX_PAGES {
+        return Err(CheckError::PageLimitTooLarge { page_limit });
+    }
+    if initial_pages > page_limit {
+        return Err(CheckError::MemoryAboveLimit {
+            initial_pages,
+            page_limit,
+        });
+    }
+    let size = u64::from(initial_pages) * u64::from(N_BYTES_PER_MEMORY_PAGE);
+    let inside =
+        |segment: &DataSegment| u64::from(segment.offset) + segment.bytes.len() as u64 <= size;
+    match data.iter().position(|segment| !inside(segment)) {
+        Some(segment) => Err(CheckError::DataSegmentOutOfRange { segment }),
+        None => Ok(()),
+    }
+}
+
+/// What the code of a function may name in its module.
+struct Context<'a> {
+    signatures: &'a [Signature],
+    /// The signature of each function.
+    functions: Vec<u16>,
+    globals: usize,
+}
+
+impl Context<'_> {
+    fn check(&self, body: Body) -> Result<Function, FunctionRule> {
+        let Body {
+            signature,
+            locals,
+            registers,
+            code,
+        } = body;
+        let types = self
+            .signatures
+            .get(signature as usize)
+            .ok_or(FunctionRule::SignatureOutOfRange { signature })?;
+        // every signature's words are at most `MAX_REGISTERS`
+        let function = Function {
+            signature,
+            params: types.param_words() as u16,
+            results: types.result_words() as u16,
+            locals,
+            registers,
+            code,
+        };
+        if function.params as usize + locals as usize > registers as usize {
+            return Err(FunctionRule::FrameTooSmall {
+                params: function.params,
+                locals,
+                registers,
+            });
+        }
+        let len = function.code.len();
+        if len == 0 || len > MAX_INSTRUCTIONS {
+            return Err(FunctionRule::CodeLength { len });
+        }
+        for pc in 0..len {
+            self.check_instruction(&function, pc)?;
+        }
+        match function.code[len - 1].family() {
+            Family::Br { .. } | Family::Return { .. } | Family::Trap { .. } => Ok(function),
+            Family::Const { .. }
+            | Family::Move { .. }
+            | Family::Move64 { .. }
+            | Family::Unary { .. }
+            | Family::Unary64 { .. }
+            | Family::Binary { .. }
+            | Family::Binary64 { .. }
+            | Family::Select { .. }
+            | Family::Select64 { .. }
+            | Family::Load { .. }
+            | Family::Store { .. }
+            | Family::Offset { .. }
+            | Family::MemorySize { .. }
+            | Family::MemoryGrow { .. }
+            | Family::MemoryCopy { .. }
+            | Family::GlobalGet { .. }
+            | Family::GlobalSet { .. }
+            | Family::BrEqz { .. }
+            | Family::BrNez { .. }
+            | Family::BrCmp { .. }
+            | Family::BrTable { .. }
+            | Family::Call { .. }
+            | Family::CallIndirect { .. } => Err(FunctionRule::NoTerminator),
+        }
+    }
+
+    fn check_instruction(&self, function: &Function, pc: usize) -> Result<(), FunctionRule> {
+        let Function {
+            results,
+            registers,
+            code,
+            ..
+        } = function;
+        let instruction = code[pc];
+        let in_frame = |base: u16, words: usize| base as usize + words <= *registers as usize;
+        for (reg, ty) in instruction.operands() {
+            if !in_frame(reg, ty.words()) {
+                return Err(FunctionRule::RegisterOutOfRange { pc, reg });
+            }
+        }
+        if let Some(target) = instruction.target() {
+            match code.get(target as usize) {
+                None => return Err(FunctionRule::TargetOutOfRange { pc, target }),
+                Some(Instruction::Offset { .. }) => {
+                    return Err(FunctionRule::TargetIsOffset { pc, target });
+                }
+                Some(_) => {}
+            }
+        }
+        match instruction.family() {
+            Family::Return { base, count } => {
+                if !in_frame(base, count as usize) {
+                    return Err(FunctionRule::ReturnOutOfRange { pc });
+                }
+                if count != *results {
+                    return Err(FunctionRule::ReturnCount { pc, count });
+                }
+            }
+            Family::BrTable { len: 0, .. } => return Err(FunctionRule::EmptyBranchTable { pc }),
+            Family::BrTable { len: records, .. } => {
+                let records = code.get(pc + 1..pc + 1 + records as usize);
+                let is_br = |record: &Instruction| matches!(record, Instruction::Br { .. });
+                if !records.is_some_and(|records| records.iter().all(is_br)) {
+                    return Err(FunctionRule::BranchTableRecords { pc });
+                }
+            }
+            Family::Call { func, base } => {
+                let signature = self
+                    .functions
+                    .get(func as usize)
+                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
+                self.check_call(pc, *signature, base, in_frame)?;
+            }
+            Family::CallIndirect { sig, base, .. } => self.check_call(pc, sig, base, in_frame)?,
+            Family::GlobalGet { cell, .. } | Family::GlobalSet { cell, .. } => {
+                if cell as usize >= self.globals {
+                    return Err(FunctionRule::GlobalOutOfRange { pc, cell });
+                }
+            }
+            Family::Load { .. } | Family::Store { .. } => {
+                let offset_follows = matches!(code.get(pc + 1), Some(Instruction::Offset { .. }));
+                if instruction.is_long() && !offset_follows {
+                    return Err(FunctionRule::MissingOffset { pc });
+                }
+            }
+            Family::Offset { .. } => {
+                if pc == 0 || !code[pc - 1].is_long() {
+                    return Err(FunctionRule::StrayOffset { pc });
+                }
+            }
+            Family::Const { .. }
+            | Family::Move { .. }
+            | Family::Move64 { .. }
+            | Family::Unary { .. }
+            | Family::Unary64 { .. }
+            | Family::Binary { .. }
+            | Family::Binary64 { .. }
+            | Family::Select { .. }
+            | Family::Select64 { .. }
+            | Family::MemorySize { .. }
+            | Family::MemoryGrow { .. }
+            | Family::MemoryCopy { .. }
+            | Family::Br { .. }
+            | Family::BrEqz { .. }
+            | Family::BrNez { .. }
+            | Family::BrCmp { .. }
+            | Family::Trap { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// The callee finds its params, and the caller its results, from `base` on inside the
+    /// caller's frame.
+    fn check_call(
+        &self,
+        pc: usize,
+        signature: u16,
+        base: u16,
+        in_frame: impl Fn(u16, usize) -> bool,
+    ) -> Result<(), FunctionRule> {
+        let types = self
+            .signatures
+            .get(signature as usize)
+            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
+        if !in_frame(base, types.param_words().max(types.result_words())) {
+            return Err(FunctionRule::CallOutOfRange { pc });
+        }
+        Ok(())
     }
 }

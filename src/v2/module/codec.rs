@@ -1,10 +1,18 @@
-//! The v2 wire format: `ef 52` (the rWasm magic), version `02`, then little-endian `u32` entry
-//! index, `u32` function count, and per function `u16` params, results, locals and registers,
-//! a `u32` instruction count and that many 8-byte records `u16 opcode, u16 a, u16 b, u16 c`.
+//! The v2 wire format, every integer little-endian:
+//!
+//! - `ef 52` (the rWasm magic), version `02`, `u32` entry index;
+//! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
+//!   params first: `7f` for i32, `7e` for i64;
+//! - `u32` function count; per function `u16` signature index, locals and registers, a `u32`
+//!   instruction count and that many 8-byte records `u16 opcode, u16 a, u16 b, u16 c`;
+//! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
+//!   `u32` length and the bytes;
+//! - `u32` global cell count and a `u32` per cell;
+//! - `u32` table entry count and a `u32` function index per entry, `ffffffff` for a null one.
 
-use super::{Function, Module};
+use super::{Body, DataSegment, Memory, Module, Parts, Signature};
 use crate::{
-    v2::{instruction::for_each_instruction_family, DecodeError, Error, Instruction},
+    v2::{instruction::for_each_instruction_family, DecodeError, Error, Instruction, ValueType},
     TrapCode, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
 };
 use alloc::vec::Vec;
@@ -16,29 +24,65 @@ pub const RWASM_VERSION_V2: u8 = 0x02;
 const CONST: u16 = 0x0001;
 const MOVE: u16 = 0x0002;
 const SELECT: u16 = 0x0003;
+const MOVE64: u16 = 0x0004;
+const SELECT64: u16 = 0x0005;
+const OFFSET: u16 = 0x0006;
 const BR: u16 = 0x0080;
 const BR_EQZ: u16 = 0x0081;
 const BR_NEZ: u16 = 0x0082;
 const BR_TABLE: u16 = 0x0083;
 const RETURN: u16 = 0x0084;
 const TRAP: u16 = 0x0085;
+const CALL: u16 = 0x0086;
+const CALL_INDIRECT: u16 = 0x0087;
+const MEMORY_SIZE: u16 = 0x0088;
+const MEMORY_GROW: u16 = 0x0089;
+const MEMORY_COPY: u16 = 0x008a;
+const GLOBAL_GET: u16 = 0x008b;
+const GLOBAL_SET: u16 = 0x008c;
+
+const TYPE_I32: u8 = 0x7f;
+const TYPE_I64: u8 = 0x7e;
+const NULL_ENTRY: u32 = u32::MAX;
 
 macro_rules! define_codec {
     (
         unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
-        binary { $($b_code:literal $bi_code:literal $b_var:ident $bi_var:ident $b_op:ident $b_eval:ident $b_kind:ident,)* }
+        unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
+        binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
         compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
+        load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
+        store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
     ) => {
         fn encode_record(instruction: Instruction) -> [u16; 4] {
             match instruction {
                 Instruction::Const { dst, value } => [CONST, dst, value as u16, (value >> 16) as u16],
                 Instruction::Move { dst, src } => [MOVE, dst, src, 0],
+                Instruction::Move64 { dst, src } => [MOVE64, dst, src, 0],
                 $( Instruction::$u_var { dst, src } => [$u_code, dst, src, 0], )*
+                $( Instruction::$w_var { dst, src } => [$w_code, dst, src, 0], )*
                 $(
                     Instruction::$b_var { dst, lhs, rhs } => [$b_code, dst, lhs, rhs],
                     Instruction::$bi_var { dst, lhs, rhs } => [$bi_code, dst, lhs, rhs as u16],
+                    Instruction::$q_var { dst, lhs, rhs } => [$q_code, dst, lhs, rhs],
+                    Instruction::$qi_var { dst, lhs, rhs } => [$qi_code, dst, lhs, rhs as u16],
                 )*
                 Instruction::Select { dst, src, cond } => [SELECT, dst, src, cond],
+                Instruction::Select64 { dst, src, cond } => [SELECT64, dst, src, cond],
+                $(
+                    Instruction::$l_var { dst, base, offset } => [$l_code, dst, base, offset],
+                    Instruction::$ll_var { dst, base } => [$ll_code, dst, base, 0],
+                )*
+                $(
+                    Instruction::$s_var { src, base, offset } => [$s_code, src, base, offset],
+                    Instruction::$sl_var { src, base } => [$sl_code, src, base, 0],
+                )*
+                Instruction::Offset { value } => [OFFSET, 0, value as u16, (value >> 16) as u16],
+                Instruction::MemorySize { dst } => [MEMORY_SIZE, dst, 0, 0],
+                Instruction::MemoryGrow { dst, delta } => [MEMORY_GROW, dst, delta, 0],
+                Instruction::MemoryCopy { dst, src, len } => [MEMORY_COPY, dst, src, len],
+                Instruction::GlobalGet { dst, cell } => [GLOBAL_GET, dst, cell, 0],
+                Instruction::GlobalSet { src, cell } => [GLOBAL_SET, src, cell, 0],
                 Instruction::Br { target } => [BR, target, 0, 0],
                 Instruction::BrEqz { cond, target } => [BR_EQZ, cond, target, 0],
                 Instruction::BrNez { cond, target } => [BR_NEZ, cond, target, 0],
@@ -47,6 +91,8 @@ macro_rules! define_codec {
                     Instruction::$ci_var { lhs, rhs, target } => [$ci_code, lhs, rhs as u16, target],
                 )*
                 Instruction::BrTable { index, len } => [BR_TABLE, index, len, 0],
+                Instruction::Call { func, base } => [CALL, func, base, 0],
+                Instruction::CallIndirect { sig, base, index } => [CALL_INDIRECT, sig, base, index],
                 Instruction::Return { base, count } => [RETURN, base, count, 0],
                 Instruction::Trap { code } => [TRAP, code as u16, 0, 0],
             }
@@ -57,12 +103,31 @@ macro_rules! define_codec {
             let (instruction, unused) = match opcode {
                 CONST => (Instruction::Const { dst: a, value: b as u32 | (c as u32) << 16 }, 0),
                 MOVE => (Instruction::Move { dst: a, src: b }, c),
+                MOVE64 => (Instruction::Move64 { dst: a, src: b }, c),
                 $( $u_code => (Instruction::$u_var { dst: a, src: b }, c), )*
+                $( $w_code => (Instruction::$w_var { dst: a, src: b }, c), )*
                 $(
                     $b_code => (Instruction::$b_var { dst: a, lhs: b, rhs: c }, 0),
                     $bi_code => (Instruction::$bi_var { dst: a, lhs: b, rhs: c as i16 }, 0),
+                    $q_code => (Instruction::$q_var { dst: a, lhs: b, rhs: c }, 0),
+                    $qi_code => (Instruction::$qi_var { dst: a, lhs: b, rhs: c as i16 }, 0),
                 )*
                 SELECT => (Instruction::Select { dst: a, src: b, cond: c }, 0),
+                SELECT64 => (Instruction::Select64 { dst: a, src: b, cond: c }, 0),
+                $(
+                    $l_code => (Instruction::$l_var { dst: a, base: b, offset: c }, 0),
+                    $ll_code => (Instruction::$ll_var { dst: a, base: b }, c),
+                )*
+                $(
+                    $s_code => (Instruction::$s_var { src: a, base: b, offset: c }, 0),
+                    $sl_code => (Instruction::$sl_var { src: a, base: b }, c),
+                )*
+                OFFSET => (Instruction::Offset { value: b as u32 | (c as u32) << 16 }, a),
+                MEMORY_SIZE => (Instruction::MemorySize { dst: a }, b | c),
+                MEMORY_GROW => (Instruction::MemoryGrow { dst: a, delta: b }, c),
+                MEMORY_COPY => (Instruction::MemoryCopy { dst: a, src: b, len: c }, 0),
+                GLOBAL_GET => (Instruction::GlobalGet { dst: a, cell: b }, c),
+                GLOBAL_SET => (Instruction::GlobalSet { src: a, cell: b }, c),
                 BR => (Instruction::Br { target: a }, b | c),
                 BR_EQZ => (Instruction::BrEqz { cond: a, target: b }, c),
                 BR_NEZ => (Instruction::BrNez { cond: a, target: b }, c),
@@ -71,6 +136,8 @@ macro_rules! define_codec {
                     $ci_code => (Instruction::$ci_var { lhs: a, rhs: b as i16, target: c }, 0),
                 )*
                 BR_TABLE => (Instruction::BrTable { index: a, len: b }, c),
+                CALL => (Instruction::Call { func: a, base: b }, c),
+                CALL_INDIRECT => (Instruction::CallIndirect { sig: a, base: b, index: c }, 0),
                 RETURN => (Instruction::Return { base: a, count: b }, c),
                 TRAP => {
                     let code = u8::try_from(a)
@@ -94,29 +161,52 @@ for_each_instruction_family!(define_codec);
 impl Module {
     /// Encodes the module in the v2 wire format.
     pub fn encode(&self) -> Vec<u8> {
-        let records: usize = self.functions.iter().map(|f| f.code.len()).sum();
-        let mut bytes = Vec::with_capacity(11 + 12 * self.functions.len() + 8 * records);
-        bytes.extend_from_slice(&[RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V2]);
-        bytes.extend_from_slice(&self.entry.to_le_bytes());
-        // a Wasm module holds at most a million functions, and the decoder reads the count as `u32`
-        bytes.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
-        for function in &self.functions {
-            for field in [
-                function.params,
-                function.results,
-                function.locals,
-                function.registers,
-            ] {
-                bytes.extend_from_slice(&field.to_le_bytes());
+        let mut writer = Writer { bytes: Vec::new() };
+        writer
+            .bytes
+            .extend_from_slice(&[RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V2]);
+        writer.u32(self.entry);
+        writer.count(self.signatures.len());
+        for Signature { params, results } in &self.signatures {
+            // the module check bounds the registers of both, and so their counts, by `u16::MAX`
+            writer.u16(params.len() as u16);
+            writer.u16(results.len() as u16);
+            for ty in params.iter().chain(results) {
+                writer.bytes.push(match ty {
+                    ValueType::I32 => TYPE_I32,
+                    ValueType::I64 => TYPE_I64,
+                });
             }
-            bytes.extend_from_slice(&(function.code.len() as u32).to_le_bytes());
+        }
+        writer.count(self.functions.len());
+        for function in &self.functions {
+            writer.u16(function.signature);
+            writer.u16(function.locals);
+            writer.u16(function.registers);
+            writer.count(function.code.len());
             for &instruction in &function.code {
                 for field in encode_record(instruction) {
-                    bytes.extend_from_slice(&field.to_le_bytes());
+                    writer.u16(field);
                 }
             }
         }
-        bytes
+        writer.u32(self.memory.initial_pages);
+        writer.u32(self.memory.page_limit);
+        writer.count(self.memory.data.len());
+        for DataSegment { offset, bytes } in &self.memory.data {
+            writer.u32(*offset);
+            writer.count(bytes.len());
+            writer.bytes.extend_from_slice(bytes);
+        }
+        writer.count(self.globals.len());
+        for &value in &self.globals {
+            writer.u32(value);
+        }
+        writer.count(self.table.len());
+        for entry in &self.table {
+            writer.u32(entry.unwrap_or(NULL_ENTRY));
+        }
+        writer.bytes
     }
 
     /// Decodes a module from the v2 wire format and runs the module check on it.
@@ -124,8 +214,8 @@ impl Module {
     /// # Errors
     ///
     /// [`Error::Decode`] for a wrong magic or version, missing or trailing bytes, an unknown
-    /// opcode or trap code, or a nonzero unused field; [`Error::Check`] for a module that
-    /// decodes but fails the module check.
+    /// opcode, trap code or value type, or a nonzero unused field; [`Error::Check`] for a module
+    /// that decodes but fails the module check.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader { bytes };
         if reader.take::<2>()? != [RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1] {
@@ -136,29 +226,76 @@ impl Module {
             return Err(DecodeError::UnsupportedVersion(version).into());
         }
         let entry = reader.u32()?;
-        let count = reader.u32()?;
-        let mut functions = Vec::new();
-        for _ in 0..count {
+        let signatures = reader.list(4, |reader| {
             let params = reader.u16()?;
             let results = reader.u16()?;
-            let locals = reader.u16()?;
-            let registers = reader.u16()?;
-            let len = reader.u32()? as usize;
-            // each record is 8 bytes: a count the input cannot hold fails before allocating
-            if len > reader.bytes.len() / 8 {
-                return Err(DecodeError::UnexpectedEnd.into());
-            }
-            let mut code = Vec::with_capacity(len);
-            for _ in 0..len {
-                let record = [reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?];
-                code.push(decode_record(record)?);
-            }
-            functions.push(Function::new(params, results, locals, registers, code));
-        }
+            Ok(Signature::new(
+                (0..params)
+                    .map(|_| reader.value_type())
+                    .collect::<Result<_, _>>()?,
+                (0..results)
+                    .map(|_| reader.value_type())
+                    .collect::<Result<_, _>>()?,
+            ))
+        })?;
+        let functions = reader.list(10, |reader| {
+            Ok(Body {
+                signature: reader.u16()?,
+                locals: reader.u16()?,
+                registers: reader.u16()?,
+                code: reader.list(8, |reader| {
+                    decode_record([reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?])
+                })?,
+            })
+        })?;
+        let memory = Memory {
+            initial_pages: reader.u32()?,
+            page_limit: reader.u32()?,
+            data: reader.list(8, |reader| {
+                Ok(DataSegment {
+                    offset: reader.u32()?,
+                    bytes: {
+                        let len = reader.u32()? as usize;
+                        reader.slice(len)?.to_vec()
+                    },
+                })
+            })?,
+        };
+        let globals = reader.list(4, Reader::u32)?;
+        let table = reader.list(4, |reader| {
+            Ok(Some(reader.u32()?).filter(|&entry| entry != NULL_ENTRY))
+        })?;
         if !reader.bytes.is_empty() {
             return Err(DecodeError::TrailingBytes.into());
         }
-        Ok(Self::from_parts(entry, functions)?)
+        Ok(Self::from_parts(Parts {
+            entry,
+            signatures,
+            functions,
+            memory,
+            globals,
+            table,
+        })?)
+    }
+}
+
+struct Writer {
+    bytes: Vec<u8>,
+}
+
+impl Writer {
+    fn u16(&mut self, value: u16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// The length of a list, which came from a Wasm binary or this encoding, both of which
+    /// count in `u32`.
+    fn count(&mut self, len: usize) {
+        self.u32(len as u32);
     }
 }
 
@@ -166,7 +303,7 @@ struct Reader<'a> {
     bytes: &'a [u8],
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         let (head, rest) = self
             .bytes
@@ -176,11 +313,46 @@ impl Reader<'_> {
         Ok(*head)
     }
 
+    fn slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+        let (head, rest) = self
+            .bytes
+            .split_at_checked(len)
+            .ok_or(DecodeError::UnexpectedEnd)?;
+        self.bytes = rest;
+        Ok(head)
+    }
+
     fn u16(&mut self) -> Result<u16, DecodeError> {
         self.take().map(u16::from_le_bytes)
     }
 
     fn u32(&mut self) -> Result<u32, DecodeError> {
         self.take().map(u32::from_le_bytes)
+    }
+
+    fn value_type(&mut self) -> Result<ValueType, DecodeError> {
+        match self.take()? {
+            [TYPE_I32] => Ok(ValueType::I32),
+            [TYPE_I64] => Ok(ValueType::I64),
+            [byte] => Err(DecodeError::UnknownValueType(byte)),
+        }
+    }
+
+    /// A `u32` count and that many items of at least `item_bytes` bytes each; a count the input
+    /// cannot hold fails before anything is allocated for it.
+    fn list<T>(
+        &mut self,
+        item_bytes: usize,
+        item: impl Fn(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
+        let count = self.u32()? as usize;
+        if count > self.bytes.len() / item_bytes {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(item(self)?);
+        }
+        Ok(items)
     }
 }

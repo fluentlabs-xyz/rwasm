@@ -1,57 +1,67 @@
 mod function;
+mod operator;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    v2::{Error, Module},
-    CompilationConfig,
+    compiler::compiled_expr::CompiledExpr,
+    v2::{
+        module::{DataSegment, Memory, Parts, Signature},
+        Error, Module, ValueType,
+    },
+    CompilationConfig, N_MAX_TABLE_SIZE,
 };
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use function::FunctionTranslator;
+use hashbrown::HashMap;
 use wasmparser::{
-    ExternalKind, FuncType, FuncValidatorAllocations, Parser, Payload, ValType, ValidPayload,
-    Validator, WasmModuleResources,
+    ConstExpr, DataKind, DataSectionReader, ElementItems, ElementKind, ElementSectionReader,
+    ExternalKind, FuncValidatorAllocations, GlobalSectionReader, MemorySectionReader, Parser,
+    Payload, RefType, TableInit, TableSectionReader, TypeSectionReader, ValType, ValidPayload,
+    Validator,
 };
+
+/// Every index a `u16` operand names: functions, signatures and global cells.
+const MAX_INDICES: usize = 1 << 16;
 
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
 /// translates every function; the entry is the function exported as `entry`.
-pub(crate) fn compile(wasm: &[u8], entry: &str) -> Result<Module, Error> {
+pub(crate) fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
     let mut parser = Parser::new(0);
     parser.set_features(features);
     let mut entry_index = None;
-    let mut functions = Vec::new();
     let mut allocations = FuncValidatorAllocations::default();
+    let mut declarations = Declarations::default();
+    let mut parts = Parts::default();
     for payload in parser.parse_all(wasm) {
         let payload = payload?;
         let valid = validator.payload(&payload)?;
         match &payload {
+            Payload::TypeSection(section) => declarations.read_types(section)?,
             Payload::ImportSection(section) if section.count() > 0 => {
                 return Err(Error::Unsupported("imports"));
             }
-            Payload::MemorySection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("memories"));
+            Payload::FunctionSection(section) => {
+                for index in section.clone() {
+                    declarations.functions.push(index?);
+                }
+                if declarations.functions.len() > MAX_INDICES {
+                    return Err(Error::Unsupported("more than 65536 functions"));
+                }
             }
-            Payload::DataSection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("data segments"));
-            }
-            Payload::DataCountSection { count, .. } if *count > 0 => {
-                return Err(Error::Unsupported("data segments"));
-            }
-            Payload::TableSection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("tables"));
-            }
-            Payload::ElementSection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("element segments"));
-            }
-            Payload::GlobalSection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("globals"));
-            }
+            Payload::TableSection(section) => parts.table = read_table(section)?,
+            Payload::MemorySection(section) => parts.memory = read_memory(section, page_limit)?,
             Payload::TagSection(section) if section.count() > 0 => {
                 return Err(Error::Unsupported("tags"));
             }
+            Payload::GlobalSection(section) => {
+                parts.globals = declarations.read_globals(section)?;
+            }
             Payload::StartSection { .. } => return Err(Error::Unsupported("start functions")),
+            Payload::ElementSection(section) => read_elements(section, &mut parts.table)?,
+            Payload::DataSection(section) => parts.memory.data = read_data(section)?,
             Payload::ExportSection(section) => {
                 for export in section.clone() {
                     let export = export?;
@@ -64,37 +74,205 @@ pub(crate) fn compile(wasm: &[u8], entry: &str) -> Result<Module, Error> {
         }
         if let ValidPayload::Func(to_validate, body) = valid {
             let mut validator = to_validate.into_validator(allocations);
-            let func_type = function_type(&validator, validator.index())?;
-            let function = FunctionTranslator::new(func_type).translate(&mut validator, &body)?;
-            functions.push(function);
+            let signature = declarations.signature_of_function(validator.index())?;
+            let function = FunctionTranslator::new(&declarations, signature)
+                .translate(&mut validator, &body)?;
+            parts.functions.push(function);
             allocations = validator.into_allocations();
         }
     }
-    let entry = entry_index.ok_or(Error::MissingEntry)?;
-    Ok(Module::from_parts(entry, functions)?)
+    parts.entry = entry_index.ok_or(Error::MissingEntry)?;
+    parts.signatures = declarations.signatures;
+    Ok(Module::from_parts(parts)?)
 }
 
-/// The signature of function `index`, rejected unless every param and result is i32.
-fn function_type<R: WasmModuleResources>(
-    validator: &wasmparser::FuncValidator<R>,
-    index: u32,
-) -> Result<FuncType, Error> {
-    let resources = validator.resources();
-    let id = resources
-        .type_id_of_function(index)
-        .expect("the validator knows the type of every function it hands out");
-    let func_type = resources.sub_type_at_id(id).unwrap_func().clone();
-    ensure_i32(func_type.params())?;
-    ensure_i32(func_type.results())?;
-    Ok(func_type)
+/// What function bodies name by index, read from the sections before the code.
+#[derive(Default)]
+struct Declarations {
+    signatures: Vec<Signature>,
+    /// Per Wasm type the index of its signature, or `None` for a type that uses values outside
+    /// the subset: declaring one is no error, using it is.
+    types: Vec<Option<u16>>,
+    /// The Wasm type of each function.
+    functions: Vec<u32>,
+    globals: Vec<Global>,
 }
 
-fn ensure_i32(types: &[ValType]) -> Result<(), Error> {
-    if types.iter().all(|ty| *ty == ValType::I32) {
+/// How code reads a Wasm global.
+#[derive(Debug, Clone, Copy)]
+enum Global {
+    /// An immutable global is the constant it was initialized with.
+    Constant { value: u64, ty: ValueType },
+    /// A mutable one lives in the global cells from `cell` on, one per word.
+    Cells { cell: u16, ty: ValueType },
+}
+
+impl Declarations {
+    fn read_types(&mut self, section: &TypeSectionReader) -> Result<(), Error> {
+        let mut indices = HashMap::new();
+        for ty in section.clone().into_iter_err_on_gc_types() {
+            let ty = ty?;
+            let (Ok(params), Ok(results)) = (value_types(ty.params()), value_types(ty.results()))
+            else {
+                self.types.push(None);
+                continue;
+            };
+            let signature = Signature::new(params, results);
+            let index = *indices.entry(signature.clone()).or_insert_with(|| {
+                self.signatures.push(signature);
+                self.signatures.len() - 1
+            });
+            let index = u16::try_from(index)
+                .map_err(|_| Error::Unsupported("more than 65536 signatures"))?;
+            self.types.push(Some(index));
+        }
         Ok(())
-    } else {
-        Err(Error::Unsupported("types other than i32"))
     }
+
+    /// Reads the globals and returns the initial values of the cells the mutable ones occupy.
+    fn read_globals(&mut self, section: &GlobalSectionReader) -> Result<Vec<u32>, Error> {
+        let mut cells = Vec::new();
+        for global in section.clone() {
+            let global = global?;
+            let ty = value_type(global.ty.content_type)?;
+            let value = evaluate(global.init_expr)?;
+            self.globals.push(if global.ty.mutable {
+                let cell = u16::try_from(cells.len())
+                    .map_err(|_| Error::Unsupported("more than 65536 global cells"))?;
+                cells.push(value as u32);
+                if ty == ValueType::I64 {
+                    cells.push((value >> 32) as u32);
+                }
+                Global::Cells { cell, ty }
+            } else {
+                Global::Constant { value, ty }
+            });
+        }
+        if cells.len() > MAX_INDICES {
+            return Err(Error::Unsupported("more than 65536 global cells"));
+        }
+        Ok(cells)
+    }
+
+    /// The signature of the Wasm type `index`.
+    fn signature_of_type(&self, index: u32) -> Result<u16, Error> {
+        self.types[index as usize].ok_or(UNSUPPORTED_TYPE)
+    }
+
+    /// The signature of the Wasm function `index`.
+    fn signature_of_function(&self, index: u32) -> Result<u16, Error> {
+        self.signature_of_type(self.functions[index as usize])
+    }
+}
+
+const UNSUPPORTED_TYPE: Error = Error::Unsupported("types other than i32 and i64");
+
+fn value_type(ty: ValType) -> Result<ValueType, Error> {
+    match ty {
+        ValType::I32 => Ok(ValueType::I32),
+        ValType::I64 => Ok(ValueType::I64),
+        ValType::F32 | ValType::F64 | ValType::V128 | ValType::Ref(_) => Err(UNSUPPORTED_TYPE),
+    }
+}
+
+fn value_types(types: &[ValType]) -> Result<Vec<ValueType>, Error> {
+    types.iter().map(|&ty| value_type(ty)).collect()
+}
+
+/// The bits of a constant expression; an i32 is sign-extended.
+///
+/// Validation lets only an imported global into one, and the subset has no imports, so no
+/// expression needs a value from outside itself.
+fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
+    CompiledExpr::new(expr)
+        .ok()
+        .and_then(|expr| expr.eval_const())
+        .map(|value| value as u64)
+        .ok_or(Error::Unsupported("this constant expression"))
+}
+
+fn read_memory(section: &MemorySectionReader, page_limit: u32) -> Result<Memory, Error> {
+    let mut memory = Memory::default();
+    // validation allows one memory, of at most 65,536 pages
+    for ty in section.clone() {
+        let ty = ty?;
+        memory.initial_pages = ty.initial as u32;
+        memory.page_limit = ty
+            .maximum
+            .map_or(page_limit, |maximum| page_limit.min(maximum as u32));
+    }
+    Ok(memory)
+}
+
+fn read_data(section: &DataSectionReader) -> Result<Vec<DataSegment>, Error> {
+    let mut data = Vec::new();
+    for segment in section.clone() {
+        let segment = segment?;
+        let DataKind::Active { offset_expr, .. } = segment.kind else {
+            return Err(Error::Unsupported("passive data segments"));
+        };
+        data.push(DataSegment {
+            offset: evaluate(offset_expr)? as u32,
+            bytes: segment.data.to_vec(),
+        });
+    }
+    Ok(data)
+}
+
+fn read_table(section: &TableSectionReader) -> Result<Vec<Option<u32>>, Error> {
+    if section.count() > 1 {
+        return Err(Error::Unsupported("more than one table"));
+    }
+    let mut entries = Vec::new();
+    for table in section.clone() {
+        let table = table?;
+        if table.ty.element_type != RefType::FUNCREF {
+            return Err(Error::Unsupported(
+                "tables of references other than funcref",
+            ));
+        }
+        if !matches!(table.init, TableInit::RefNull) {
+            return Err(Error::Unsupported("table initializers"));
+        }
+        if table.ty.initial > u64::from(N_MAX_TABLE_SIZE) {
+            return Err(Error::Unsupported("tables of more than 1024 entries"));
+        }
+        entries = vec![None; table.ty.initial as usize];
+    }
+    Ok(entries)
+}
+
+/// Writes the active element segments of `section` into `table`, in order.
+fn read_elements(section: &ElementSectionReader, table: &mut [Option<u32>]) -> Result<(), Error> {
+    for (index, segment) in section.clone().into_iter().enumerate() {
+        let segment = segment?;
+        let offset = match segment.kind {
+            ElementKind::Active { offset_expr, .. } => evaluate(offset_expr)? as u32 as usize,
+            ElementKind::Passive => return Err(Error::Unsupported("passive element segments")),
+            ElementKind::Declared => return Err(Error::Unsupported("declared element segments")),
+        };
+        let functions = match segment.items {
+            ElementItems::Functions(items) => items
+                .into_iter()
+                .map(|function| Ok(Some(function?)))
+                .collect::<Result<Vec<_>, Error>>()?,
+            // validation leaves `ref.func` and `ref.null` in a funcref table without imports
+            ElementItems::Expressions(_, items) => items
+                .into_iter()
+                .map(|expr| {
+                    let expr = CompiledExpr::new(expr?)
+                        .map_err(|_| Error::Unsupported("this constant expression"))?;
+                    Ok(expr.funcref())
+                })
+                .collect::<Result<Vec<_>, Error>>()?,
+        };
+        table
+            .get_mut(offset..)
+            .and_then(|entries| entries.get_mut(..functions.len()))
+            .ok_or(Error::ElementSegmentOutOfRange { segment: index })?
+            .copy_from_slice(&functions);
+    }
+    Ok(())
 }
 
 fn unsupported_operator(operator: &wasmparser::Operator) -> Error {

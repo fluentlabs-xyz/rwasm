@@ -11,7 +11,7 @@ use crate::{
 use alloc::vec;
 
 fn compile(wat: &str) -> Module {
-    Module::compile(&wat::parse_str(wat).unwrap(), "main").unwrap()
+    Module::compile(&wat::parse_str(wat).unwrap(), "main", 1024).unwrap()
 }
 
 fn small() -> Module {
@@ -39,13 +39,43 @@ fn a_small_module_encodes_to_the_documented_bytes() {
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, // magic, version 2
         0, 0, 0, 0, // entry
+        1, 0, 0, 0, // one signature
+        1, 0, 1, 0, 0x7f, 0x7f, // one param and one result, both i32
         1, 0, 0, 0, // one function
-        1, 0, 1, 0, 0, 0, 3, 0, // params, results, locals, registers
+        0, 0, 0, 0, 3, 0, // signature, locals, registers
         2, 0, 0, 0, // two instructions
         0x40, 0, 1, 0, 0, 0, 1, 0, // I32AddImm r1, r0, 1
         0x84, 0, 1, 0, 1, 0, 0, 0, // Return r1, 1
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // no pages, limit 0, no data
+        0, 0, 0, 0, // no global cells
+        0, 0, 0, 0, // no table entries
     ];
     assert_eq!(small().encode(), expected);
+}
+
+#[test]
+fn every_part_of_a_module_encodes_to_the_documented_bytes() {
+    let module = compile(
+        r#"(module (memory 1 2) (data (i32.const 3) "ab")
+            (global (mut i64) (i64.const 0x200000001)) (table 2 funcref) (elem (i32.const 1) $f)
+            (func $f (export "main") (param i64) (local i32)
+              local.get 1 local.get 0 i64.store offset=0x12345))"#,
+    );
+    let expected: &[u8] = &[
+        0xef, 0x52, 0x02, 0, 0, 0, 0, // header, entry
+        1, 0, 0, 0, 1, 0, 0, 0, 0x7e, // one signature of one i64 param
+        1, 0, 0, 0, 0, 0, 1, 0, 6, 0, // one function of one local and six registers
+        3, 0, 0, 0, // three instructions
+        0x33, 1, 0, 0, 2, 0, 0, 0, // I64StoreLong r0, r2
+        0x06, 0, 0, 0, 0x45, 0x23, 1, 0, // Offset 0x12345
+        0x84, 0, 3, 0, 0, 0, 0, 0, // Return r3, 0
+        1, 0, 0, 0, 2, 0, 0, 0, // one page, limit 2
+        1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, b'a', b'b', // one segment at 3
+        2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, // two global cells
+        2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, // a null entry and function 0
+    ];
+    assert_eq!(module.encode(), expected);
+    assert_eq!(Module::decode(expected).unwrap(), module);
 }
 
 fn decode_error(bytes: &[u8]) -> DecodeError {
@@ -55,10 +85,13 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
     }
 }
 
+/// Where the first record of [`small`] starts in its encoding.
+const RECORDS: usize = 31;
+
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
     let mut bytes = small().encode();
-    let at = 23 + 8 * record + 2 * field;
+    let at = RECORDS + 8 * record + 2 * field;
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
     bytes
 }
@@ -94,9 +127,17 @@ fn decoding_rejects_malformed_bytes() {
         DecodeError::NonzeroUnusedField { opcode: 0x84 }
     );
     let mut trap = patched(1, 0, 0x85);
-    trap[23 + 8 + 2..23 + 16].fill(0);
-    trap[23 + 8 + 2] = 0x42;
+    trap[RECORDS + 8 + 2..RECORDS + 16].fill(0);
+    trap[RECORDS + 8 + 2] = 0x42;
     assert_eq!(decode_error(&trap), DecodeError::UnknownTrapCode(0x42));
+    // the result type of the only signature
+    let mut float = bytes.clone();
+    float[16] = 0x7d;
+    assert_eq!(decode_error(&float), DecodeError::UnknownValueType(0x7d));
+    // a signature count no input of this size holds
+    let mut count = bytes;
+    count[7..11].fill(0xff);
+    assert_eq!(decode_error(&count), DecodeError::UnexpectedEnd);
 }
 
 #[test]
@@ -129,16 +170,27 @@ fn v1_refuses_a_v2_binary() {
     );
 }
 
-fn function(params: u16, results: u16, registers: u16, code: Vec<Instruction>) -> Function {
-    Function::new(params, results, 0, registers, code)
+/// A module of one function of `params` i32 params and `results` i32 results.
+fn parts(params: u16, results: u16, registers: u16, code: Vec<Instruction>) -> Parts {
+    let words = |count| vec![ValueType::I32; count as usize];
+    Parts {
+        signatures: vec![Signature::new(words(params), words(results))],
+        functions: vec![Body {
+            signature: 0,
+            locals: 0,
+            registers,
+            code,
+        }],
+        ..Parts::default()
+    }
 }
 
-fn check(functions: Vec<Function>) -> Result<(), CheckError> {
-    Module::from_parts(0, functions).map(|_| ())
+fn check(parts: Parts) -> Result<(), CheckError> {
+    Module::from_parts(parts).map(|_| ())
 }
 
-fn rule(function: Function) -> FunctionRule {
-    match check(vec![function]) {
+fn rule(parts: Parts) -> FunctionRule {
+    match check(parts) {
         Err(CheckError::Function { function: 0, rule }) => rule,
         other => panic!("expected the function to fail the check, got {other:?}"),
     }
@@ -148,9 +200,12 @@ const RETURN_NOTHING: Instruction = Return { base: 0, count: 0 };
 
 #[test]
 fn the_check_rejects_a_module_without_functions_or_entry() {
-    assert_eq!(check(vec![]), Err(CheckError::NoFunctions));
+    assert_eq!(check(Parts::default()), Err(CheckError::NoFunctions));
     assert_eq!(
-        Module::from_parts(1, vec![function(0, 0, 0, vec![RETURN_NOTHING])]),
+        check(Parts {
+            entry: 1,
+            ..parts(0, 0, 0, vec![RETURN_NOTHING])
+        }),
         Err(CheckError::EntryOutOfRange {
             entry: 1,
             functions: 1
@@ -159,9 +214,213 @@ fn the_check_rejects_a_module_without_functions_or_entry() {
 }
 
 #[test]
-fn the_check_rejects_a_frame_smaller_than_params_and_locals() {
+fn the_check_bounds_the_signatures() {
+    let mut missing = parts(0, 0, 0, vec![RETURN_NOTHING]);
+    missing.functions[0].signature = 1;
     assert_eq!(
-        rule(Function::new(4, 0, 2, 5, vec![RETURN_NOTHING])),
+        rule(missing),
+        FunctionRule::SignatureOutOfRange { signature: 1 }
+    );
+    let mut large = parts(0, 0, 0, vec![RETURN_NOTHING]);
+    large
+        .signatures
+        .push(Signature::new(vec![], vec![ValueType::I64; 32768]));
+    assert_eq!(
+        check(large),
+        Err(CheckError::SignatureTooLarge { signature: 1 })
+    );
+}
+
+#[test]
+fn the_check_bounds_the_memory_and_its_data() {
+    let module = |initial_pages, page_limit, offset| Parts {
+        memory: Memory {
+            initial_pages,
+            page_limit,
+            data: vec![DataSegment {
+                offset,
+                bytes: vec![1; 4],
+            }],
+        },
+        ..parts(0, 0, 0, vec![RETURN_NOTHING])
+    };
+    assert_eq!(check(module(1, 1, 65532)), Ok(()));
+    assert_eq!(
+        check(module(1, 1, 65533)),
+        Err(CheckError::DataSegmentOutOfRange { segment: 0 })
+    );
+    assert_eq!(
+        check(module(1, 1, u32::MAX)),
+        Err(CheckError::DataSegmentOutOfRange { segment: 0 })
+    );
+    assert_eq!(
+        check(module(2, 1, 0)),
+        Err(CheckError::MemoryAboveLimit {
+            initial_pages: 2,
+            page_limit: 1
+        })
+    );
+    assert_eq!(check(module(1, 65536, 0)), Ok(()));
+    assert_eq!(
+        check(module(1, 65537, 0)),
+        Err(CheckError::PageLimitTooLarge { page_limit: 65537 })
+    );
+}
+
+#[test]
+fn the_check_bounds_the_functions_of_the_table() {
+    let table = |entry| Parts {
+        table: vec![None, Some(entry)],
+        ..parts(0, 0, 0, vec![RETURN_NOTHING])
+    };
+    assert_eq!(check(table(0)), Ok(()));
+    assert_eq!(
+        check(table(1)),
+        Err(CheckError::TableEntryOutOfRange { entry: 1 })
+    );
+}
+
+#[test]
+fn the_check_bounds_the_global_cells() {
+    for access in [
+        |cell| GlobalGet { dst: 0, cell },
+        |cell| GlobalSet { src: 0, cell },
+    ] {
+        let module = |cell| Parts {
+            globals: vec![0; 2],
+            ..parts(0, 0, 1, vec![access(cell), RETURN_NOTHING])
+        };
+        assert_eq!(check(module(1)), Ok(()));
+        assert_eq!(
+            rule(module(2)),
+            FunctionRule::GlobalOutOfRange { pc: 0, cell: 2 }
+        );
+    }
+}
+
+/// The callee takes three words and returns one, or the reverse; its caller has five registers.
+#[test]
+fn the_check_bounds_the_frame_window_of_a_call() {
+    let wide = vec![ValueType::I64, ValueType::I32];
+    let narrow = vec![ValueType::I32];
+    for signature in [
+        Signature::new(wide.clone(), narrow.clone()),
+        Signature::new(narrow, wide),
+    ] {
+        for call in [
+            |base| Call { func: 1, base },
+            |base| CallIndirect {
+                sig: 1,
+                base,
+                index: 0,
+            },
+        ] {
+            let module = |base| {
+                let mut parts = parts(0, 0, 5, vec![call(base), RETURN_NOTHING]);
+                parts.signatures.push(signature.clone());
+                parts.functions.push(Body {
+                    signature: 1,
+                    locals: 0,
+                    registers: 3,
+                    code: vec![Br { target: 0 }],
+                });
+                parts
+            };
+            assert_eq!(check(module(2)), Ok(()));
+            assert_eq!(rule(module(3)), FunctionRule::CallOutOfRange { pc: 0 });
+            assert_eq!(
+                rule(module(u16::MAX)),
+                FunctionRule::CallOutOfRange { pc: 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn the_check_accepts_a_call_without_params_or_results_at_the_frame_end() {
+    let call = Call { func: 0, base: 3 };
+    assert_eq!(check(parts(0, 0, 3, vec![call, RETURN_NOTHING])), Ok(()));
+    let past = Call { func: 0, base: 4 };
+    assert_eq!(
+        rule(parts(0, 0, 3, vec![past, RETURN_NOTHING])),
+        FunctionRule::CallOutOfRange { pc: 0 }
+    );
+}
+
+#[test]
+fn the_check_rejects_a_call_of_nothing() {
+    assert_eq!(
+        rule(parts(
+            0,
+            0,
+            0,
+            vec![Call { func: 1, base: 0 }, RETURN_NOTHING]
+        )),
+        FunctionRule::CalleeOutOfRange { pc: 0, func: 1 }
+    );
+    let indirect = CallIndirect {
+        sig: 1,
+        base: 0,
+        index: 0,
+    };
+    assert_eq!(
+        rule(parts(0, 0, 1, vec![indirect, RETURN_NOTHING])),
+        FunctionRule::CallSignatureOutOfRange {
+            pc: 0,
+            signature: 1
+        }
+    );
+}
+
+#[test]
+fn the_check_ties_every_offset_record_to_a_long_access() {
+    let long = I32LoadLong { dst: 0, base: 0 };
+    let short = I32Load {
+        dst: 0,
+        base: 0,
+        offset: 0,
+    };
+    let offset = Offset { value: 0 };
+    let jump = |target| BrEqz { cond: 0, target };
+    let code = |code: &[Instruction]| parts(0, 0, 1, [code, &[RETURN_NOTHING]].concat());
+    assert_eq!(check(code(&[jump(3), long, offset])), Ok(()));
+    assert_eq!(
+        rule(code(&[long, short])),
+        FunctionRule::MissingOffset { pc: 0 }
+    );
+    assert_eq!(
+        rule(code(&[I64StoreLong { src: 0, base: 0 }])),
+        FunctionRule::RegisterOutOfRange { pc: 0, reg: 0 }
+    );
+    assert_eq!(
+        rule(code(&[I32StoreLong { src: 0, base: 0 }])),
+        FunctionRule::MissingOffset { pc: 0 }
+    );
+    assert_eq!(rule(code(&[offset])), FunctionRule::StrayOffset { pc: 0 });
+    assert_eq!(
+        rule(code(&[short, offset])),
+        FunctionRule::StrayOffset { pc: 1 }
+    );
+    assert_eq!(
+        rule(code(&[long, offset, offset])),
+        FunctionRule::StrayOffset { pc: 2 }
+    );
+    assert_eq!(
+        rule(code(&[jump(2), long, offset])),
+        FunctionRule::TargetIsOffset { pc: 0, target: 2 }
+    );
+    assert_eq!(
+        rule(parts(0, 0, 1, vec![long, offset])),
+        FunctionRule::NoTerminator
+    );
+}
+
+#[test]
+fn the_check_rejects_a_frame_smaller_than_params_and_locals() {
+    let mut small = parts(4, 0, 5, vec![RETURN_NOTHING]);
+    small.functions[0].locals = 2;
+    assert_eq!(
+        rule(small),
         FunctionRule::FrameTooSmall {
             params: 4,
             locals: 2,
@@ -173,13 +432,13 @@ fn the_check_rejects_a_frame_smaller_than_params_and_locals() {
 #[test]
 fn the_check_rejects_empty_and_oversized_code() {
     assert_eq!(
-        rule(function(0, 0, 0, vec![])),
+        rule(parts(0, 0, 0, vec![])),
         FunctionRule::CodeLength { len: 0 }
     );
     let mut code = vec![Br { target: 0 }; MAX_INSTRUCTIONS];
     code.push(RETURN_NOTHING);
     assert_eq!(
-        rule(function(0, 0, 0, code)),
+        rule(parts(0, 0, 0, code)),
         FunctionRule::CodeLength { len: 65537 }
     );
 }
@@ -187,67 +446,128 @@ fn the_check_rejects_empty_and_oversized_code() {
 macro_rules! register_operands {
     (
         unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
-        binary { $($b_code:literal $bi_code:literal $b_var:ident $bi_var:ident $b_op:ident $b_eval:ident $b_kind:ident,)* }
+        unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
+        binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
         compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
+        load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
+        store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
     ) => {
         vec![
-            |r| Const { dst: r, value: 0 },
-            |r| Move { dst: r, src: 0 },
-            |r| Move { dst: 0, src: r },
-            |r| Select { dst: r, src: 0, cond: 0 },
-            |r| Select { dst: 0, src: r, cond: 0 },
-            |r| Select { dst: 0, src: 0, cond: r },
-            |r| BrEqz { cond: r, target: 0 },
-            |r| BrNez { cond: r, target: 0 },
-            |r| BrTable { index: r, len: 1 },
+            (I32, |r| Const { dst: r, value: 0 }),
+            (I32, |r| Move { dst: r, src: 0 }),
+            (I32, |r| Move { dst: 0, src: r }),
+            (I64, |r| Move64 { dst: r, src: 0 }),
+            (I64, |r| Move64 { dst: 0, src: r }),
+            (I32, |r| Select { dst: r, src: 0, cond: 0 }),
+            (I32, |r| Select { dst: 0, src: r, cond: 0 }),
+            (I32, |r| Select { dst: 0, src: 0, cond: r }),
+            (I64, |r| Select64 { dst: r, src: 0, cond: 0 }),
+            (I64, |r| Select64 { dst: 0, src: r, cond: 0 }),
+            (I32, |r| Select64 { dst: 0, src: 0, cond: r }),
+            (I32, |r| MemorySize { dst: r }),
+            (I32, |r| MemoryGrow { dst: r, delta: 0 }),
+            (I32, |r| MemoryGrow { dst: 0, delta: r }),
+            (I32, |r| MemoryCopy { dst: r, src: 0, len: 0 }),
+            (I32, |r| MemoryCopy { dst: 0, src: r, len: 0 }),
+            (I32, |r| MemoryCopy { dst: 0, src: 0, len: r }),
+            (I32, |r| GlobalGet { dst: r, cell: 0 }),
+            (I32, |r| GlobalSet { src: r, cell: 0 }),
+            (I32, |r| BrEqz { cond: r, target: 0 }),
+            (I32, |r| BrNez { cond: r, target: 0 }),
+            (I32, |r| BrTable { index: r, len: 1 }),
+            (I32, |r| CallIndirect { sig: 0, base: 0, index: r }),
             $(
-                |r| $u_var { dst: r, src: 0 },
-                |r| $u_var { dst: 0, src: r },
+                (I32, |r| $u_var { dst: r, src: 0 }),
+                (I32, |r| $u_var { dst: 0, src: r }),
             )*
             $(
-                |r| $b_var { dst: r, lhs: 0, rhs: 0 },
-                |r| $b_var { dst: 0, lhs: r, rhs: 0 },
-                |r| $b_var { dst: 0, lhs: 0, rhs: r },
-                |r| $bi_var { dst: r, lhs: 0, rhs: 0 },
-                |r| $bi_var { dst: 0, lhs: r, rhs: 0 },
+                ($w_dst, |r| $w_var { dst: r, src: 0 }),
+                ($w_src, |r| $w_var { dst: 0, src: r }),
             )*
             $(
-                |r| $c_var { lhs: r, rhs: 0, target: 0 },
-                |r| $c_var { lhs: 0, rhs: r, target: 0 },
-                |r| $ci_var { lhs: r, rhs: 0, target: 0 },
+                (I32, |r| $b_var { dst: r, lhs: 0, rhs: 0 }),
+                (I32, |r| $b_var { dst: 0, lhs: r, rhs: 0 }),
+                (I32, |r| $b_var { dst: 0, lhs: 0, rhs: r }),
+                (I32, |r| $bi_var { dst: r, lhs: 0, rhs: 0 }),
+                (I32, |r| $bi_var { dst: 0, lhs: r, rhs: 0 }),
+                (result64!($b_kind), |r| $q_var { dst: r, lhs: 0, rhs: 0 }),
+                (I64, |r| $q_var { dst: 0, lhs: r, rhs: 0 }),
+                (I64, |r| $q_var { dst: 0, lhs: 0, rhs: r }),
+                (result64!($b_kind), |r| $qi_var { dst: r, lhs: 0, rhs: 0 }),
+                (I64, |r| $qi_var { dst: 0, lhs: r, rhs: 0 }),
+            )*
+            $(
+                (I32, |r| $c_var { lhs: r, rhs: 0, target: 0 }),
+                (I32, |r| $c_var { lhs: 0, rhs: r, target: 0 }),
+                (I32, |r| $ci_var { lhs: r, rhs: 0, target: 0 }),
+            )*
+            $(
+                ($l_value, |r| $l_var { dst: r, base: 0, offset: 0 }),
+                (I32, |r| $l_var { dst: 0, base: r, offset: 0 }),
+                ($l_value, |r| $ll_var { dst: r, base: 0 }),
+                (I32, |r| $ll_var { dst: 0, base: r }),
+            )*
+            $(
+                ($s_value, |r| $s_var { src: r, base: 0, offset: 0 }),
+                (I32, |r| $s_var { src: 0, base: r, offset: 0 }),
+                ($s_value, |r| $sl_var { src: r, base: 0 }),
+                (I32, |r| $sl_var { src: 0, base: r }),
             )*
         ]
     };
 }
 
+macro_rules! result64 {
+    (compare) => {
+        I32
+    };
+    ($pure_or_traps:ident) => {
+        I64
+    };
+}
+
 #[test]
+#[allow(non_upper_case_globals)]
 fn the_check_bounds_every_register_operand_of_every_instruction() {
-    let operands: Vec<fn(u16) -> Instruction> = for_each_instruction_family!(register_operands);
-    for operand in operands {
-        let code = |reg| vec![operand(reg), Br { target: 2 }, RETURN_NOTHING];
-        assert_eq!(
-            check(vec![function(0, 0, 4, code(3))]),
-            Ok(()),
-            "{:?}",
-            operand(3)
-        );
-        assert_eq!(
-            rule(function(0, 0, 4, code(4))),
-            FunctionRule::RegisterOutOfRange { pc: 0, reg: 4 },
-            "{:?}",
-            operand(4)
-        );
+    use ValueType::{I32, I64};
+    // the instruction list names the types in lower case
+    const i32: ValueType = I32;
+    const i64: ValueType = I64;
+    let operands: Vec<(ValueType, fn(u16) -> Instruction)> =
+        for_each_instruction_family!(register_operands);
+    for (ty, operand) in operands {
+        let module = |reg| {
+            let next = if operand(reg).is_long() {
+                Offset { value: 0 }
+            } else {
+                Br { target: 2 }
+            };
+            Parts {
+                globals: vec![0],
+                ..parts(0, 0, 4, vec![operand(reg), next, RETURN_NOTHING])
+            }
+        };
+        let last = 4 - ty.words() as u16;
+        assert_eq!(check(module(last)), Ok(()), "{:?}", operand(last));
+        for reg in [last + 1, u16::MAX] {
+            assert_eq!(
+                rule(module(reg)),
+                FunctionRule::RegisterOutOfRange { pc: 0, reg },
+                "{:?}",
+                operand(reg)
+            );
+        }
     }
 }
 
 #[test]
 fn the_check_rejects_a_return_past_the_frame_or_of_the_wrong_count() {
     assert_eq!(
-        rule(function(0, 2, 4, vec![Return { base: 3, count: 2 }])),
+        rule(parts(0, 2, 4, vec![Return { base: 3, count: 2 }])),
         FunctionRule::ReturnOutOfRange { pc: 0 }
     );
     assert_eq!(
-        rule(function(0, 1, 4, vec![Return { base: 0, count: 2 }])),
+        rule(parts(0, 1, 4, vec![Return { base: 0, count: 2 }])),
         FunctionRule::ReturnCount { pc: 0, count: 2 }
     );
 }
@@ -255,7 +575,7 @@ fn the_check_rejects_a_return_past_the_frame_or_of_the_wrong_count() {
 #[test]
 fn the_check_accepts_a_zero_result_return_at_the_frame_end() {
     assert_eq!(
-        check(vec![function(0, 0, 3, vec![Return { base: 3, count: 0 }])]),
+        check(parts(0, 0, 3, vec![Return { base: 3, count: 0 }])),
         Ok(())
     );
 }
@@ -263,7 +583,7 @@ fn the_check_accepts_a_zero_result_return_at_the_frame_end() {
 #[test]
 fn the_check_rejects_a_target_outside_the_code() {
     assert_eq!(
-        rule(function(
+        rule(parts(
             0,
             0,
             1,
@@ -276,7 +596,7 @@ fn the_check_rejects_a_target_outside_the_code() {
 #[test]
 fn the_check_rejects_a_malformed_branch_table() {
     assert_eq!(
-        rule(function(
+        rule(parts(
             0,
             0,
             1,
@@ -285,7 +605,7 @@ fn the_check_rejects_a_malformed_branch_table() {
         FunctionRule::EmptyBranchTable { pc: 0 }
     );
     assert_eq!(
-        rule(function(
+        rule(parts(
             0,
             0,
             1,
@@ -299,7 +619,7 @@ fn the_check_rejects_a_malformed_branch_table() {
         FunctionRule::BranchTableRecords { pc: 0 }
     );
     assert_eq!(
-        rule(function(
+        rule(parts(
             0,
             0,
             1,
@@ -312,7 +632,7 @@ fn the_check_rejects_a_malformed_branch_table() {
 #[test]
 fn the_check_rejects_code_that_does_not_end_in_a_terminator() {
     assert_eq!(
-        rule(function(
+        rule(parts(
             0,
             0,
             1,
@@ -321,14 +641,14 @@ fn the_check_rejects_code_that_does_not_end_in_a_terminator() {
         FunctionRule::NoTerminator
     );
     assert_eq!(
-        check(vec![function(
+        check(parts(
             0,
             0,
             0,
             vec![Trap {
                 code: TrapCode::UnreachableCodeReached
             }]
-        )]),
+        )),
         Ok(())
     );
 }

@@ -1,12 +1,20 @@
-use crate::v2::{
-    testgen::corpus::{ARITH_LOOP, COLLATZ, FIB},
-    Error,
-    Instruction::{self, *},
-    Module,
+use crate::{
+    v2::{
+        module::Signature,
+        testgen::corpus::{ARITH_LOOP, COLLATZ, FIB},
+        CheckError, Error,
+        Instruction::{self, *},
+        Module, ValueType,
+    },
+    N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
-    Module::compile(&wat::parse_str(wat).unwrap(), "main")
+    Module::compile(
+        &wat::parse_str(wat).unwrap(),
+        "main",
+        N_DEFAULT_MAX_MEMORY_PAGES,
+    )
 }
 
 fn assert_listing(wat: &str, registers: u16, expected: &[Instruction]) {
@@ -141,36 +149,356 @@ fn assert_unsupported(wat: &str, what: &str) {
 }
 
 #[test]
+fn i64_operators_compile_to_register_pairs() {
+    // r0, r1 and r2, r3 the params, r4, r5 the local; the stack starts at r6
+    assert_listing(
+        r#"(module (func (export "main") (param i64 i64) (result i64) (local i64)
+            local.get 0 local.get 1 i64.add i64.const 5 i64.mul
+            i64.const 0x100000002 i64.xor
+            local.get 0 i64.const -1 i64.lt_s
+            if (result i64) i64.const 1 else local.get 1 end
+            i64.sub local.tee 2))"#,
+        12,
+        &[
+            I64Add {
+                dst: 6,
+                lhs: 0,
+                rhs: 2,
+            },
+            I64MulImm {
+                dst: 6,
+                lhs: 6,
+                rhs: 5,
+            },
+            Const { dst: 8, value: 2 },
+            Const { dst: 9, value: 1 },
+            I64Xor {
+                dst: 6,
+                lhs: 6,
+                rhs: 8,
+            },
+            I64LtSImm {
+                dst: 8,
+                lhs: 0,
+                rhs: -1,
+            },
+            BrEqz {
+                cond: 8,
+                target: 10,
+            },
+            Const { dst: 8, value: 1 },
+            Const { dst: 9, value: 0 },
+            Br { target: 11 },
+            Move64 { dst: 8, src: 2 },
+            I64Sub {
+                dst: 4,
+                lhs: 6,
+                rhs: 8,
+            },
+            Return { base: 4, count: 2 },
+        ],
+    );
+}
+
+#[test]
+fn an_i64_carried_out_of_a_block_moves_as_one() {
+    // r0, then r1, r2 the params; `Move64` moves the pair down by one register
+    assert_listing(
+        r#"(module (func (export "main") (param i32 i64) (result i64)
+            block (result i64)
+              local.get 0 i32.const 1 i32.add
+              local.get 1 i64.const 1 i64.add
+              local.get 0 br_if 0
+              drop drop i64.const 2
+            end
+            local.get 1 local.get 0 select))"#,
+        8,
+        &[
+            I32AddImm {
+                dst: 3,
+                lhs: 0,
+                rhs: 1,
+            },
+            I64AddImm {
+                dst: 4,
+                lhs: 1,
+                rhs: 1,
+            },
+            BrEqz { cond: 0, target: 5 },
+            Move64 { dst: 3, src: 4 },
+            Br { target: 7 },
+            Const { dst: 3, value: 2 },
+            Const { dst: 4, value: 0 },
+            Select64 {
+                dst: 3,
+                src: 1,
+                cond: 0,
+            },
+            Return { base: 3, count: 2 },
+        ],
+    );
+}
+
+#[test]
+fn a_wrapped_i64_is_its_low_register() {
+    assert_listing(
+        r#"(module (func (export "main") (param i64 i64) (result i32)
+            local.get 0 i32.wrap_i64
+            local.get 1 local.get 0 i64.or i32.wrap_i64
+            i32.add i64.const 0x500000007 i32.wrap_i64 i32.xor))"#,
+        9,
+        &[
+            I64Or {
+                dst: 5,
+                lhs: 2,
+                rhs: 0,
+            },
+            I32Add {
+                dst: 4,
+                lhs: 0,
+                rhs: 5,
+            },
+            I32XorImm {
+                dst: 4,
+                lhs: 4,
+                rhs: 7,
+            },
+            Return { base: 4, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn local_set_redirects_only_an_instruction_that_wrote_the_whole_value() {
+    // r0, then r1, r2 the params, r3 and r4, r5 the locals; the stack starts at r6. A global of two
+    // cells, a wrapped sum and a call are moved; the long load, through its first record, and the
+    // extension write the local
+    assert_listing(
+        r#"(module (memory 1) (global $g (mut i64) (i64.const 4)) (func $f (result i64) i64.const 1)
+            (func (export "main") (param i32 i64) (local i32 i64)
+             global.get $g local.set 1
+             local.get 1 i64.const 1 i64.add i32.wrap_i64 local.set 0
+             local.get 0 i64.load offset=70000 local.set 3
+             call $f local.set 1
+             local.get 0 i64.extend_i32_u local.set 3))"#,
+        10,
+        &[
+            GlobalGet { dst: 6, cell: 0 },
+            GlobalGet { dst: 7, cell: 1 },
+            Move64 { dst: 1, src: 6 },
+            I64AddImm {
+                dst: 6,
+                lhs: 1,
+                rhs: 1,
+            },
+            Move { dst: 0, src: 6 },
+            I64LoadLong { dst: 4, base: 0 },
+            Offset { value: 70000 },
+            Call { func: 0, base: 6 },
+            Move64 { dst: 1, src: 6 },
+            I64ExtendI32U { dst: 4, src: 0 },
+            Return { base: 6, count: 0 },
+        ],
+    );
+}
+
+#[test]
+fn an_offset_above_16_bits_follows_its_access_in_a_record() {
+    assert_listing(
+        r#"(module (memory 1) (func (export "main") (param i32 i64)
+            local.get 0 local.get 1 i64.store offset=65535
+            local.get 0 i32.const 4 i32.add i32.const 9 i32.store8 offset=65536
+            i32.const 8 local.get 0 i32.load offset=70000 i32.store))"#,
+        6,
+        &[
+            I64Store {
+                src: 1,
+                base: 0,
+                offset: 65535,
+            },
+            I32AddImm {
+                dst: 3,
+                lhs: 0,
+                rhs: 4,
+            },
+            Const { dst: 4, value: 9 },
+            I32Store8Long { src: 4, base: 3 },
+            Offset { value: 65536 },
+            I32LoadLong { dst: 4, base: 0 },
+            Offset { value: 70000 },
+            Const { dst: 3, value: 8 },
+            I32Store {
+                src: 4,
+                base: 3,
+                offset: 0,
+            },
+            Return { base: 3, count: 0 },
+        ],
+    );
+}
+
+#[test]
+fn memory_operators_read_locals_in_place() {
+    assert_listing(
+        r#"(module (memory 1 2) (func (export "main") (param i32) (result i32) (local i32)
+            local.get 0 i32.const 0 i32.const 16 memory.copy
+            i32.const 1 memory.grow local.set 1 memory.size))"#,
+        5,
+        &[
+            Const { dst: 3, value: 0 },
+            Const { dst: 4, value: 16 },
+            MemoryCopy {
+                dst: 0,
+                src: 3,
+                len: 4,
+            },
+            Const { dst: 2, value: 1 },
+            MemoryGrow { dst: 1, delta: 2 },
+            MemorySize { dst: 2 },
+            Return { base: 2, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn a_call_places_its_args_and_leaves_the_rest_where_it_is() {
+    // r0, then r1, r2 the params; the args are i32, i64, i32 at r5, r6 and r8
+    assert_listing(
+        r#"(module (func $f (param i32 i64 i32) (result i64) local.get 1)
+            (func (export "main") (param i32 i64) (result i64)
+             local.get 1
+             local.get 0 i64.const 0x100000002 local.get 0 i32.const 1 i32.add call $f
+             i64.add))"#,
+        10,
+        &[
+            I32AddImm {
+                dst: 8,
+                lhs: 0,
+                rhs: 1,
+            },
+            Move { dst: 5, src: 0 },
+            Const { dst: 6, value: 2 },
+            Const { dst: 7, value: 1 },
+            Call { func: 0, base: 5 },
+            I64Add {
+                dst: 3,
+                lhs: 1,
+                rhs: 5,
+            },
+            Return { base: 3, count: 2 },
+        ],
+    );
+}
+
+#[test]
+fn a_call_of_nothing_needs_no_registers() {
+    assert_listing(
+        r#"(module (func $f) (func (export "main") call $f call $f))"#,
+        0,
+        &[
+            Call { func: 0, base: 0 },
+            Call { func: 0, base: 0 },
+            Return { base: 0, count: 0 },
+        ],
+    );
+}
+
+#[test]
+fn call_indirect_reads_its_index_in_place() {
+    assert_listing(
+        r#"(module (table 1 funcref) (type $t (func (param i32) (result i32)))
+            (func (export "main") (type $t)
+             i32.const 7 local.get 0 call_indirect (type $t)
+             i32.const 0 call_indirect (type $t)))"#,
+        3,
+        &[
+            Const { dst: 1, value: 7 },
+            CallIndirect {
+                sig: 0,
+                base: 1,
+                index: 0,
+            },
+            Const { dst: 2, value: 0 },
+            CallIndirect {
+                sig: 0,
+                base: 1,
+                index: 2,
+            },
+            Return { base: 1, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn globals_are_constants_or_cells() {
+    assert_listing(
+        r#"(module (global $a i64 (i64.const 3)) (global $b (mut i64) (i64.const 4)) (global $c (mut i32) (i32.const 5))
+            (func (export "main") (result i32) (local i32)
+             global.get $b global.get $a i64.add global.set $b
+             global.get $c local.tee 0 i32.const 1 i32.add global.set $c local.get 0))"#,
+        5,
+        &[
+            GlobalGet { dst: 1, cell: 0 },
+            GlobalGet { dst: 2, cell: 1 },
+            I64AddImm {
+                dst: 1,
+                lhs: 1,
+                rhs: 3,
+            },
+            GlobalSet { src: 1, cell: 0 },
+            GlobalSet { src: 2, cell: 1 },
+            GlobalGet { dst: 0, cell: 2 },
+            I32AddImm {
+                dst: 1,
+                lhs: 0,
+                rhs: 1,
+            },
+            GlobalSet { src: 1, cell: 2 },
+            Return { base: 0, count: 1 },
+        ],
+    );
+}
+
+#[test]
 fn rejects_each_feature_outside_the_subset() {
     let main = r#"(func (export "main"))"#;
+    let types = "types other than i32 and i64";
     for (module, what) in [
         (format!(r#"(import "env" "f" (func)) {main}"#), "imports"),
-        (format!("(memory 1) {main}"), "memories"),
-        (format!(r#"{main} (data "x")"#), "data segments"),
-        (format!("(table 1 funcref) {main}"), "tables"),
-        (format!("(func $f) (elem func $f) {main}"), "element segments"),
-        (format!("(global i32 (i32.const 0)) {main}"), "globals"),
+        (format!(r#"(memory 1) (data "x") {main}"#), "passive data segments"),
+        (format!("(table 1 funcref) (table 1 funcref) {main}"), "more than one table"),
+        (
+            format!("(table 1 externref) {main}"),
+            "tables of references other than funcref",
+        ),
+        (format!("(table 1025 funcref) {main}"), "tables of more than 1024 entries"),
+        (format!("(func $f) (elem func $f) {main}"), "passive element segments"),
+        (
+            format!("(func $f) (elem declare func $f) {main}"),
+            "declared element segments",
+        ),
+        (format!("(global f32 (f32.const 0)) {main}"), types),
+        (format!("(global funcref (ref.null func)) {main}"), types),
         (format!("(func $s) (start $s) {main}"), "start functions"),
-        (r#"(func $f) (func (export "main") call $f)"#.into(), "calls"),
+        (r#"(func $f) (func (export "main") return_call $f)"#.into(), "tail calls"),
         (
-            r#"(func (export "main") (param i64))"#.into(),
-            "types other than i32",
+            r#"(table 1 funcref) (func (export "main") i32.const 0 return_call_indirect)"#.into(),
+            "tail calls",
+        ),
+        (r#"(func (export "main") (param f64))"#.into(), types),
+        (r#"(func (export "main") (result f32) f32.const 0)"#.into(), types),
+        (r#"(func (export "main") (local externref))"#.into(), types),
+        (
+            r#"(func (export "main") block (result f64) unreachable end drop)"#.into(),
+            types,
         ),
         (
-            r#"(func (export "main") (result f32) f32.const 0)"#.into(),
-            "types other than i32",
+            r#"(func (export "main") (param i32) local.get 0 block (param i32) (result f32) unreachable end drop)"#.into(),
+            types,
         ),
         (
-            r#"(func (export "main") (local i64))"#.into(),
-            "types other than i32",
-        ),
-        (
-            r#"(func (export "main") block (result i64) unreachable end drop)"#.into(),
-            "types other than i32",
-        ),
-        (
-            r#"(func (export "main") (param i32) local.get 0 block (param i32) (result i64) unreachable end drop)"#.into(),
-            "types other than i32",
+            r#"(table 1 funcref) (func (export "main") unreachable call_indirect (param f32))"#.into(),
+            types,
         ),
     ] {
         assert_unsupported(&format!("(module {module})"), what);
@@ -178,12 +506,84 @@ fn rejects_each_feature_outside_the_subset() {
 }
 
 #[test]
+fn a_type_outside_the_subset_that_nothing_uses_is_no_error() {
+    let module = compile(
+        r#"(module (type (func (param f64))) (type (func (param i32 i64)))
+            (type $same (func (param i32 i64))) (func (export "main") (type $same)))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        module.signatures(),
+        [Signature::new(vec![ValueType::I32, ValueType::I64], vec![])]
+    );
+    assert_eq!(module.entry_function().params(), 3);
+}
+
+#[test]
+fn rejects_segments_and_memories_outside_their_bounds() {
+    let compile = |module: &str| {
+        compile(&format!(r#"(module {module} (func $f (export "main")))"#)).map(|_| ())
+    };
+    assert!(matches!(compile("(memory 1024)"), Ok(())));
+    assert!(matches!(
+        compile("(memory 1025)"),
+        Err(Error::Check(CheckError::MemoryAboveLimit {
+            initial_pages: 1025,
+            page_limit: 1024
+        }))
+    ));
+    assert!(matches!(
+        compile(r#"(memory 1) (data (i32.const 0) "") (data (i32.const 65535) "ab")"#),
+        Err(Error::Check(CheckError::DataSegmentOutOfRange {
+            segment: 1
+        }))
+    ));
+    assert!(matches!(
+        compile("(table 2 funcref) (elem (i32.const 1) $f)"),
+        Ok(())
+    ));
+    for offset in ["1", "3", "-1"] {
+        assert!(matches!(
+            compile(&format!(
+                "(table 2 funcref) (elem (i32.const 0) $f) (elem (i32.const {offset}) $f $f)"
+            )),
+            Err(Error::ElementSegmentOutOfRange { segment: 1 })
+        ));
+    }
+}
+
+#[test]
 fn rejects_an_operator_outside_the_subset_even_in_dead_code() {
-    for body in ["i64.const 1 drop", "unreachable i64.const 1 drop"] {
-        let result = compile(&format!(r#"(module (func (export "main") {body}))"#));
-        match result {
-            Err(Error::UnsupportedOperator(op)) => assert_eq!(op, "I64Const { value: 1 }"),
-            other => panic!("expected i64.const to be rejected, got {other:?}"),
+    for (body, name) in [
+        ("f32.const 1 drop", "F32Const"),
+        (
+            "i32.const 0 i32.const 0 i32.const 0 memory.fill",
+            "MemoryFill",
+        ),
+        (
+            "i32.const 0 i32.const 0 i32.const 0 memory.init $d",
+            "MemoryInit",
+        ),
+        ("data.drop $d", "DataDrop"),
+        ("i32.const 0 table.get drop", "TableGet"),
+        ("table.size drop", "TableSize"),
+        ("ref.null func drop", "RefNull"),
+        (
+            "i64.const 0 i64.const 0 i64.mul_wide_u drop drop",
+            "I64MulWideU",
+        ),
+    ] {
+        for dead in ["", "unreachable "] {
+            let result = compile(&format!(
+                r#"(module (memory 1) (table 1 funcref) (data $d (i32.const 0) "")
+                    (func (export "main") {dead}{body}))"#
+            ));
+            match result {
+                Err(Error::UnsupportedOperator(op)) => {
+                    assert_eq!(op.split(' ').next(), Some(name), "{dead}{body}");
+                }
+                other => panic!("expected {dead}{body} to be rejected, got {other:?}"),
+            }
         }
     }
 }

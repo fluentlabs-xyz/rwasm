@@ -1,29 +1,43 @@
 //! Single-pass translation of one Wasm function into v2 register code.
 //!
-//! The Wasm operand stack is tracked at compile time: the value at height `h` lives in
-//! register `r(L + h)`, `L` being params plus declared locals. A `local.get` or `i32.const` is
-//! not copied anywhere until something needs it in a register, so most of v1's pushes vanish.
+//! The Wasm operand stack is tracked at compile time. Heights count registers, `L` being those
+//! of the params and declared locals: the value at height `h` lives in `r(L + h)`, an i64 in
+//! `r(L + h)` and `r(L + h + 1)`. A `local.get` or a constant is not copied anywhere until
+//! something needs it in a register, so most of v1's pushes vanish.
 
-use super::{ensure_i32, unsupported_operator};
+mod state;
+
+use super::{
+    operator::{classify, BlockTypes, Op},
+    value_type, Declarations,
+};
 use crate::{
     v2::{
-        BinaryOp, CmpOp, Error, Function, Instruction, Reg, Target, UnaryOp, MAX_INSTRUCTIONS,
-        MAX_REGISTERS,
+        module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Target, UnaryOp, UnaryOp64,
+        ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
     },
     TrapCode,
 };
 use alloc::vec::Vec;
-use wasmparser::{
-    BlockType, FuncType, FuncValidator, FunctionBody, Operator, ValType, WasmModuleResources,
-};
+use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
 
 /// A compile-time operand-stack entry.
+#[derive(Debug, Copy, Clone)]
+struct Entry {
+    value: Value,
+    ty: ValueType,
+    /// The registers of the operand stack below this entry, and so its slot.
+    height: usize,
+}
+
+/// Where the value of an entry is.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-enum Entry {
-    /// The current value of a local, read from its register when consumed.
+enum Value {
+    /// The current value of a local, read from its register when consumed; an i32 may be the low
+    /// word of an i64 local.
     Local(Reg),
     /// A constant, written to a register only when an operation has no immediate form for it.
-    Const(u32),
+    Const(u64),
     /// A value held in the register of its own stack slot.
     Temp,
 }
@@ -34,19 +48,28 @@ enum Rhs {
     Imm(i16),
 }
 
-/// What the last emitted instruction computed into the top entry, while that still holds.
+/// The one instruction that computed the whole top entry, while that still holds.
 #[derive(Debug, Copy, Clone)]
-enum Mark {
-    Compare { cmp: CmpOp, lhs: Reg, rhs: Rhs },
-    Eqz { src: Reg },
-    Select,
-    Other,
+struct Mark {
+    /// Its index in the code: the last instruction, or the last but its `Offset` record.
+    at: usize,
+    kind: MarkKind,
 }
 
 #[derive(Debug, Copy, Clone)]
-struct Arity {
-    params: usize,
-    results: usize,
+enum MarkKind {
+    /// An i32 comparison, which a branch can test itself.
+    Compare {
+        cmp: CmpOp,
+        lhs: Reg,
+        rhs: Rhs,
+    },
+    /// `i32.eqz`, likewise.
+    Eqz {
+        src: Reg,
+    },
+    Select,
+    Other,
 }
 
 #[derive(Debug)]
@@ -61,9 +84,11 @@ enum FrameKind {
 #[derive(Debug)]
 struct Frame {
     kind: FrameKind,
+    /// The number of stack entries below the frame's params.
+    entries: usize,
     /// The stack height below the frame's params; its params or results live from here up.
     height: usize,
-    arity: Arity,
+    types: BlockTypes,
     /// Whether the frame was entered from reachable code; code inside a frame that was not is
     /// validated only.
     entered: bool,
@@ -71,35 +96,13 @@ struct Frame {
     end_branches: Vec<usize>,
 }
 
-/// The subset's operators, with block types resolved; everything else is rejected before
-/// reachability is looked at, so dead code cannot smuggle an unsupported operator through.
-enum Op<'a> {
-    Const(u32),
-    Unary(UnaryOp),
-    Binary(BinaryOp),
-    LocalGet(Reg),
-    LocalSet(Reg),
-    LocalTee(Reg),
-    Drop,
-    Select,
-    Nop,
-    Unreachable,
-    Block(Arity),
-    Loop(Arity),
-    If(Arity),
-    Else,
-    End,
-    Br(u32),
-    BrIf(u32),
-    BrTable(wasmparser::BrTable<'a>),
-    Return,
-}
-
-pub(super) struct FunctionTranslator {
-    params: u16,
-    results: u16,
-    /// Params plus declared locals: the first register of the operand stack.
-    locals: usize,
+pub(super) struct FunctionTranslator<'a> {
+    declarations: &'a Declarations,
+    signature: u16,
+    /// The first register and the type of every param and declared local.
+    locals: Vec<(Reg, ValueType)>,
+    /// The registers of the params and declared locals: the first one of the operand stack.
+    local_words: usize,
     stack: Vec<Entry>,
     max_height: usize,
     code: Vec<Instruction>,
@@ -108,15 +111,13 @@ pub(super) struct FunctionTranslator {
     reachable: bool,
 }
 
-impl FunctionTranslator {
-    pub(super) fn new(func_type: FuncType) -> Self {
-        // the validator caps a function type at 1000 params and 1000 results
-        let params = func_type.params().len() as u16;
-        let results = func_type.results().len() as u16;
+impl<'a> FunctionTranslator<'a> {
+    pub(super) fn new(declarations: &'a Declarations, signature: u16) -> Self {
         Self {
-            params,
-            results,
-            locals: params as usize,
+            declarations,
+            signature,
+            locals: Vec::new(),
+            local_words: 0,
             stack: Vec::new(),
             max_height: 0,
             code: Vec::new(),
@@ -130,26 +131,29 @@ impl FunctionTranslator {
         mut self,
         validator: &mut FuncValidator<R>,
         body: &FunctionBody,
-    ) -> Result<Function, Error> {
+    ) -> Result<Body, Error> {
+        let signature = &self.declarations.signatures[self.signature as usize];
+        for &ty in signature.params() {
+            self.declare_local(ty)?;
+        }
+        let params = self.local_words;
         let mut locals_reader = body.get_locals_reader()?;
         for _ in 0..locals_reader.get_count() {
             let offset = locals_reader.original_position();
             let (count, ty) = locals_reader.read()?;
             validator.define_locals(offset, count, ty)?;
-            ensure_i32(&[ty])?;
-            self.locals += count as usize;
-        }
-        if self.locals > MAX_REGISTERS {
-            return Err(Error::TooManyRegisters {
-                registers: self.locals,
-            });
+            let ty = value_type(ty)?;
+            for _ in 0..count {
+                self.declare_local(ty)?;
+            }
         }
         self.frames.push(Frame {
             kind: FrameKind::Function,
+            entries: 0,
             height: 0,
-            arity: Arity {
-                params: 0,
-                results: self.results as usize,
+            types: BlockTypes {
+                params: Vec::new(),
+                results: signature.results().to_vec(),
             },
             entered: true,
             end_branches: Vec::new(),
@@ -159,29 +163,40 @@ impl FunctionTranslator {
             let offset = reader.original_position();
             let operator = reader.read()?;
             validator.op(offset, &operator)?;
-            let op = classify(operator, validator.resources())?;
+            let op = classify(operator, self.declarations)?;
             self.operator(op)?;
         }
         reader.finish()?;
-        let registers = self.locals + self.max_height;
-        Ok(Function::new(
-            self.params,
-            self.results,
-            (self.locals - self.params as usize) as u16,
-            // `push` keeps every slot register, and so their count, at most `MAX_REGISTERS`
-            registers as u16,
-            self.code,
-        ))
+        Ok(Body {
+            signature: self.signature,
+            // `declare_local` and `push` keep both counts at most `MAX_REGISTERS`
+            locals: (self.local_words - params) as u16,
+            registers: (self.local_words + self.max_height) as u16,
+            code: self.code,
+        })
+    }
+
+    fn declare_local(&mut self, ty: ValueType) -> Result<(), Error> {
+        let first = self.local_words;
+        self.local_words += ty.words();
+        if self.local_words > MAX_REGISTERS {
+            return Err(Error::TooManyRegisters {
+                registers: self.local_words,
+            });
+        }
+        self.locals.push((first as Reg, ty));
+        Ok(())
     }
 
     fn operator(&mut self, op: Op) -> Result<(), Error> {
         if !self.reachable {
             return match op {
-                Op::Block(arity) | Op::Loop(arity) | Op::If(arity) => {
+                Op::Block(types) | Op::Loop(types) | Op::If(types) => {
                     self.frames.push(Frame {
                         kind: FrameKind::Block,
-                        height: self.stack.len(),
-                        arity,
+                        entries: self.stack.len(),
+                        height: self.height(),
+                        types,
                         entered: false,
                         end_branches: Vec::new(),
                     });
@@ -189,12 +204,21 @@ impl FunctionTranslator {
                 }
                 Op::Else => self.visit_else(),
                 Op::End => self.visit_end(),
-                Op::Const(_)
+                Op::Const(..)
                 | Op::Unary(_)
-                | Op::Binary(_)
+                | Op::Unary64(_)
+                | Op::Binary(..)
+                | Op::Wrap
                 | Op::LocalGet(_)
                 | Op::LocalSet(_)
                 | Op::LocalTee(_)
+                | Op::GlobalGet(_)
+                | Op::GlobalSet(_)
+                | Op::Load(..)
+                | Op::Store(..)
+                | Op::MemorySize
+                | Op::MemoryGrow
+                | Op::MemoryCopy
                 | Op::Drop
                 | Op::Select
                 | Op::Nop
@@ -202,16 +226,30 @@ impl FunctionTranslator {
                 | Op::Br(_)
                 | Op::BrIf(_)
                 | Op::BrTable(_)
+                | Op::Call { .. }
+                | Op::CallIndirect { .. }
                 | Op::Return => Ok(()),
             };
         }
         match op {
-            Op::Const(value) => self.push(Entry::Const(value)),
+            Op::Const(ty, bits) => self.push(Value::Const(bits), ty),
             Op::Unary(op) => self.unary(op),
-            Op::Binary(op) => self.binary(op),
-            Op::LocalGet(local) => self.push(Entry::Local(local)),
+            Op::Unary64(op) => self.unary64(op),
+            Op::Binary(ty, op) => self.binary(ty, op),
+            Op::Wrap => self.wrap(),
+            Op::LocalGet(local) => {
+                let (reg, ty) = self.locals[local as usize];
+                self.push(Value::Local(reg), ty)
+            }
             Op::LocalSet(local) => self.local_set(local, false),
             Op::LocalTee(local) => self.local_set(local, true),
+            Op::GlobalGet(global) => self.global_get(global),
+            Op::GlobalSet(global) => self.global_set(global),
+            Op::Load(op, offset) => self.load(op, offset),
+            Op::Store(op, offset) => self.store(op, offset),
+            Op::MemorySize => self.memory_size(),
+            Op::MemoryGrow => self.memory_grow(),
+            Op::MemoryCopy => self.memory_copy(),
             Op::Drop => {
                 self.pop();
                 Ok(())
@@ -225,9 +263,9 @@ impl FunctionTranslator {
                 self.reachable = false;
                 Ok(())
             }
-            Op::Block(arity) => self.visit_block(arity),
-            Op::Loop(arity) => self.visit_loop(arity),
-            Op::If(arity) => self.visit_if(arity),
+            Op::Block(types) => self.visit_block(types),
+            Op::Loop(types) => self.visit_loop(types),
+            Op::If(types) => self.visit_if(types),
             Op::Else => self.visit_else(),
             Op::End => self.visit_end(),
             Op::Br(depth) => {
@@ -237,36 +275,49 @@ impl FunctionTranslator {
             }
             Op::BrIf(depth) => self.visit_br_if(depth),
             Op::BrTable(targets) => self.visit_br_table(targets),
+            Op::Call { func, signature } => self.call(func, signature),
+            Op::CallIndirect { signature } => self.call_indirect(signature),
             Op::Return => {
-                self.return_sequence()?;
+                self.return_sequence(self.frames[0].types.results.len())?;
                 self.reachable = false;
                 Ok(())
             }
         }
     }
 
-    fn slot(&self, height: usize) -> Reg {
-        // `push` keeps `locals + max_height` at most `MAX_REGISTERS`
-        (self.locals + height) as Reg
+    /// The height of the operand stack: where the next entry goes.
+    fn height(&self) -> usize {
+        self.stack
+            .last()
+            .map_or(0, |entry| entry.height + entry.ty.words())
     }
 
-    fn push(&mut self, entry: Entry) -> Result<(), Error> {
-        self.stack.push(entry);
+    fn slot(&self, height: usize) -> Reg {
+        // `push` keeps `local_words + max_height` at most `MAX_REGISTERS`
+        (self.local_words + height) as Reg
+    }
+
+    /// The register the next entry pushed will have as its slot.
+    fn next_slot(&self) -> Reg {
+        self.slot(self.height())
+    }
+
+    fn push(&mut self, value: Value, ty: ValueType) -> Result<(), Error> {
+        let height = self.height();
+        self.stack.push(Entry { value, ty, height });
         self.mark = None;
-        if self.stack.len() > self.max_height {
-            self.max_height = self.stack.len();
-            if self.locals + self.max_height > MAX_REGISTERS {
-                return Err(Error::TooManyRegisters {
-                    registers: self.locals + self.max_height,
-                });
-            }
+        self.max_height = self.max_height.max(height + ty.words());
+        let registers = self.local_words + self.max_height;
+        if registers > MAX_REGISTERS {
+            return Err(Error::TooManyRegisters { registers });
         }
         Ok(())
     }
 
-    fn push_result(&mut self, mark: Mark) -> Result<(), Error> {
-        self.push(Entry::Temp)?;
-        self.mark = Some(mark);
+    /// Pushes the value the instruction at `at` wrote whole into the next slot.
+    fn push_result(&mut self, ty: ValueType, at: usize, kind: MarkKind) -> Result<(), Error> {
+        self.push(Value::Temp, ty)?;
+        self.mark = Some(Mark { at, kind });
         Ok(())
     }
 
@@ -288,6 +339,27 @@ impl FunctionTranslator {
         Ok(self.code.len() - 1)
     }
 
+    fn emit_move(&mut self, ty: ValueType, dst: Reg, src: Reg) -> Result<usize, Error> {
+        self.emit(match ty {
+            ValueType::I32 => Instruction::Move { dst, src },
+            ValueType::I64 => Instruction::Move64 { dst, src },
+        })
+    }
+
+    fn emit_const(&mut self, ty: ValueType, dst: Reg, bits: u64) -> Result<(), Error> {
+        self.emit(Instruction::Const {
+            dst,
+            value: bits as u32,
+        })?;
+        if ty == ValueType::I64 {
+            self.emit(Instruction::Const {
+                dst: dst + 1,
+                value: (bits >> 32) as u32,
+            })?;
+        }
+        Ok(())
+    }
+
     /// The target of the next instruction emitted.
     fn pin(&mut self) -> Result<Target, Error> {
         self.mark = None;
@@ -301,99 +373,117 @@ impl FunctionTranslator {
         debug_assert!(patched, "only branches are patched");
     }
 
-    /// The register holding `entry` at stack height `height`; a constant is written into the
-    /// register of its slot first.
-    fn operand(&mut self, entry: Entry, height: usize) -> Result<Reg, Error> {
-        match entry {
-            Entry::Local(local) => Ok(local),
-            Entry::Temp => Ok(self.slot(height)),
-            Entry::Const(value) => {
-                let dst = self.slot(height);
-                self.emit(Instruction::Const { dst, value })?;
+    /// The first register holding `entry`; a constant is written into its slot first.
+    fn operand(&mut self, entry: Entry) -> Result<Reg, Error> {
+        match entry.value {
+            Value::Local(reg) => Ok(reg),
+            Value::Temp => Ok(self.slot(entry.height)),
+            Value::Const(bits) => {
+                let dst = self.slot(entry.height);
+                self.emit_const(entry.ty, dst, bits)?;
                 Ok(dst)
             }
         }
     }
 
-    /// Whether moving `entry` from height `from` into the slot at height `to` emits anything.
-    fn needs_place(entry: Entry, from: usize, to: usize) -> bool {
-        entry != Entry::Temp || from != to
+    /// Whether moving `entry` into the slot at height `to` emits anything.
+    fn needs_place(entry: Entry, to: usize) -> bool {
+        entry.value != Value::Temp || entry.height != to
     }
 
-    fn place(&mut self, entry: Entry, from: usize, to: usize) -> Result<(), Error> {
+    fn place(&mut self, entry: Entry, to: usize) -> Result<(), Error> {
+        if !Self::needs_place(entry, to) {
+            return Ok(());
+        }
         let dst = self.slot(to);
-        match entry {
-            Entry::Local(src) => self.emit(Instruction::Move { dst, src })?,
-            Entry::Const(value) => self.emit(Instruction::Const { dst, value })?,
-            Entry::Temp if from != to => self.emit(Instruction::Move {
-                dst,
-                src: self.slot(from),
-            })?,
-            Entry::Temp => return Ok(()),
-        };
-        Ok(())
+        match entry.value {
+            Value::Const(bits) => self.emit_const(entry.ty, dst, bits),
+            Value::Local(src) => self.emit_move(entry.ty, dst, src).map(drop),
+            Value::Temp => self
+                .emit_move(entry.ty, dst, self.slot(entry.height))
+                .map(drop),
+        }
+    }
+
+    /// The top `count` entries, each with its height once they are moved down to start at
+    /// `height`.
+    fn carried(&self, height: usize, count: usize) -> impl Iterator<Item = (Entry, usize)> + '_ {
+        let entries = &self.stack[self.stack.len() - count..];
+        let first = entries.first().map_or(0, |entry| entry.height);
+        entries
+            .iter()
+            .map(move |&entry| (entry, height + entry.height - first))
     }
 
     /// Moves the top `count` entries into the slots from `height` up, in ascending order: every
     /// carried value sits at or above its destination, so no move overwrites a source still to
     /// be read.
     fn carry(&mut self, height: usize, count: usize) -> Result<(), Error> {
-        let len = self.stack.len();
-        for j in 0..count {
-            let from = len - count + j;
-            self.place(self.stack[from], from, height + j)?;
+        let moves: Vec<_> = self.carried(height, count).collect();
+        for (entry, to) in moves {
+            self.place(entry, to)?;
         }
         Ok(())
     }
 
     fn carry_needs_moves(&self, height: usize, count: usize) -> bool {
-        let len = self.stack.len();
-        (0..count).any(|j| {
-            let from = len - count + j;
-            Self::needs_place(self.stack[from], from, height + j)
-        })
+        self.carried(height, count)
+            .any(|(entry, to)| Self::needs_place(entry, to))
     }
 
     fn unary(&mut self, op: UnaryOp) -> Result<(), Error> {
         let entry = self.pop();
-        let height = self.stack.len();
-        let src = self.operand(entry, height)?;
-        self.emit(op.instruction(self.slot(height), src))?;
-        self.push_result(match op {
-            UnaryOp::Eqz => Mark::Eqz { src },
+        let src = self.operand(entry)?;
+        let at = self.emit(op.instruction(self.slot(entry.height), src))?;
+        let kind = match op {
+            UnaryOp::Eqz => MarkKind::Eqz { src },
             UnaryOp::Clz
             | UnaryOp::Ctz
             | UnaryOp::Popcnt
             | UnaryOp::Extend8S
-            | UnaryOp::Extend16S => Mark::Other,
-        })
+            | UnaryOp::Extend16S => MarkKind::Other,
+        };
+        self.push_result(ValueType::I32, at, kind)
     }
 
-    fn binary(&mut self, op: BinaryOp) -> Result<(), Error> {
+    fn unary64(&mut self, op: UnaryOp64) -> Result<(), Error> {
+        let entry = self.pop();
+        let src = self.operand(entry)?;
+        let at = self.emit(op.instruction(self.slot(entry.height), src))?;
+        self.push_result(op.result(), at, MarkKind::Other)
+    }
+
+    /// `i32.wrap_i64`: the low word of an i64 is its first register. What computed the i64 wrote
+    /// two words, so it must not be redirected to an i32: the new entry carries no mark.
+    fn wrap(&mut self) -> Result<(), Error> {
+        let value = match self.pop().value {
+            Value::Const(bits) => Value::Const(u64::from(bits as u32)),
+            value @ (Value::Local(_) | Value::Temp) => value,
+        };
+        self.push(value, ValueType::I32)
+    }
+
+    fn binary(&mut self, ty: ValueType, op: BinaryOp) -> Result<(), Error> {
         let rhs = self.pop();
         let lhs = self.pop();
-        let height = self.stack.len();
-        let dst = self.slot(height);
-        let (instruction, mark_lhs, mark_rhs) = if let Some((form, imm)) = immediate(op, rhs) {
-            let lhs = self.operand(lhs, height)?;
-            (form.instruction_imm(dst, lhs, imm), lhs, Rhs::Imm(imm))
+        let dst = self.slot(lhs.height);
+        let (instruction, lhs, rhs) = if let Some((form, imm)) = immediate(op, rhs) {
+            let lhs = self.operand(lhs)?;
+            (form.instruction_imm(ty, dst, lhs, imm), lhs, Rhs::Imm(imm))
         } else if let Some((form, imm)) = immediate(op, lhs).filter(|_| op.is_commutative()) {
-            let rhs = self.operand(rhs, height + 1)?;
-            (form.instruction_imm(dst, rhs, imm), rhs, Rhs::Imm(imm))
+            let rhs = self.operand(rhs)?;
+            (form.instruction_imm(ty, dst, rhs, imm), rhs, Rhs::Imm(imm))
         } else {
-            let lhs = self.operand(lhs, height)?;
-            let rhs = self.operand(rhs, height + 1)?;
-            (op.instruction(dst, lhs, rhs), lhs, Rhs::Reg(rhs))
+            let lhs = self.operand(lhs)?;
+            let rhs = self.operand(rhs)?;
+            (op.instruction(ty, dst, lhs, rhs), lhs, Rhs::Reg(rhs))
         };
-        self.emit(instruction)?;
-        self.push_result(match op.comparison() {
-            Some(cmp) => Mark::Compare {
-                cmp,
-                lhs: mark_lhs,
-                rhs: mark_rhs,
-            },
-            None => Mark::Other,
-        })
+        let at = self.emit(instruction)?;
+        let kind = match (op.comparison(), ty) {
+            (Some(cmp), ValueType::I32) => MarkKind::Compare { cmp, lhs, rhs },
+            (Some(_), ValueType::I64) | (None, _) => MarkKind::Other,
+        };
+        self.push_result(op.result(ty), at, kind)
     }
 
     /// Wasm `select`: the first value is put into the result slot, then `Select` overwrites
@@ -402,69 +492,61 @@ impl FunctionTranslator {
         let cond = self.pop();
         let second = self.pop();
         let first = self.pop();
-        let height = self.stack.len();
-        let dst = self.slot(height);
-        match first {
-            Entry::Local(src) => {
-                self.emit(Instruction::Move { dst, src })?;
-            }
-            Entry::Const(value) => {
-                self.emit(Instruction::Const { dst, value })?;
-            }
-            Entry::Temp => {}
-        }
-        let src = self.operand(second, height + 1)?;
-        let cond = self.operand(cond, height + 2)?;
-        self.emit(Instruction::Select { dst, src, cond })?;
-        self.push_result(Mark::Select)
+        self.place(first, first.height)?;
+        let dst = self.slot(first.height);
+        let src = self.operand(second)?;
+        let cond = self.operand(cond)?;
+        let at = self.emit(match first.ty {
+            ValueType::I32 => Instruction::Select { dst, src, cond },
+            ValueType::I64 => Instruction::Select64 { dst, src, cond },
+        })?;
+        self.push_result(first.ty, at, MarkKind::Select)
     }
 
-    fn local_set(&mut self, local: Reg, tee: bool) -> Result<(), Error> {
+    fn local_set(&mut self, local: u32, tee: bool) -> Result<(), Error> {
+        let (local, ty) = self.locals[local as usize];
         let mark = self.mark.take();
-        let value = self.pop();
-        if value == Entry::Local(local) {
-            return if tee { self.push(value) } else { Ok(()) };
+        let entry = self.pop();
+        if entry.value == Value::Local(local) {
+            return if tee {
+                self.push(entry.value, ty)
+            } else {
+                Ok(())
+            };
         }
-        let height = self.stack.len();
-        // a reference to the local lower on the stack must keep the value it had
+        // a reference to the local lower on the stack must keep the value it had; an i32 one to
+        // an i64 local names its low word, so the first registers are equal at either width
         let mut preserved = false;
-        for i in 0..height {
-            if self.stack[i] == Entry::Local(local) {
-                self.emit(Instruction::Move {
-                    dst: self.slot(i),
-                    src: local,
-                })?;
-                self.stack[i] = Entry::Temp;
+        for i in 0..self.stack.len() {
+            let entry = self.stack[i];
+            if entry.value == Value::Local(local) {
+                self.place(entry, entry.height)?;
+                self.stack[i].value = Value::Temp;
                 preserved = true;
             }
         }
-        match value {
-            Entry::Local(src) => {
-                self.emit(Instruction::Move { dst: local, src })?;
+        match entry.value {
+            Value::Local(src) => {
+                self.emit_move(ty, local, src)?;
             }
-            Entry::Const(value) => {
-                self.emit(Instruction::Const { dst: local, value })?;
-            }
-            Entry::Temp => {
+            Value::Const(bits) => self.emit_const(ty, local, bits)?,
+            Value::Temp => {
                 // `Select`'s destination already holds its first value, so it cannot write the
                 // local directly without selecting between the local's old value and the second
-                let rewrite =
-                    !preserved && matches!(mark, Some(mark) if !matches!(mark, Mark::Select));
-                let rewritten = rewrite
-                    && self
-                        .code
-                        .last_mut()
-                        .is_some_and(|last| last.set_result(local));
+                let rewritten = match mark {
+                    Some(Mark {
+                        at,
+                        kind: MarkKind::Compare { .. } | MarkKind::Eqz { .. } | MarkKind::Other,
+                    }) if !preserved => self.code[at].set_result(local),
+                    Some(_) | None => false,
+                };
                 if !rewritten {
-                    self.emit(Instruction::Move {
-                        dst: local,
-                        src: self.slot(height),
-                    })?;
+                    self.emit_move(ty, local, self.slot(entry.height))?;
                 }
             }
         }
         if tee {
-            self.push(Entry::Local(local))?;
+            self.push(Value::Local(local), ty)?;
         }
         Ok(())
     }
@@ -477,51 +559,56 @@ impl FunctionTranslator {
         for i in 0..len {
             let entry = self.stack[i];
             let is_param = i >= len - params;
-            if matches!(entry, Entry::Local(_)) || (is_param && entry != Entry::Temp) {
-                self.place(entry, i, i)?;
-                self.stack[i] = Entry::Temp;
+            if matches!(entry.value, Value::Local(_)) || is_param {
+                self.place(entry, entry.height)?;
+                self.stack[i].value = Value::Temp;
             }
         }
         Ok(())
     }
 
-    fn visit_block(&mut self, arity: Arity) -> Result<(), Error> {
-        self.mark = None;
-        self.enter_frame(arity.params)?;
+    /// Opens a frame around the top entries, its params, which `enter_frame` has placed.
+    fn push_frame(&mut self, kind: FrameKind, types: BlockTypes) {
+        let entries = self.stack.len() - types.params.len();
+        let height = self
+            .stack
+            .get(entries)
+            .map_or_else(|| self.height(), |entry| entry.height);
         self.frames.push(Frame {
-            kind: FrameKind::Block,
-            height: self.stack.len() - arity.params,
-            arity,
+            kind,
+            entries,
+            height,
+            types,
             entered: true,
             end_branches: Vec::new(),
         });
+    }
+
+    fn visit_block(&mut self, types: BlockTypes) -> Result<(), Error> {
+        self.mark = None;
+        self.enter_frame(types.params.len())?;
+        self.push_frame(FrameKind::Block, types);
         Ok(())
     }
 
-    fn visit_loop(&mut self, arity: Arity) -> Result<(), Error> {
-        self.enter_frame(arity.params)?;
+    fn visit_loop(&mut self, types: BlockTypes) -> Result<(), Error> {
+        self.enter_frame(types.params.len())?;
         let head = self.pin()?;
-        self.frames.push(Frame {
-            kind: FrameKind::Loop { head },
-            height: self.stack.len() - arity.params,
-            arity,
-            entered: true,
-            end_branches: Vec::new(),
-        });
+        self.push_frame(FrameKind::Loop { head }, types);
         Ok(())
     }
 
     /// Takes the condition off the stack; a comparison or `eqz` that computed it is taken out
     /// of the code, to be emitted as the branch itself.
-    fn condition(&mut self) -> (Entry, Option<Mark>) {
+    fn condition(&mut self) -> (Entry, Option<MarkKind>) {
         let mark = self.mark.take();
         let cond = self.pop();
-        let fused = match mark {
-            Some(mark @ (Mark::Compare { .. } | Mark::Eqz { .. })) => {
+        let fused = match mark.map(|mark| mark.kind) {
+            Some(kind @ (MarkKind::Compare { .. } | MarkKind::Eqz { .. })) => {
                 self.code.pop();
-                Some(mark)
+                Some(kind)
             }
-            Some(Mark::Select | Mark::Other) | None => None,
+            Some(MarkKind::Select | MarkKind::Other) | None => None,
         };
         (cond, fused)
     }
@@ -532,21 +619,23 @@ impl FunctionTranslator {
     fn conditional_branch(
         &mut self,
         cond: Entry,
-        fused: Option<Mark>,
+        fused: Option<MarkKind>,
         when_zero: bool,
     ) -> Result<Instruction, Error> {
         Ok(match fused {
-            Some(Mark::Compare { cmp, lhs, rhs }) => {
+            Some(MarkKind::Compare { cmp, lhs, rhs }) => {
                 let cmp = if when_zero { cmp.inverse() } else { cmp };
                 match rhs {
                     Rhs::Reg(rhs) => cmp.branch(lhs, rhs, 0),
                     Rhs::Imm(rhs) => cmp.branch_imm(lhs, rhs, 0),
                 }
             }
-            Some(Mark::Eqz { src: cond }) if when_zero => Instruction::BrNez { cond, target: 0 },
-            Some(Mark::Eqz { src: cond }) => Instruction::BrEqz { cond, target: 0 },
-            Some(Mark::Select | Mark::Other) | None => {
-                let cond = self.operand(cond, self.stack.len())?;
+            Some(MarkKind::Eqz { src: cond }) if when_zero => {
+                Instruction::BrNez { cond, target: 0 }
+            }
+            Some(MarkKind::Eqz { src: cond }) => Instruction::BrEqz { cond, target: 0 },
+            Some(MarkKind::Select | MarkKind::Other) | None => {
+                let cond = self.operand(cond)?;
                 if when_zero {
                     Instruction::BrEqz { cond, target: 0 }
                 } else {
@@ -556,22 +645,19 @@ impl FunctionTranslator {
         })
     }
 
-    fn visit_if(&mut self, arity: Arity) -> Result<(), Error> {
+    fn visit_if(&mut self, types: BlockTypes) -> Result<(), Error> {
         let (cond, fused) = self.condition();
         // the entry moves write only slots below the condition's, which the fused comparison
         // does not read, so it is emitted after them and the else path finds every slot written
-        self.enter_frame(arity.params)?;
+        self.enter_frame(types.params.len())?;
         let branch = self.conditional_branch(cond, fused, true)?;
         let else_branch = self.emit(branch)?;
-        self.frames.push(Frame {
-            kind: FrameKind::If {
+        self.push_frame(
+            FrameKind::If {
                 else_branch: Some(else_branch),
             },
-            height: self.stack.len() - arity.params,
-            arity,
-            entered: true,
-            end_branches: Vec::new(),
-        });
+            types,
+        );
         Ok(())
     }
 
@@ -580,9 +666,9 @@ impl FunctionTranslator {
         if !frame.entered {
             return Ok(());
         }
-        let (height, arity) = (frame.height, frame.arity);
+        let entries = frame.entries;
         if self.reachable {
-            self.carry(height, arity.results)?;
+            self.carry(frame.height, frame.types.results.len())?;
             let branch = self.emit(Instruction::Br { target: 0 })?;
             self.frame_mut().end_branches.push(branch);
         }
@@ -595,11 +681,12 @@ impl FunctionTranslator {
             }
         };
         frame.kind = FrameKind::Else;
+        let params = frame.types.params.clone();
         if let Some(branch) = else_branch {
             self.patch(branch, target);
         }
-        self.stack.truncate(height);
-        self.push_temps(arity.params)?;
+        self.stack.truncate(entries);
+        self.push_temps(&params)?;
         self.reachable = true;
         Ok(())
     }
@@ -612,20 +699,20 @@ impl FunctionTranslator {
         match frame.kind {
             FrameKind::Function => {
                 if self.reachable {
-                    self.return_sequence()?;
+                    self.return_sequence(frame.types.results.len())?;
                 }
                 self.reachable = false;
             }
             FrameKind::Loop { .. } => {
                 // nothing branches to a loop's end: its results stay where they are
                 if !self.reachable {
-                    self.stack.truncate(frame.height);
-                    self.push_temps(frame.arity.results)?;
+                    self.stack.truncate(frame.entries);
+                    self.push_temps(&frame.types.results)?;
                 }
             }
             FrameKind::Block | FrameKind::If { .. } | FrameKind::Else => {
                 if self.reachable {
-                    self.carry(frame.height, frame.arity.results)?;
+                    self.carry(frame.height, frame.types.results.len())?;
                 }
                 let target = self.pin()?;
                 for &branch in &frame.end_branches {
@@ -641,17 +728,17 @@ impl FunctionTranslator {
                     self.patch(branch, target);
                     reachable = true;
                 }
-                self.stack.truncate(frame.height);
-                self.push_temps(frame.arity.results)?;
+                self.stack.truncate(frame.entries);
+                self.push_temps(&frame.types.results)?;
                 self.reachable = reachable;
             }
         }
         Ok(())
     }
 
-    fn push_temps(&mut self, count: usize) -> Result<(), Error> {
-        for _ in 0..count {
-            self.push(Entry::Temp)?;
+    fn push_temps(&mut self, types: &[ValueType]) -> Result<(), Error> {
+        for &ty in types {
+            self.push(Value::Temp, ty)?;
         }
         Ok(())
     }
@@ -669,9 +756,11 @@ impl FunctionTranslator {
         let frame = &self.frames[index];
         match frame.kind {
             FrameKind::Function => true,
-            FrameKind::Loop { .. } => self.carry_needs_moves(frame.height, frame.arity.params),
+            FrameKind::Loop { .. } => {
+                self.carry_needs_moves(frame.height, frame.types.params.len())
+            }
             FrameKind::Block | FrameKind::If { .. } | FrameKind::Else => {
-                self.carry_needs_moves(frame.height, frame.arity.results)
+                self.carry_needs_moves(frame.height, frame.types.results.len())
             }
         }
     }
@@ -696,12 +785,12 @@ impl FunctionTranslator {
     /// frame's slots and the jump, or the return sequence for the function's own frame.
     fn branch_to(&mut self, index: usize) -> Result<(), Error> {
         let frame = &self.frames[index];
-        let (height, arity) = (frame.height, frame.arity);
+        let (height, results) = (frame.height, frame.types.results.len());
         match frame.kind {
-            FrameKind::Function => return self.return_sequence(),
-            FrameKind::Loop { .. } => self.carry(height, arity.params)?,
+            FrameKind::Function => return self.return_sequence(results),
+            FrameKind::Loop { .. } => self.carry(height, frame.types.params.len())?,
             FrameKind::Block | FrameKind::If { .. } | FrameKind::Else => {
-                self.carry(height, arity.results)?
+                self.carry(height, results)?
             }
         }
         self.emit_branch_to_label(index, Instruction::Br { target: 0 })
@@ -724,7 +813,7 @@ impl FunctionTranslator {
 
     fn visit_br_table(&mut self, table: wasmparser::BrTable) -> Result<(), Error> {
         let entry = self.pop();
-        let index = self.operand(entry, self.stack.len())?;
+        let index = self.operand(entry)?;
         let mut depths = table.targets().collect::<Result<Vec<u32>, _>>()?;
         depths.push(table.default());
         let len = u16::try_from(depths.len()).map_err(|_| Error::FunctionTooLarge {
@@ -756,135 +845,46 @@ impl FunctionTranslator {
         Ok(())
     }
 
-    /// Puts the function's results into their own slots and returns them; a single `Local`
-    /// result is returned from the local's register.
-    fn return_sequence(&mut self) -> Result<(), Error> {
-        let count = self.results as usize;
-        let len = self.stack.len();
-        if count == 1 {
-            if let Entry::Local(base) = self.stack[len - 1] {
-                self.emit(Instruction::Return { base, count: 1 })?;
-                return Ok(());
+    /// Puts the function's `count` results into their own slots and returns them; a single
+    /// `Local` result is returned from the local's registers.
+    fn return_sequence(&mut self, count: usize) -> Result<(), Error> {
+        let results = self.stack.split_off(self.stack.len() - count);
+        let words: usize = results.iter().map(|entry| entry.ty.words()).sum();
+        let base = match results[..] {
+            [Entry {
+                value: Value::Local(base),
+                ..
+            }] => base,
+            _ => {
+                for &entry in &results {
+                    self.place(entry, entry.height)?;
+                }
+                self.next_slot()
             }
-        }
-        for from in len - count..len {
-            self.place(self.stack[from], from, from)?;
-        }
+        };
+        self.stack.extend(results);
         self.emit(Instruction::Return {
-            base: self.slot(len - count),
-            count: self.results,
+            base,
+            // validation bounds the results of a function by 1000
+            count: words as u16,
         })?;
         Ok(())
     }
 }
 
 /// The immediate form of `op` with `operand` as its right side, if it has one: a constant that
-/// fits `i16`, with `sub` by `c` emitted as `add` of `-c`.
+/// sign-extends from `i16`, with `sub` by `c` emitted as `add` of `-c`.
 fn immediate(op: BinaryOp, operand: Entry) -> Option<(BinaryOp, i16)> {
-    let Entry::Const(value) = operand else {
+    let Value::Const(bits) = operand.value else {
         return None;
     };
-    let imm = i16::try_from(value as i32).ok()?;
+    let value = match operand.ty {
+        ValueType::I32 => i64::from(bits as i32),
+        ValueType::I64 => bits as i64,
+    };
+    let imm = i16::try_from(value).ok()?;
     match op {
         BinaryOp::Sub if imm != i16::MIN => Some((BinaryOp::Add, -imm)),
         op => Some((op, imm)),
     }
-}
-
-fn block_arity<R: WasmModuleResources>(
-    block_type: BlockType,
-    resources: &R,
-) -> Result<Arity, Error> {
-    match block_type {
-        BlockType::Empty => Ok(Arity {
-            params: 0,
-            results: 0,
-        }),
-        BlockType::Type(ValType::I32) => Ok(Arity {
-            params: 0,
-            results: 1,
-        }),
-        BlockType::Type(_) => Err(Error::Unsupported("types other than i32")),
-        BlockType::FuncType(index) => {
-            let func_type = resources
-                .sub_type_at(index)
-                .expect("the validator checked the block type index")
-                .unwrap_func();
-            ensure_i32(func_type.params())?;
-            ensure_i32(func_type.results())?;
-            Ok(Arity {
-                params: func_type.params().len(),
-                results: func_type.results().len(),
-            })
-        }
-    }
-}
-
-fn classify<'a, R: WasmModuleResources>(
-    operator: Operator<'a>,
-    resources: &R,
-) -> Result<Op<'a>, Error> {
-    use Operator as O;
-    // the validator checked every local index against the frame, which is at most
-    // `MAX_REGISTERS` wide
-    let local = |index: u32| index as Reg;
-    Ok(match operator {
-        O::Nop => Op::Nop,
-        O::Unreachable => Op::Unreachable,
-        O::Block { blockty } => Op::Block(block_arity(blockty, resources)?),
-        O::Loop { blockty } => Op::Loop(block_arity(blockty, resources)?),
-        O::If { blockty } => Op::If(block_arity(blockty, resources)?),
-        O::Else => Op::Else,
-        O::End => Op::End,
-        O::Br { relative_depth } => Op::Br(relative_depth),
-        O::BrIf { relative_depth } => Op::BrIf(relative_depth),
-        O::BrTable { targets } => Op::BrTable(targets),
-        O::Return => Op::Return,
-        O::Drop => Op::Drop,
-        O::Select => Op::Select,
-        O::TypedSelect { ty } => {
-            ensure_i32(&[ty])?;
-            Op::Select
-        }
-        O::LocalGet { local_index } => Op::LocalGet(local(local_index)),
-        O::LocalSet { local_index } => Op::LocalSet(local(local_index)),
-        O::LocalTee { local_index } => Op::LocalTee(local(local_index)),
-        O::I32Const { value } => Op::Const(value as u32),
-        O::I32Eqz => Op::Unary(UnaryOp::Eqz),
-        O::I32Clz => Op::Unary(UnaryOp::Clz),
-        O::I32Ctz => Op::Unary(UnaryOp::Ctz),
-        O::I32Popcnt => Op::Unary(UnaryOp::Popcnt),
-        O::I32Extend8S => Op::Unary(UnaryOp::Extend8S),
-        O::I32Extend16S => Op::Unary(UnaryOp::Extend16S),
-        O::I32Add => Op::Binary(BinaryOp::Add),
-        O::I32Sub => Op::Binary(BinaryOp::Sub),
-        O::I32Mul => Op::Binary(BinaryOp::Mul),
-        O::I32DivS => Op::Binary(BinaryOp::DivS),
-        O::I32DivU => Op::Binary(BinaryOp::DivU),
-        O::I32RemS => Op::Binary(BinaryOp::RemS),
-        O::I32RemU => Op::Binary(BinaryOp::RemU),
-        O::I32And => Op::Binary(BinaryOp::And),
-        O::I32Or => Op::Binary(BinaryOp::Or),
-        O::I32Xor => Op::Binary(BinaryOp::Xor),
-        O::I32Shl => Op::Binary(BinaryOp::Shl),
-        O::I32ShrS => Op::Binary(BinaryOp::ShrS),
-        O::I32ShrU => Op::Binary(BinaryOp::ShrU),
-        O::I32Rotl => Op::Binary(BinaryOp::Rotl),
-        O::I32Rotr => Op::Binary(BinaryOp::Rotr),
-        O::I32Eq => Op::Binary(BinaryOp::Eq),
-        O::I32Ne => Op::Binary(BinaryOp::Ne),
-        O::I32LtS => Op::Binary(BinaryOp::LtS),
-        O::I32LtU => Op::Binary(BinaryOp::LtU),
-        O::I32GtS => Op::Binary(BinaryOp::GtS),
-        O::I32GtU => Op::Binary(BinaryOp::GtU),
-        O::I32LeS => Op::Binary(BinaryOp::LeS),
-        O::I32LeU => Op::Binary(BinaryOp::LeU),
-        O::I32GeS => Op::Binary(BinaryOp::GeS),
-        O::I32GeU => Op::Binary(BinaryOp::GeU),
-        O::Call { .. }
-        | O::CallIndirect { .. }
-        | O::ReturnCall { .. }
-        | O::ReturnCallIndirect { .. } => return Err(Error::Unsupported("calls")),
-        operator => return Err(unsupported_operator(&operator)),
-    })
 }

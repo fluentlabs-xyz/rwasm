@@ -1,6 +1,6 @@
 pub(crate) mod block_fuel;
 mod codegen_identity;
-mod compiled_expr;
+pub(crate) mod compiled_expr;
 mod config;
 mod control_flow;
 mod drop_keep;

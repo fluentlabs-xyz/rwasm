@@ -19,13 +19,15 @@ pub enum Error {
     FunctionTooLarge { instructions: usize },
     /// A function needs more registers than a `u16` register operand names.
     TooManyRegisters { registers: usize },
+    /// An active element segment reaches outside the table.
+    ElementSegmentOutOfRange { segment: usize },
     /// The bytes are not a v2 module encoding.
     Decode(DecodeError),
     /// A module failed the check every [`crate::v2::Module`] has passed.
     Check(CheckError),
-    /// The number of params given differs from the entry function's.
+    /// The number of param words given differs from the entry function's.
     ParamCount { expected: u16, given: usize },
-    /// The number of result slots given differs from the entry function's.
+    /// The number of result words given differs from the entry function's.
     ResultCount { expected: u16, given: usize },
     /// Execution trapped.
     Trap(TrapCode),
@@ -40,6 +42,7 @@ pub enum DecodeError {
     TrailingBytes,
     UnknownOpcode(u16),
     UnknownTrapCode(u16),
+    UnknownValueType(u8),
     /// A field the instruction does not use holds a nonzero value.
     NonzeroUnusedField {
         opcode: u16,
@@ -50,21 +53,54 @@ pub enum DecodeError {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CheckError {
     NoFunctions,
-    EntryOutOfRange { entry: u32, functions: usize },
-    Function { function: u32, rule: FunctionRule },
+    EntryOutOfRange {
+        entry: u32,
+        functions: usize,
+    },
+    /// The params or the results of a signature need more registers than a frame holds.
+    SignatureTooLarge {
+        signature: usize,
+    },
+    /// The page limit is above the 65,536 pages a 32-bit address reaches.
+    PageLimitTooLarge {
+        page_limit: u32,
+    },
+    /// The memory starts with more pages than its limit.
+    MemoryAboveLimit {
+        initial_pages: u32,
+        page_limit: u32,
+    },
+    /// A data segment reaches outside the initial memory.
+    DataSegmentOutOfRange {
+        segment: usize,
+    },
+    /// A table entry names no function of the module.
+    TableEntryOutOfRange {
+        entry: usize,
+    },
+    Function {
+        function: u32,
+        rule: FunctionRule,
+    },
 }
 
 /// The rule of the module check a function breaks; `pc` is the offending instruction.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum FunctionRule {
+    /// The function names no signature of the module.
+    SignatureOutOfRange {
+        signature: u16,
+    },
     FrameTooSmall {
         params: u16,
         locals: u16,
         registers: u16,
     },
+    /// A function has 1 to 65,536 instructions.
     CodeLength {
         len: usize,
     },
+    /// The operand `reg`, or the second register of its pair, lies outside the frame.
     RegisterOutOfRange {
         pc: usize,
         reg: u16,
@@ -72,6 +108,7 @@ pub enum FunctionRule {
     ReturnOutOfRange {
         pc: usize,
     },
+    /// A `Return` yields another number of registers than the function's results occupy.
     ReturnCount {
         pc: usize,
         count: u16,
@@ -80,12 +117,45 @@ pub enum FunctionRule {
         pc: usize,
         target: u16,
     },
+    /// A branch jumps to an `Offset` record.
+    TargetIsOffset {
+        pc: usize,
+        target: u16,
+    },
     EmptyBranchTable {
         pc: usize,
     },
+    /// A `BrTable` is not followed by as many `Br` records as it counts.
     BranchTableRecords {
         pc: usize,
     },
+    /// A `Call` names no function of the module.
+    CalleeOutOfRange {
+        pc: usize,
+        func: u16,
+    },
+    /// A `CallIndirect`, or the callee of a `Call`, names no signature of the module.
+    CallSignatureOutOfRange {
+        pc: usize,
+        signature: u16,
+    },
+    /// The params or the results of a call reach outside the caller's frame.
+    CallOutOfRange {
+        pc: usize,
+    },
+    GlobalOutOfRange {
+        pc: usize,
+        cell: u16,
+    },
+    /// The long form of a load or store is not followed by its `Offset` record.
+    MissingOffset {
+        pc: usize,
+    },
+    /// An `Offset` record does not follow the long form of a load or store.
+    StrayOffset {
+        pc: usize,
+    },
+    /// The last instruction is no `Br`, `Return` or `Trap`.
     NoTerminator,
 }
 
@@ -122,13 +192,16 @@ impl fmt::Display for Error {
             Self::TooManyRegisters { registers } => {
                 write!(f, "function needs {registers} registers, above 65535")
             }
+            Self::ElementSegmentOutOfRange { segment } => {
+                write!(f, "element segment {segment} reaches outside the table")
+            }
             Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),
             Self::Check(err) => write!(f, "rwasm v2 module fails the module check ({err:?})"),
             Self::ParamCount { expected, given } => {
-                write!(f, "entry takes {expected} params, {given} given")
+                write!(f, "entry takes {expected} param words, {given} given")
             }
             Self::ResultCount { expected, given } => {
-                write!(f, "entry returns {expected} results, {given} slots given")
+                write!(f, "entry returns {expected} result words, {given} given")
             }
             Self::Trap(code) => write!(f, "{code}"),
         }
