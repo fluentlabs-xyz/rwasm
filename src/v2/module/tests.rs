@@ -526,6 +526,9 @@ macro_rules! result64 {
     };
 }
 
+/// Builds an instruction with one of its operands in the given register.
+type WithOperand = fn(u16) -> Instruction;
+
 #[test]
 #[allow(non_upper_case_globals)]
 fn the_check_bounds_every_register_operand_of_every_instruction() {
@@ -533,8 +536,7 @@ fn the_check_bounds_every_register_operand_of_every_instruction() {
     // the instruction list names the types in lower case
     const i32: ValueType = I32;
     const i64: ValueType = I64;
-    let operands: Vec<(ValueType, fn(u16) -> Instruction)> =
-        for_each_instruction_family!(register_operands);
+    let operands: Vec<(ValueType, WithOperand)> = for_each_instruction_family!(register_operands);
     for (ty, operand) in operands {
         let module = |reg| {
             let next = if operand(reg).is_long() {
