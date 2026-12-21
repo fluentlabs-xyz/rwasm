@@ -2,7 +2,7 @@ mod codec;
 #[cfg(test)]
 mod tests;
 
-use crate::v2::{CheckError, Error, FunctionRule, Instruction};
+use crate::v2::{CheckError, Error, Family, FunctionRule, Instruction};
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
 
@@ -87,8 +87,8 @@ impl Function {
                     return Err(FunctionRule::TargetOutOfRange { pc, target });
                 }
             }
-            match instruction {
-                Instruction::Return { base, count } => {
+            match instruction.family() {
+                Family::Return { base, count } => {
                     if base as usize + count as usize > self.registers as usize {
                         return Err(FunctionRule::ReturnOutOfRange { pc });
                     }
@@ -96,10 +96,10 @@ impl Function {
                         return Err(FunctionRule::ReturnCount { pc, count });
                     }
                 }
-                Instruction::BrTable { len: 0, .. } => {
+                Family::BrTable { len: 0, .. } => {
                     return Err(FunctionRule::EmptyBranchTable { pc });
                 }
-                Instruction::BrTable { len: records, .. } => {
+                Family::BrTable { len: records, .. } => {
                     let records = pc + 1..pc + 1 + records as usize;
                     let all_br = self.code.get(records.clone()).is_some_and(|records| {
                         records
@@ -110,15 +110,30 @@ impl Function {
                         return Err(FunctionRule::BranchTableRecords { pc });
                     }
                 }
-                _ => {}
+                Family::Const { .. }
+                | Family::Move { .. }
+                | Family::Unary { .. }
+                | Family::Binary { .. }
+                | Family::Select { .. }
+                | Family::Br { .. }
+                | Family::BrEqz { .. }
+                | Family::BrNez { .. }
+                | Family::BrCmp { .. }
+                | Family::Trap { .. } => {}
             }
             pc += 1;
         }
-        match self.code[len - 1] {
-            Instruction::Br { .. } | Instruction::Return { .. } | Instruction::Trap { .. } => {
-                Ok(())
-            }
-            _ => Err(FunctionRule::NoTerminator),
+        match self.code[len - 1].family() {
+            Family::Br { .. } | Family::Return { .. } | Family::Trap { .. } => Ok(()),
+            Family::Const { .. }
+            | Family::Move { .. }
+            | Family::Unary { .. }
+            | Family::Binary { .. }
+            | Family::Select { .. }
+            | Family::BrEqz { .. }
+            | Family::BrNez { .. }
+            | Family::BrCmp { .. }
+            | Family::BrTable { .. } => Err(FunctionRule::NoTerminator),
         }
     }
 }

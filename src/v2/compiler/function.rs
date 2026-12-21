@@ -189,7 +189,20 @@ impl FunctionTranslator {
                 }
                 Op::Else => self.visit_else(),
                 Op::End => self.visit_end(),
-                _ => Ok(()),
+                Op::Const(_)
+                | Op::Unary(_)
+                | Op::Binary(_)
+                | Op::LocalGet(_)
+                | Op::LocalSet(_)
+                | Op::LocalTee(_)
+                | Op::Drop
+                | Op::Select
+                | Op::Nop
+                | Op::Unreachable
+                | Op::Br(_)
+                | Op::BrIf(_)
+                | Op::BrTable(_)
+                | Op::Return => Ok(()),
             };
         }
         match op {

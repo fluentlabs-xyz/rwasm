@@ -98,7 +98,7 @@ impl Module {
         let mut bytes = Vec::with_capacity(11 + 12 * self.functions.len() + 8 * records);
         bytes.extend_from_slice(&[RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V2]);
         bytes.extend_from_slice(&self.entry.to_le_bytes());
-        // the module check bounds both counts far below `u32::MAX`
+        // a Wasm module holds at most a million functions, and the decoder reads the count as `u32`
         bytes.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
         for function in &self.functions {
             for field in [

@@ -58,6 +58,16 @@ pub fn generate(seed: u64) -> Program {
     }
 }
 
+/// The unary operators, each prefixed with `i32.` in WAT.
+const UNARY: [&str; 6] = ["eqz", "clz", "ctz", "popcnt", "extend8_s", "extend16_s"];
+
+/// The binary operators, each prefixed with `i32.` in WAT; the comparisons are the last ten.
+const BINARY: [&str; 25] = [
+    "add", "sub", "mul", "div_s", "div_u", "rem_s", "rem_u", "and", "or", "xor", "shl", "shr_s",
+    "shr_u", "rotl", "rotr", "eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s",
+    "ge_u",
+];
+
 const MAX_DEPTH: u32 = 5;
 const MAX_LOOP_DEPTH: u32 = 2;
 
@@ -168,10 +178,8 @@ impl Generator {
             2 | 3 => {
                 self.value(depth);
                 self.value(depth);
-                {
-                    let op = binary(&mut self.rng);
-                    self.emit(op)
-                };
+                let op = binary(&mut self.rng);
+                self.emit(&op);
             }
             4 => {
                 self.value(depth);
@@ -196,10 +204,8 @@ impl Generator {
                 self.value(depth);
                 self.value(depth);
                 self.close();
-                {
-                    let op = binary(&mut self.rng);
-                    self.emit(op)
-                };
+                let op = binary(&mut self.rng);
+                self.emit(&op);
             }
             7 => {
                 self.value(depth);
@@ -252,23 +258,19 @@ impl Generator {
     /// Consumes the value on top of the stack and pushes one.
     fn transform(&mut self, depth: u32) {
         if self.exhausted(depth) {
-            return {
-                let op = unary(&mut self.rng);
-                self.emit(op)
-            };
+            let op = unary(&mut self.rng);
+            return self.emit(&op);
         }
         let depth = depth + 1;
         match self.rng.random_range(0..8) {
             0 => {
                 let op = unary(&mut self.rng);
-                self.emit(op)
+                self.emit(&op)
             }
             1 | 2 => {
                 self.value(depth);
-                {
-                    let op = binary(&mut self.rng);
-                    self.emit(op)
-                };
+                let op = binary(&mut self.rng);
+                self.emit(&op);
             }
             3 => {
                 let local = self.local();
@@ -450,47 +452,12 @@ impl Generator {
     }
 }
 
-fn unary(rng: &mut StdRng) -> &'static str {
-    const UNARY: [&str; 6] = [
-        "i32.eqz",
-        "i32.clz",
-        "i32.ctz",
-        "i32.popcnt",
-        "i32.extend8_s",
-        "i32.extend16_s",
-    ];
-    UNARY[rng.random_range(0..UNARY.len())]
+fn unary(rng: &mut StdRng) -> String {
+    format!("i32.{}", UNARY[rng.random_range(0..UNARY.len())])
 }
 
-fn binary(rng: &mut StdRng) -> &'static str {
-    const BINARY: [&str; 25] = [
-        "i32.add",
-        "i32.sub",
-        "i32.mul",
-        "i32.div_s",
-        "i32.div_u",
-        "i32.rem_s",
-        "i32.rem_u",
-        "i32.and",
-        "i32.or",
-        "i32.xor",
-        "i32.shl",
-        "i32.shr_s",
-        "i32.shr_u",
-        "i32.rotl",
-        "i32.rotr",
-        "i32.eq",
-        "i32.ne",
-        "i32.lt_s",
-        "i32.lt_u",
-        "i32.gt_s",
-        "i32.gt_u",
-        "i32.le_s",
-        "i32.le_u",
-        "i32.ge_s",
-        "i32.ge_u",
-    ];
-    BINARY[rng.random_range(0..BINARY.len())]
+fn binary(rng: &mut StdRng) -> String {
+    format!("i32.{}", BINARY[rng.random_range(0..BINARY.len())])
 }
 
 /// A value from the edges of the i32 operators, or a random one.

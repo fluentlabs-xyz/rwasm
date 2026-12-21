@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     v2::{
+        instruction::for_each_instruction_family,
         testgen::corpus,
         CheckError, DecodeError,
         Instruction::{self, *},
@@ -183,24 +184,60 @@ fn the_check_rejects_empty_and_oversized_code() {
     );
 }
 
+macro_rules! register_operands {
+    (
+        unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
+        binary { $($b_code:literal $bi_code:literal $b_var:ident $bi_var:ident $b_op:ident $b_eval:ident $b_kind:ident,)* }
+        compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
+    ) => {
+        vec![
+            |r| Const { dst: r, value: 0 },
+            |r| Move { dst: r, src: 0 },
+            |r| Move { dst: 0, src: r },
+            |r| Select { dst: r, src: 0, cond: 0 },
+            |r| Select { dst: 0, src: r, cond: 0 },
+            |r| Select { dst: 0, src: 0, cond: r },
+            |r| BrEqz { cond: r, target: 0 },
+            |r| BrNez { cond: r, target: 0 },
+            |r| BrTable { index: r, len: 1 },
+            $(
+                |r| $u_var { dst: r, src: 0 },
+                |r| $u_var { dst: 0, src: r },
+            )*
+            $(
+                |r| $b_var { dst: r, lhs: 0, rhs: 0 },
+                |r| $b_var { dst: 0, lhs: r, rhs: 0 },
+                |r| $b_var { dst: 0, lhs: 0, rhs: r },
+                |r| $bi_var { dst: r, lhs: 0, rhs: 0 },
+                |r| $bi_var { dst: 0, lhs: r, rhs: 0 },
+            )*
+            $(
+                |r| $c_var { lhs: r, rhs: 0, target: 0 },
+                |r| $c_var { lhs: 0, rhs: r, target: 0 },
+                |r| $ci_var { lhs: r, rhs: 0, target: 0 },
+            )*
+        ]
+    };
+}
+
 #[test]
-fn the_check_rejects_a_register_outside_the_frame() {
-    assert_eq!(
-        rule(function(
-            0,
-            0,
-            4,
-            vec![
-                I32Add {
-                    dst: 0,
-                    lhs: 1,
-                    rhs: 9
-                },
-                RETURN_NOTHING
-            ]
-        )),
-        FunctionRule::RegisterOutOfRange { pc: 0, reg: 9 }
-    );
+fn the_check_bounds_every_register_operand_of_every_instruction() {
+    let operands: Vec<fn(u16) -> Instruction> = for_each_instruction_family!(register_operands);
+    for operand in operands {
+        let code = |reg| vec![operand(reg), Br { target: 2 }, RETURN_NOTHING];
+        assert_eq!(
+            check(vec![function(0, 0, 4, code(3))]),
+            Ok(()),
+            "{:?}",
+            operand(3)
+        );
+        assert_eq!(
+            rule(function(0, 0, 4, code(4))),
+            FunctionRule::RegisterOutOfRange { pc: 0, reg: 4 },
+            "{:?}",
+            operand(4)
+        );
+    }
 }
 
 #[test]

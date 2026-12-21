@@ -1,13 +1,8 @@
 //! The hand corpus: programs that each reach one translation rule or operator edge, with the
 //! inputs to run them on. Every program exports `main`.
 
-use alloc::{
-    borrow::ToOwned,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use super::{BINARY, UNARY};
+use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 
 /// Fibonacci: `main(n)` is the `n`-th Fibonacci number, wrapping.
 pub const FIB: &str = r#"(module
@@ -85,43 +80,6 @@ const CONSTANTS: [i32; 11] = [
     i32::MAX,
 ];
 
-const UNARY: [&str; 6] = [
-    "i32.eqz",
-    "i32.clz",
-    "i32.ctz",
-    "i32.popcnt",
-    "i32.extend8_s",
-    "i32.extend16_s",
-];
-
-const BINARY: [&str; 25] = [
-    "i32.add",
-    "i32.sub",
-    "i32.mul",
-    "i32.div_s",
-    "i32.div_u",
-    "i32.rem_s",
-    "i32.rem_u",
-    "i32.and",
-    "i32.or",
-    "i32.xor",
-    "i32.shl",
-    "i32.shr_s",
-    "i32.shr_u",
-    "i32.rotl",
-    "i32.rotr",
-    "i32.eq",
-    "i32.ne",
-    "i32.lt_s",
-    "i32.lt_u",
-    "i32.gt_s",
-    "i32.gt_u",
-    "i32.le_s",
-    "i32.le_u",
-    "i32.ge_s",
-    "i32.ge_u",
-];
-
 fn case(name: &str, wat: &str, inputs: &[&[i32]]) -> Case {
     Case {
         name: name.to_owned(),
@@ -137,18 +95,18 @@ fn singles() -> Vec<Vec<i32>> {
 /// Every i32 operator over the edges of its operands, in register and immediate forms.
 fn operators() -> Vec<Case> {
     let mut cases = Vec::new();
-    for op in UNARY {
+    for op in UNARY.map(|op| format!("i32.{op}")) {
         cases.push(Case {
-            name: op.to_string(),
+            name: op.clone(),
             wat: format!(
                 "(module (func (export \"main\") (param i32) (result i32) local.get 0 {op}))"
             ),
             inputs: singles(),
         });
     }
-    for op in BINARY {
+    for op in BINARY.map(|op| format!("i32.{op}")) {
         cases.push(Case {
-            name: op.to_string(),
+            name: op.clone(),
             wat: format!(
                 "(module (func (export \"main\") (param i32 i32) (result i32) \
                  local.get 0 local.get 1 {op}))"
@@ -472,9 +430,222 @@ fn control() -> Vec<Case> {
     ]
 }
 
+/// Branches carrying several values or jumping to loops, and marks that must not outlive the
+/// instruction that set them.
+fn carries() -> Vec<Case> {
+    vec![
+        case(
+            "two values through br_if with overlapping moves",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                block (result i32 i32)
+                  i32.const 100
+                  local.get 0 local.get 1 i32.add
+                  local.get 0 local.get 1 i32.mul
+                  local.get 0 br_if 0
+                  drop drop drop
+                  i32.const 1 i32.const 2
+                end
+                i32.sub))"#,
+            &[&[0, 5], &[3, 5], &[-1, 7]],
+        ),
+        case(
+            "two values through br with overlapping moves",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                block (result i32 i32)
+                  i32.const 100
+                  local.get 0 local.get 1 i32.add
+                  local.get 0 local.get 1 i32.mul
+                  br 0
+                end
+                i32.sub))"#,
+            &[&[0, 5], &[3, 5]],
+        ),
+        case(
+            "two values through br_table with overlapping moves",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                block (result i32 i32)
+                  block (result i32 i32)
+                    i32.const 100
+                    local.get 0 local.get 1 i32.add
+                    local.get 0 local.get 1 i32.mul
+                    local.get 0
+                    br_table 0 1
+                  end
+                  i32.add i32.const 1000
+                end
+                i32.sub))"#,
+            &[&[0, 5], &[3, 5], &[1, 2]],
+        ),
+        case(
+            "br_table to a loop carrying a local, default return",
+            r#"(module (func (export "main") (param i32) (result i32) (local i32)
+                i32.const 3 local.set 1
+                local.get 0
+                loop (param i32) (result i32)
+                  i32.const 7 i32.add local.tee 0
+                  local.get 1 i32.const 1 i32.sub local.tee 1
+                  br_table 1 0 0
+                end))"#,
+            &[&[0], &[5], &[-7]],
+        ),
+        case(
+            "br_table to a loop, temp in place",
+            r#"(module (func (export "main") (param i32) (result i32) (local i32)
+                i32.const 3 local.set 1
+                local.get 0
+                loop (param i32) (result i32)
+                  i32.const 7 i32.add
+                  local.get 1 i32.const 1 i32.sub local.tee 1
+                  br_table 1 0 0
+                end))"#,
+            &[&[0], &[5]],
+        ),
+        case(
+            "if with three params, else arm",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                local.get 0 local.get 1 i32.const 5
+                local.get 0 i32.const 3 i32.lt_s
+                if (param i32 i32 i32) (result i32)
+                  i32.add i32.sub
+                else
+                  i32.mul i32.xor
+                end))"#,
+            &[&[0, 9], &[3, 9], &[10, -2]],
+        ),
+        case(
+            "mark across a loop end",
+            r#"(module (func (export "main") (param i32) (result i32) (local i32)
+                block
+                  loop (result i32)
+                    local.get 0 i32.const 10 i32.lt_s
+                  end
+                  br_if 0
+                  i32.const 5 local.set 1
+                end
+                loop (result i32)
+                  local.get 0 i32.const 3 i32.add
+                end
+                local.set 1
+                local.get 1
+                loop (result i32) local.get 0 i32.eqz end
+                if (result i32) i32.const 100 else i32.const 200 end
+                i32.add))"#,
+            &[&[0], &[12], &[-3]],
+        ),
+        case(
+            "br to a loop with a param from a nested block",
+            r#"(module (func (export "main") (param i32) (result i32) (local i32)
+                i32.const 4 local.set 1
+                local.get 0
+                loop (param i32) (result i32)
+                  block (param i32) (result i32)
+                    i32.const 1 i32.add
+                    local.get 1 i32.const 1 i32.sub local.tee 1
+                    i32.eqz br_if 0
+                    local.tee 0
+                    br 1
+                  end
+                end
+                local.get 0 i32.add))"#,
+            &[&[0], &[10]],
+        ),
+        case(
+            "br_if to a loop with two params needing moves",
+            r#"(module (func (export "main") (param i32 i32) (result i32) (local i32)
+                i32.const 3 local.set 2
+                local.get 0 local.get 1
+                loop (param i32 i32) (result i32 i32)
+                  local.set 0 local.set 1
+                  local.get 0 local.get 1 i32.add
+                  local.get 0
+                  local.get 2 i32.const 1 i32.sub local.tee 2
+                  br_if 0
+                end
+                i32.sub))"#,
+            &[&[1, 2], &[0, 0], &[-5, 9]],
+        ),
+        case(
+            "tee then set of the same and another local",
+            r#"(module (func (export "main") (param i32 i32) (result i32) (local i32)
+                local.get 1
+                local.get 0 local.get 1 i32.add local.tee 1 local.tee 2
+                local.get 1 i32.mul local.set 1
+                local.get 1 i32.add local.get 2 i32.add))"#,
+            &[&[1, 2], &[7, -3]],
+        ),
+        case(
+            "select then br_if to function frame",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                local.get 0 local.get 1 local.get 0 select
+                i32.const 9 local.get 0 local.get 1 i32.lt_u select (result i32)
+                local.get 1 i32.const 1 i32.and br_if 0
+                i32.const 1 i32.add))"#,
+            &[&[1, 2], &[2, 1], &[0, 3], &[5, 0]],
+        ),
+        case(
+            "return of two values with locals and consts",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                local.get 0
+                block (result i32)
+                  local.get 1
+                  i32.const 3
+                  local.get 0
+                  br_table 0 1
+                end
+                i32.add))"#,
+            &[&[0, 4], &[1, 4]],
+        ),
+        case(
+            "if without else, param a local set inside",
+            r#"(module (func (export "main") (param i32 i32) (result i32)
+                local.get 0
+                local.get 1
+                if (param i32) (result i32)
+                  i32.const 1 i32.add
+                  i32.const 50 local.set 0
+                end
+                local.get 0 i32.add))"#,
+            &[&[1, 0], &[1, 1]],
+        ),
+        case(
+            "fused compare at if with const lhs materialized",
+            r#"(module (func (export "main") (param i32) (result i32)
+                local.get 0
+                i32.const 100000 local.get 0 i32.lt_s
+                if (param i32) (result i32) i32.const 1 i32.add else i32.const 2 i32.sub end))"#,
+            &[&[0], &[200000]],
+        ),
+    ]
+}
+
+/// Every comparison fused into an `if` and a `br_if`, on equal operands among others.
+fn fused_comparisons() -> Vec<Case> {
+    let edges = [0, 1, -1, i32::MIN, i32::MAX, 5];
+    let inputs: Vec<Vec<i32>> = edges
+        .iter()
+        .flat_map(|&a| edges.iter().map(move |&b| vec![a, b]))
+        .collect();
+    BINARY[15..]
+        .iter()
+        .flat_map(|op| ["local.get 1", "i32.const 5"].map(|rhs| (op, rhs)))
+        .map(|(op, rhs)| Case {
+            name: format!("i32.{op} with {rhs} fused into if and br_if"),
+            wat: format!(
+                r#"(module (func (export "main") (param i32 i32) (result i32)
+                local.get 0 {rhs} i32.{op} if (result i32) i32.const 10 else i32.const 20 end
+                i32.const 1 local.get 0 {rhs} i32.{op} br_if 0
+                i32.add))"#
+            ),
+            inputs: inputs.clone(),
+        })
+        .collect()
+}
+
 /// The whole hand corpus.
 pub fn cases() -> Vec<Case> {
     let mut cases = operators();
     cases.extend(control());
+    cases.extend(carries());
+    cases.extend(fused_comparisons());
     cases
 }
