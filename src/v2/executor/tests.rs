@@ -331,14 +331,15 @@ fn a_counted_run_counts_executed_instructions_and_function_entries() {
             Instance::new(&module).execute_counted(&params.map(UntypedValue::from), &mut out);
         (result.map_err(|err| format!("{err}")), counts)
     };
-    // per iteration `Move`, `Call`, the load, `Return`, `I32AddImm`, `BrNez`; after the loop
-    // `BrTable`, its `Br`, `Move`, `CallIndirect`, then the callee and `Return`
+    // `$load`: the long load, its `Offset`, `Return`; `main` per iteration: `Move`, `Call`,
+    // `I32AddImm`, `BrNez`; after the loop `BrTable`, one of its `Br`s, `Move`, `CallIndirect`,
+    // `Return`
     assert_eq!(
         run([3, 0]),
         (
             Ok(()),
             Counts {
-                instructions: 3 * 6 + 4 + 2 + 1,
+                executed: vec![vec![4, 0, 4], vec![0], vec![3, 3, 3, 3, 1, 1, 0, 1, 1, 1]],
                 entries: vec![4, 0, 1]
             }
         )
@@ -348,7 +349,7 @@ fn a_counted_run_counts_executed_instructions_and_function_entries() {
         (
             Err("unreachable code reached".into()),
             Counts {
-                instructions: 6 + 4 + 1,
+                executed: vec![vec![1, 0, 1], vec![1], vec![1, 1, 1, 1, 1, 0, 1, 1, 1, 0]],
                 entries: vec![1, 1, 1]
             }
         )

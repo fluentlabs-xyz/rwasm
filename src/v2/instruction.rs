@@ -605,7 +605,7 @@ impl Instruction {
 
     /// Every register operand with its type. The `base` of `Call`, `CallIndirect` and `Return` is
     /// a position in the frame that may equal its size, not a register operand.
-    pub(crate) fn operands(&self) -> impl Iterator<Item = (Reg, ValueType)> {
+    pub fn operands(&self) -> impl Iterator<Item = (Reg, ValueType)> {
         use ValueType::{I32, I64};
         let rhs = |rhs, ty| match rhs {
             Rhs::Reg(reg) => Some((reg, ty)),

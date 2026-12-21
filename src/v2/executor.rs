@@ -23,11 +23,18 @@ pub struct Instance<'m> {
 /// What a counted run executed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// The instructions executed, the one that trapped included. A `BrTable` and the `Br` record
-    /// it selects are two; an `Offset` record is part of the instruction before it.
-    pub instructions: u64,
+    /// How often each instruction of each function was executed, the one that trapped included. An
+    /// `Offset` record is part of the instruction before it and stays at zero.
+    pub executed: Vec<Vec<u64>>,
     /// How often each function was entered, the module's entry by the host included.
     pub entries: Vec<u64>,
+}
+
+impl Counts {
+    /// The instructions executed. A `BrTable` and the `Br` record it selects are two.
+    pub fn instructions(&self) -> u64 {
+        self.executed.iter().flatten().sum()
+    }
 }
 
 /// Where a `Return` continues: the caller, the instruction after the call and the caller's frame.
@@ -40,7 +47,7 @@ struct Caller {
 
 /// Observes a run; the run loop is compiled once per implementation.
 trait Observer {
-    fn instruction(&mut self);
+    fn instruction(&mut self, function: usize, pc: usize);
     fn entry(&mut self, function: usize);
 }
 
@@ -49,15 +56,15 @@ struct Uncounted;
 
 impl Observer for Uncounted {
     #[inline(always)]
-    fn instruction(&mut self) {}
+    fn instruction(&mut self, _function: usize, _pc: usize) {}
 
     #[inline(always)]
     fn entry(&mut self, _function: usize) {}
 }
 
 impl Observer for Counts {
-    fn instruction(&mut self) {
-        self.instructions += 1;
+    fn instruction(&mut self, function: usize, pc: usize) {
+        self.executed[function][pc] += 1;
     }
 
     fn entry(&mut self, function: usize) {
@@ -225,7 +232,7 @@ macro_rules! define_run {
             }
             observer.entry(function);
             loop {
-                observer.instruction();
+                observer.instruction(function, pc);
                 match *code.add(pc) {
                     Instruction::Const { dst, value } => set!(dst, value),
                     Instruction::Move { dst, src } => set!(dst, get!(src)),
@@ -437,7 +444,12 @@ impl<'m> Instance<'m> {
         results: &mut [UntypedValue],
     ) -> (Result<(), Error>, Counts) {
         let mut counts = Counts {
-            instructions: 0,
+            executed: self
+                .module
+                .functions()
+                .iter()
+                .map(|function| vec![0; function.code().len()])
+                .collect(),
             entries: vec![0; self.module.functions().len()],
         };
         let result = self.execute_observed(params, results, &mut counts);
