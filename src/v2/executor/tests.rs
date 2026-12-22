@@ -226,7 +226,7 @@ fn generated_programs_reach_every_instruction_family_and_trap() {
     }
     let expected =
         "Binary Binary64 Br BrCmp BrEqz BrNez BrTable Call CallIndirect Const GlobalGet \
-        GlobalSet Load MemoryCopy MemoryGrow MemorySize Move Move64 Offset Return Select Select64 \
+        GlobalSet Load MemoryCopy MemoryFill MemoryGrow MemorySize Move Move64 Offset Return Select Select64 \
         Store Trap Unary Unary64";
     assert_eq!(
         families.into_iter().collect::<Vec<_>>(),

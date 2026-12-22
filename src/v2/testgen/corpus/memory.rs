@@ -1,5 +1,5 @@
-//! Linear memory: every load and store at its bounds, `memory.size`, `memory.grow` and
-//! `memory.copy`, and data segments.
+//! Linear memory: every load and store at its bounds, `memory.size`, `memory.grow`,
+//! `memory.copy` and `memory.fill`, and data segments.
 
 use super::{case, Case};
 use crate::v2::testgen::{LOADS, STORES};
@@ -167,13 +167,13 @@ fn programs() -> Vec<Case> {
         ),
         Case {
             name: "memory.copy overlapping both ways, empty, and out of bounds".into(),
-            wat: copy_program("local.get 0 local.get 1 local.get 2"),
+            wat: bulk_program("local.get 0 local.get 1 local.get 2 memory.copy"),
             inputs: copies,
         },
     ];
     cases.push(Case {
         name: "memory.copy of a constant length between computed addresses".into(),
-        wat: copy_program("local.get 0 i32.const 1 i32.add local.get 1 i32.const 9"),
+        wat: bulk_program("local.get 0 i32.const 1 i32.add local.get 1 i32.const 9 memory.copy"),
         inputs: vec![
             vec![2, 0, 0],
             vec![0, 3, 0],
@@ -181,15 +181,45 @@ fn programs() -> Vec<Case> {
             vec![65527, 0, 0],
         ],
     });
+    cases.push(Case {
+        name: "memory.fill of words and bytes, empty, up to the end and out of bounds".into(),
+        wat: bulk_program("local.get 0 local.get 1 local.get 2 memory.fill"),
+        inputs: vec![
+            vec![4, 0xab, 8],
+            vec![1, 0, 6],
+            vec![3, 0x1ff, 9],
+            vec![0, -256, 2],
+            vec![0, 1, 0],
+            vec![65520, 7, 16],
+            vec![65521, 8, 16],
+            vec![65535, 9, 1],
+            vec![65536, 1, 0],
+            vec![65537, 1, 0],
+            vec![65536, 1, 1],
+            vec![-1, 1, 0],
+            vec![-4, 1, 8],
+            vec![0, 1, -1],
+            vec![0, 2, 65536],
+            vec![0, 3, 65537],
+        ],
+    });
+    cases.push(Case {
+        name: "memory.fill of a wrapped i64, constants and a computed length".into(),
+        wat: bulk_program(
+            "i32.const 5 local.get 0 i64.extend_i32_u i64.const 0x1234567 i64.mul i32.wrap_i64 \
+             local.get 1 i32.const 1 i32.add memory.fill",
+        ),
+        inputs: vec![vec![3, 1, 0], vec![-1, 7, 0], vec![1, -2, 0]],
+    });
     cases
 }
 
-/// Sixteen distinct bytes at address 0, `memory.copy` of `operands`, a mix of the first 16 bytes.
-fn copy_program(operands: &str) -> String {
+/// Sixteen distinct bytes at address 0, the bulk operation `bulk`, a mix of the first 16 bytes.
+fn bulk_program(bulk: &str) -> String {
     format!(
         r#"(module (memory 1) (data (i32.const 0) "0123456789abcdef")
           (func (export "main") (param i32 i32 i32) (result i32)
-            {operands} memory.copy
+            {bulk}
             i32.const 0 i64.load i64.const 0x9e3779b97f4a7c15 i64.mul
             i32.const 0 i64.load offset=8 i64.xor
             i64.const 0x9e3779b97f4a7c15 i64.mul i64.const 32 i64.shr_u i32.wrap_i64))"#

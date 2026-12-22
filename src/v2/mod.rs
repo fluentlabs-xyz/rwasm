@@ -2,9 +2,11 @@
 //!
 //! An experiment beside v1, sharing nothing mutable with it: a Wasm module of the subset (i32 and
 //! i64 operators, locals, `select`, structured control flow, one linear memory with
-//! `memory.copy`, globals, direct calls, calls through one table and calls of
-//! imported functions; no floats, table instructions or tail calls) compiles into a [`Module`] of
-//! frame-relative register code, which an [`Instance`] runs. The binary form carries v1's magic with version byte `0x02`.
+//! `memory.copy` and `memory.fill`, globals, direct calls, calls through one table and calls of
+//! imported functions; no table instructions or tail calls) compiles into a [`Module`] of
+//! frame-relative register code, which an [`Instance`] runs. Float values are moved as bits, and
+//! every other float operator traps, as on v1 without its `fpu` feature; signatures and globals
+//! have no floats. The binary form carries v1's magic with version byte `0x02`.
 
 mod compiler;
 mod error;

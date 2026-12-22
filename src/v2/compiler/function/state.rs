@@ -108,6 +108,17 @@ impl FunctionTranslator<'_> {
         Ok(())
     }
 
+    pub(super) fn memory_fill(&mut self) -> Result<(), Error> {
+        let len = self.pop();
+        let value = self.pop();
+        let dst = self.pop();
+        let dst = self.operand(dst)?;
+        let value = self.operand(value)?;
+        let len = self.operand(len)?;
+        self.emit(Instruction::MemoryFill { dst, value, len })?;
+        Ok(())
+    }
+
     pub(super) fn call(&mut self, func: u16, signature: u16) -> Result<(), Error> {
         let base = self.place_args(signature)?;
         self.emit(Instruction::Call { func, base })?;

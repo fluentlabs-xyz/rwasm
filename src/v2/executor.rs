@@ -305,6 +305,11 @@ macro_rules! define_run {
                     Instruction::MemoryCopy { dst, src, len } => {
                         memory.copy_within(get!(src) as usize, get!(dst) as usize, get!(len) as usize)?
                     }
+                    Instruction::MemoryFill { dst, value, len } => {
+                        memory
+                            .tracked_mut(get!(dst) as usize, get!(len) as usize)?
+                            .fill(get!(value) as u8)
+                    }
                     Instruction::GlobalGet { dst, cell } => {
                         set!(dst, *globals.get_unchecked(cell as usize))
                     }

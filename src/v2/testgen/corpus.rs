@@ -2,6 +2,7 @@
 //! inputs to run them on. Every program exports `main`.
 
 mod calls;
+mod floats;
 mod host;
 mod memory;
 mod wide;
@@ -655,6 +656,7 @@ pub fn cases() -> Vec<Case> {
     cases.extend(wide::cases());
     cases.extend(memory::cases());
     cases.extend(calls::cases());
+    cases.extend(floats::cases());
     cases
 }
 

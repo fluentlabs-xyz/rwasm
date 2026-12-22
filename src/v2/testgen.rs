@@ -804,9 +804,15 @@ impl<'a> Generator<'a> {
             }
             13 => {
                 self.address(depth);
-                self.address(depth);
+                let fill = self.chance(50);
+                if fill {
+                    self.value(I32, depth);
+                } else {
+                    self.address(depth);
+                }
                 self.value(I32, depth);
-                self.emit("i32.const 0xff i32.and memory.copy");
+                self.emit("i32.const 0xff i32.and");
+                self.emit(if fill { "memory.fill" } else { "memory.copy" });
             }
             14 => {
                 for ty in self.call(depth).unwrap_or_default().into_iter().rev() {

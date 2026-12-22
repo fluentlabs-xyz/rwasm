@@ -41,6 +41,7 @@ const MEMORY_GROW: u16 = 0x0089;
 const MEMORY_COPY: u16 = 0x008a;
 const GLOBAL_GET: u16 = 0x008b;
 const GLOBAL_SET: u16 = 0x008c;
+const MEMORY_FILL: u16 = 0x008d;
 const CALL_HOST: u16 = 0x008e;
 
 const TYPE_I32: u8 = 0x7f;
@@ -83,6 +84,7 @@ macro_rules! define_codec {
                 Instruction::MemorySize { dst } => [MEMORY_SIZE, dst, 0, 0],
                 Instruction::MemoryGrow { dst, delta } => [MEMORY_GROW, dst, delta, 0],
                 Instruction::MemoryCopy { dst, src, len } => [MEMORY_COPY, dst, src, len],
+                Instruction::MemoryFill { dst, value, len } => [MEMORY_FILL, dst, value, len],
                 Instruction::GlobalGet { dst, cell } => [GLOBAL_GET, dst, cell, 0],
                 Instruction::GlobalSet { src, cell } => [GLOBAL_SET, src, cell, 0],
                 Instruction::Br { target } => [BR, target, 0, 0],
@@ -129,6 +131,7 @@ macro_rules! define_codec {
                 MEMORY_SIZE => (Instruction::MemorySize { dst: a }, b | c),
                 MEMORY_GROW => (Instruction::MemoryGrow { dst: a, delta: b }, c),
                 MEMORY_COPY => (Instruction::MemoryCopy { dst: a, src: b, len: c }, 0),
+                MEMORY_FILL => (Instruction::MemoryFill { dst: a, value: b, len: c }, 0),
                 GLOBAL_GET => (Instruction::GlobalGet { dst: a, cell: b }, c),
                 GLOBAL_SET => (Instruction::GlobalSet { src: a, cell: b }, c),
                 BR => (Instruction::Br { target: a }, b | c),

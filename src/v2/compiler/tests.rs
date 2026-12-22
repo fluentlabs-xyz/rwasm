@@ -10,7 +10,7 @@ use crate::{
         Instruction::{self, *},
         Module, ValueType,
     },
-    ImportLinker, ImportName, ValType, N_DEFAULT_MAX_MEMORY_PAGES,
+    ImportLinker, ImportName, TrapCode, ValType, N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
@@ -351,6 +351,7 @@ fn memory_operators_read_locals_in_place() {
     assert_listing(
         r#"(module (memory 1 2) (func (export "main") (param i32) (result i32) (local i32)
             local.get 0 i32.const 0 i32.const 16 memory.copy
+            local.get 0 local.get 1 i32.const 16 memory.fill
             i32.const 1 memory.grow local.set 1 memory.size))"#,
         5,
         &[
@@ -359,6 +360,12 @@ fn memory_operators_read_locals_in_place() {
             MemoryCopy {
                 dst: 0,
                 src: 3,
+                len: 4,
+            },
+            Const { dst: 4, value: 16 },
+            MemoryFill {
+                dst: 0,
+                value: 1,
                 len: 4,
             },
             Const { dst: 2, value: 1 },
@@ -438,6 +445,32 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
                 signature: 1
             },
         ]
+    );
+}
+
+#[test]
+fn a_float_operator_ends_its_path_in_a_trap() {
+    // r0 the param, r1 and r2, r3 the locals; reinterpretations leave nothing
+    assert_listing(
+        r#"(module (func (export "main") (param i32) (result i32) (local f32 f64)
+            f64.const 1 local.set 2
+            local.get 0 f32.reinterpret_i32 local.set 1
+            local.get 0 if local.get 1 local.get 1 f32.add local.set 1 end
+            local.get 1 i32.reinterpret_f32))"#,
+        6,
+        &[
+            Const { dst: 2, value: 0 },
+            Const {
+                dst: 3,
+                value: 0x3ff0_0000,
+            },
+            Move { dst: 1, src: 0 },
+            BrEqz { cond: 0, target: 5 },
+            Trap {
+                code: TrapCode::IllegalOpcode,
+            },
+            Return { base: 1, count: 1 },
+        ],
     );
 }
 
@@ -677,11 +710,6 @@ fn rejects_an_operator_outside_the_subset_even_in_dead_code() {
             "MemoryInit",
         ),
         ("data.drop $d", "DataDrop"),
-        ("f32.const 1 drop", "F32Const"),
-        (
-            "i32.const 0 i32.const 0 i32.const 0 memory.fill",
-            "MemoryFill",
-        ),
         ("i32.const 0 table.get drop", "TableGet"),
         ("table.size drop", "TableSize"),
         ("ref.null func drop", "RefNull"),

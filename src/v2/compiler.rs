@@ -229,6 +229,16 @@ fn value_type(ty: ValType) -> Result<ValueType, Error> {
     }
 }
 
+/// The type of the registers a value outside signatures and globals occupies: a float is moved
+/// as its bits.
+fn register_type(ty: ValType) -> Result<ValueType, Error> {
+    match ty {
+        ValType::F32 => Ok(ValueType::I32),
+        ValType::F64 => Ok(ValueType::I64),
+        ty => value_type(ty),
+    }
+}
+
 fn value_types(types: &[ValType]) -> Result<Vec<ValueType>, Error> {
     types.iter().map(|&ty| value_type(ty)).collect()
 }

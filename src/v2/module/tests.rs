@@ -63,6 +63,7 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
             (global (mut i64) (i64.const 0x200000001)) (table 2 funcref) (elem (i32.const 1) $f)
             (func $f (export "main") (param i64) (local i32)
               local.get 1 local.get 0 i64.store offset=0x12345
+              local.get 1 local.get 1 local.get 1 memory.fill
               local.get 0 i32.const 4 local.get 0 call $mix drop))"#,
     );
     let expected: &[u8] = &[
@@ -74,9 +75,10 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
         0, // one import: the host's 0x708 of the first signature
         1, 0, 0, 0, 1, 0, 1, 0, 8,
         0, // one function of the second one, one local, eight registers
-        7, 0, 0, 0, // seven instructions
+        8, 0, 0, 0, // eight instructions
         0x33, 1, 0, 0, 2, 0, 0, 0, // I64StoreLong r0, r2
         0x06, 0, 0, 0, 0x45, 0x23, 1, 0, // Offset 0x12345
+        0x8d, 0, 2, 0, 2, 0, 2, 0, // MemoryFill r2, r2, r2
         0x04, 0, 3, 0, 0, 0, 0, 0, // Move64 r3, r0
         0x01, 0, 5, 0, 4, 0, 0, 0, // Const r5, 4
         0x04, 0, 6, 0, 0, 0, 0, 0, // Move64 r6, r0
@@ -515,6 +517,9 @@ macro_rules! register_operands {
             (I32, |r| MemoryCopy { dst: r, src: 0, len: 0 }),
             (I32, |r| MemoryCopy { dst: 0, src: r, len: 0 }),
             (I32, |r| MemoryCopy { dst: 0, src: 0, len: r }),
+            (I32, |r| MemoryFill { dst: r, value: 0, len: 0 }),
+            (I32, |r| MemoryFill { dst: 0, value: r, len: 0 }),
+            (I32, |r| MemoryFill { dst: 0, value: 0, len: r }),
             (I32, |r| GlobalGet { dst: r, cell: 0 }),
             (I32, |r| GlobalSet { src: r, cell: 0 }),
             (I32, |r| BrEqz { cond: r, target: 0 }),

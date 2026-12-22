@@ -9,7 +9,7 @@ mod state;
 
 use super::{
     operator::{classify, BlockTypes, Op},
-    value_type, Declarations,
+    register_type, Declarations,
 };
 use crate::v2::{
     module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
@@ -133,7 +133,7 @@ impl<'a> FunctionTranslator<'a> {
             let offset = locals_reader.original_position();
             let (count, ty) = locals_reader.read()?;
             validator.define_locals(offset, count, ty)?;
-            let ty = value_type(ty)?;
+            let ty = register_type(ty)?;
             for _ in 0..count {
                 self.declare_local(ty)?;
             }
@@ -210,6 +210,7 @@ impl<'a> FunctionTranslator<'a> {
                 | Op::MemorySize
                 | Op::MemoryGrow
                 | Op::MemoryCopy
+                | Op::MemoryFill
                 | Op::Drop
                 | Op::Select
                 | Op::Nop
@@ -242,6 +243,7 @@ impl<'a> FunctionTranslator<'a> {
             Op::MemorySize => self.memory_size(),
             Op::MemoryGrow => self.memory_grow(),
             Op::MemoryCopy => self.memory_copy(),
+            Op::MemoryFill => self.memory_fill(),
             Op::Drop => {
                 self.pop();
                 Ok(())

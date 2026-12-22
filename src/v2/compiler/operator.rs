@@ -1,6 +1,6 @@
 //! The Wasm operators of the subset, with their indices resolved against the module.
 
-use super::{unsupported_operator, value_type, Declarations, Global};
+use super::{register_type, unsupported_operator, Declarations, Global};
 use crate::{
     v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType},
     TrapCode,
@@ -34,6 +34,7 @@ pub(super) enum Op<'a> {
     MemorySize,
     MemoryGrow,
     MemoryCopy,
+    MemoryFill,
     Drop,
     Select,
     Nop,
@@ -66,12 +67,12 @@ fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes,
         BlockType::Empty => Ok(BlockTypes::default()),
         BlockType::Type(ty) => Ok(BlockTypes {
             params: Vec::new(),
-            results: alloc::vec![value_type(ty)?],
+            results: alloc::vec![register_type(ty)?],
         }),
         BlockType::FuncType(index) => {
             let ty = &declarations.types[index as usize];
             let types = |types: &[ValType]| -> Result<Vec<_>, Error> {
-                types.iter().map(|&ty| value_type(ty)).collect()
+                types.iter().map(|&ty| register_type(ty)).collect()
             };
             Ok(BlockTypes {
                 params: types(ty.params())?,
@@ -107,7 +108,7 @@ pub(super) fn classify<'a>(
         O::Drop => Op::Drop,
         O::Select => Op::Select,
         O::TypedSelect { ty } => {
-            value_type(ty)?;
+            register_type(ty)?;
             Op::Select
         }
         O::LocalGet { local_index } => Op::LocalGet(local_index),
@@ -137,6 +138,12 @@ pub(super) fn classify<'a>(
         }
         O::I32Const { value } => Op::Const(I32, u64::from(value as u32)),
         O::I64Const { value } => Op::Const(I64, value as u64),
+        O::F32Const { value } => Op::Const(I32, u64::from(value.bits())),
+        O::F64Const { value } => Op::Const(I64, value.bits()),
+        O::I32ReinterpretF32
+        | O::F32ReinterpretI32
+        | O::I64ReinterpretF64
+        | O::F64ReinterpretI64 => Op::Nop,
         O::I32WrapI64 => Op::Wrap,
         O::I32Eqz => Op::Unary(UnaryOp::Eqz),
         O::I32Clz => Op::Unary(UnaryOp::Clz),
@@ -225,6 +232,78 @@ pub(super) fn classify<'a>(
         O::MemorySize { .. } => Op::MemorySize,
         O::MemoryGrow { .. } => Op::MemoryGrow,
         O::MemoryCopy { .. } => Op::MemoryCopy,
+        O::MemoryFill { .. } => Op::MemoryFill,
+        // what v1 emits through `impl_fpu_opcode`: a trap in a build without its `fpu` feature
+        O::F32Load { .. }
+        | O::F32Store { .. }
+        | O::F64Load { .. }
+        | O::F64Store { .. }
+        | O::F32Eq
+        | O::F32Ne
+        | O::F32Lt
+        | O::F32Gt
+        | O::F32Le
+        | O::F32Ge
+        | O::F32Abs
+        | O::F32Neg
+        | O::F32Ceil
+        | O::F32Floor
+        | O::F32Trunc
+        | O::F32Nearest
+        | O::F32Sqrt
+        | O::F32Add
+        | O::F32Sub
+        | O::F32Mul
+        | O::F32Div
+        | O::F32Min
+        | O::F32Max
+        | O::F32Copysign
+        | O::F64Eq
+        | O::F64Ne
+        | O::F64Lt
+        | O::F64Gt
+        | O::F64Le
+        | O::F64Ge
+        | O::F64Abs
+        | O::F64Neg
+        | O::F64Ceil
+        | O::F64Floor
+        | O::F64Trunc
+        | O::F64Nearest
+        | O::F64Sqrt
+        | O::F64Add
+        | O::F64Sub
+        | O::F64Mul
+        | O::F64Div
+        | O::F64Min
+        | O::F64Max
+        | O::F64Copysign
+        | O::I32TruncF32S
+        | O::I32TruncF32U
+        | O::I32TruncF64S
+        | O::I32TruncF64U
+        | O::I32TruncSatF32S
+        | O::I32TruncSatF32U
+        | O::I32TruncSatF64S
+        | O::I32TruncSatF64U
+        | O::I64TruncF32S
+        | O::I64TruncF32U
+        | O::I64TruncF64S
+        | O::I64TruncF64U
+        | O::I64TruncSatF32S
+        | O::I64TruncSatF32U
+        | O::I64TruncSatF64S
+        | O::I64TruncSatF64U
+        | O::F32ConvertI32S
+        | O::F32ConvertI32U
+        | O::F32ConvertI64S
+        | O::F32ConvertI64U
+        | O::F64ConvertI32S
+        | O::F64ConvertI32U
+        | O::F64ConvertI64S
+        | O::F64ConvertI64U
+        | O::F32DemoteF64
+        | O::F64PromoteF32 => Op::Trap(TrapCode::IllegalOpcode),
         operator => return Err(unsupported_operator(&operator)),
     })
 }

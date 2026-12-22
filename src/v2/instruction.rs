@@ -160,8 +160,9 @@ macro_rules! define_instructions {
         ///   already in `dst`; `cond` is an i32.
         /// - Loads and stores: at address `base + offset`, without wrapping. A `…Long` form is
         ///   followed by one `Offset` record that holds its offset; the record is never executed.
-        /// - `MemorySize`, `MemoryGrow`, `MemoryCopy`: `memory.size`, `memory.grow` by `delta` and
-        ///   `memory.copy` of `len` bytes to the address in `dst`.
+        /// - `MemorySize`, `MemoryGrow`: `memory.size`, `memory.grow` by `delta`.
+        /// - `MemoryCopy`, `MemoryFill`: `memory.copy` and `memory.fill` of `len` bytes at the
+        ///   address in `dst`, the fill with the low byte of `value`.
         /// - `GlobalGet`, `GlobalSet`: one 32-bit global cell; an i64 global takes two of each.
         /// - `Br`: jump; `BrEqz`/`BrNez`: jump if `cond == 0` / `cond != 0`.
         /// - Compare-branches (`BrEq` … `BrGeU`) and their `…Imm` forms: jump if `lhs cmp rhs`, on
@@ -209,6 +210,7 @@ macro_rules! define_instructions {
             MemorySize { dst: Reg },
             MemoryGrow { dst: Reg, delta: Reg },
             MemoryCopy { dst: Reg, src: Reg, len: Reg },
+            MemoryFill { dst: Reg, value: Reg, len: Reg },
             GlobalGet { dst: Reg, cell: u16 },
             GlobalSet { src: Reg, cell: u16 },
             Br { target: Target },
@@ -454,6 +456,7 @@ macro_rules! define_instructions {
                     Self::MemorySize { dst } => Family::MemorySize { dst },
                     Self::MemoryGrow { dst, delta } => Family::MemoryGrow { dst, delta },
                     Self::MemoryCopy { dst, src, len } => Family::MemoryCopy { dst, src, len },
+                    Self::MemoryFill { dst, value, len } => Family::MemoryFill { dst, value, len },
                     Self::GlobalGet { dst, cell } => Family::GlobalGet { dst, cell },
                     Self::GlobalSet { src, cell } => Family::GlobalSet { src, cell },
                     Self::Br { target } => Family::Br { target },
@@ -499,6 +502,7 @@ macro_rules! define_instructions {
                     $( Self::$l_var { dst, .. } | Self::$ll_var { dst, .. } => *dst = reg, )*
                     Self::Offset { .. }
                     | Self::MemoryCopy { .. }
+                    | Self::MemoryFill { .. }
                     | Self::GlobalSet { .. }
                     | Self::Br { .. }
                     | Self::BrEqz { .. }
@@ -534,6 +538,7 @@ macro_rules! define_instructions {
                     | Self::MemorySize { .. }
                     | Self::MemoryGrow { .. }
                     | Self::MemoryCopy { .. }
+                    | Self::MemoryFill { .. }
                     | Self::GlobalGet { .. }
                     | Self::GlobalSet { .. }
                     | Self::BrTable { .. }
@@ -587,6 +592,7 @@ impl Instruction {
             | Family::MemorySize { .. }
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
+            | Family::MemoryFill { .. }
             | Family::GlobalGet { .. }
             | Family::GlobalSet { .. }
             | Family::BrTable { .. }
@@ -662,6 +668,9 @@ impl Instruction {
             Family::MemoryGrow { dst, delta } => [Some((dst, I32)), Some((delta, I32)), None],
             Family::MemoryCopy { dst, src, len } => {
                 [Some((dst, I32)), Some((src, I32)), Some((len, I32))]
+            }
+            Family::MemoryFill { dst, value, len } => {
+                [Some((dst, I32)), Some((value, I32)), Some((len, I32))]
             }
             Family::GlobalSet { src, .. } => [Some((src, I32)), None, None],
             Family::BrEqz { cond, .. } | Family::BrNez { cond, .. } => {
@@ -775,6 +784,11 @@ pub enum Family {
     MemoryCopy {
         dst: Reg,
         src: Reg,
+        len: Reg,
+    },
+    MemoryFill {
+        dst: Reg,
+        value: Reg,
         len: Reg,
     },
     GlobalGet {
@@ -1012,6 +1026,18 @@ mod tests {
                 Family::MemoryCopy {
                     dst: 1,
                     src: 2,
+                    len: 3,
+                },
+            ),
+            (
+                Instruction::MemoryFill {
+                    dst: 1,
+                    value: 2,
+                    len: 3,
+                },
+                Family::MemoryFill {
+                    dst: 1,
+                    value: 2,
                     len: 3,
                 },
             ),

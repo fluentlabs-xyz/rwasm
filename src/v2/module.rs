@@ -371,6 +371,7 @@ impl Context<'_> {
             | Family::MemorySize { .. }
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
+            | Family::MemoryFill { .. }
             | Family::GlobalGet { .. }
             | Family::GlobalSet { .. }
             | Family::BrEqz { .. }
@@ -466,6 +467,7 @@ impl Context<'_> {
             | Family::MemorySize { .. }
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
+            | Family::MemoryFill { .. }
             | Family::Br { .. }
             | Family::BrEqz { .. }
             | Family::BrNez { .. }
