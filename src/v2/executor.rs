@@ -584,6 +584,11 @@ impl<'m, T> Instance<'m, T> {
         &self.host.data
     }
 
+    /// The host's data, for the next run to work on.
+    pub fn data_mut(&mut self) -> &mut T {
+        &mut self.host.data
+    }
+
     /// The fuel consumed since instantiation, which is part of it, or since the last
     /// [`Instance::reset_fuel`]. A charge that failed consumed nothing.
     pub fn fuel_consumed(&self) -> u64 {
