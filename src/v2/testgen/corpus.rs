@@ -3,6 +3,7 @@
 
 mod calls;
 mod floats;
+mod fuel;
 mod host;
 mod memory;
 mod wide;
@@ -657,10 +658,17 @@ pub fn cases() -> Vec<Case> {
     cases.extend(memory::cases());
     cases.extend(calls::cases());
     cases.extend(floats::cases());
+    cases.extend(fuel::cases());
     cases
 }
 
 /// The programs that import the functions of [`host`](super::host).
 pub fn host_cases() -> Vec<Case> {
-    host::cases()
+    let mut cases = host::cases();
+    cases.extend(fuel::host_cases());
+    cases
 }
+
+/// `main(rounds)` grows the memory by pages that pass v1's guard, are paid and do not fit: each
+/// round costs [`GROW_FUEL`] and what its operators do, and moves nothing.
+pub use fuel::{EXPENSIVE_GROWS, GROW_FUEL};

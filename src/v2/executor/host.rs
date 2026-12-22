@@ -1,5 +1,5 @@
 use crate::{
-    v2::{Signature, ValueType},
+    v2::{fuel::FuelMeter, Signature, ValueType},
     CallerTr, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
 };
 use alloc::vec::Vec;
@@ -13,10 +13,11 @@ use smallvec::SmallVec;
 pub type HostHandler<T> =
     fn(&mut HostCaller<'_, T>, SysFuncIdx, &[Value], &mut [Value]) -> Result<(), TrapCode>;
 
-/// What a host function reaches of the instance that called it: the guest's memory and the host's
-/// data. It carries no fuel, as v1's store without a fuel limit: any amount can be consumed.
+/// What a host function reaches of the instance that called it: the guest's memory, its fuel and
+/// the host's data.
 pub struct HostCaller<'a, T> {
     memory: &'a mut GlobalMemory,
+    fuel: &'a mut FuelMeter,
     data: &'a mut T,
 }
 
@@ -41,15 +42,17 @@ impl<T> StoreTr<T> for HostCaller<'_, T> {
         self.data
     }
 
-    fn try_consume_fuel(&mut self, _delta: u64) -> Result<(), TrapCode> {
-        Ok(())
+    fn try_consume_fuel(&mut self, delta: u64) -> Result<(), TrapCode> {
+        self.fuel.charge(delta)
     }
 
     fn remaining_fuel(&self) -> Option<u64> {
-        None
+        self.fuel.remaining()
     }
 
-    fn reset_fuel(&mut self, _new_fuel_limit: u64) {}
+    fn reset_fuel(&mut self, new_fuel_limit: u64) {
+        *self.fuel = FuelMeter::new(Some(new_fuel_limit));
+    }
 }
 
 impl<T> CallerTr<T> for HostCaller<'_, T> {}
@@ -71,6 +74,7 @@ impl<T> Host<T> {
     pub(super) fn call(
         &mut self,
         memory: &mut GlobalMemory,
+        fuel: &mut FuelMeter,
         id: SysFuncIdx,
         signature: &Signature,
         window: &mut [u32],
@@ -95,7 +99,8 @@ impl<T> Host<T> {
         }
         let (params, results) = values.split_at_mut(signature.params().len());
         let data = &mut self.data;
-        (self.handler)(&mut HostCaller { memory, data }, id, params, results)?;
+        let mut caller = HostCaller { memory, fuel, data };
+        (self.handler)(&mut caller, id, params, results)?;
         let mut words = window.iter_mut();
         let mut set = |word: u32| {
             if let Some(register) = words.next() {

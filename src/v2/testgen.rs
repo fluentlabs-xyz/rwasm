@@ -500,6 +500,10 @@ impl<'a> Generator<'a> {
                     let code = [0x09, 0x0b, 0xff][self.rng.random_range(0..3)];
                     self.emit(&format!("i32.const {code}"));
                 }
+                "burn" | "refuel" => {
+                    let amount = self.rng.random_range(0..500);
+                    self.emit(&format!("i64.const {amount}"));
+                }
                 "fail" => {
                     self.value(I32, depth);
                     self.emit("i32.const 0x100 i32.or");

@@ -1,3 +1,5 @@
+mod fuel;
+
 use super::*;
 use crate::{
     v2::{
@@ -6,7 +8,7 @@ use crate::{
             corpus, generate, generate_with_host,
             host::{self, Host},
         },
-        Function, ValueType,
+        FuelConfig, Function, ValueType,
     },
     CompilationConfig, ImportLinker, StoreTr, StrategyDefinition, StrategyExecutor, Value,
     N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
@@ -21,23 +23,111 @@ use alloc::{
 /// The results of `main`, or its trap, and the memory it left.
 type Outcome = (Result<Vec<i32>, TrapCode>, Vec<u8>);
 
-fn instantiate_v1(wasm: &[u8], page_limit: u32) -> StrategyExecutor<Host> {
-    let import_linker = Arc::new(host::import_linker());
-    let config = CompilationConfig::default()
-        .with_entrypoint_name("main".into())
-        .with_consume_fuel(false)
-        .with_max_allowed_memory_pages(page_limit)
-        .with_import_linker(import_linker.clone());
-    StrategyDefinition::new_as_rwasm(config, wasm)
-        .expect("v1 compiles")
-        .create_executor(
-            import_linker,
+/// A program compiled for v1 and for v2 with the same charges.
+struct Pair {
+    wasm: Vec<u8>,
+    page_limit: u32,
+    v1: StrategyDefinition,
+    v2: Module,
+}
+
+impl Pair {
+    fn compile(wasm: &[u8], page_limit: u32, fuel: Option<FuelConfig>) -> Result<Self, Error> {
+        let further = fuel.unwrap_or_default();
+        let config = CompilationConfig::default()
+            .with_entrypoint_name("main".into())
+            .with_consume_fuel(fuel.is_some())
+            .with_consume_fuel_for_bulk_ops(further.bulk_operations)
+            .with_consume_fuel_for_params_and_locals(further.params_and_locals)
+            .with_builtins_consume_fuel(further.host_schedules)
+            .with_max_allowed_memory_pages(page_limit)
+            .with_import_linker(Arc::new(host::import_linker()));
+        Ok(Self {
+            wasm: wasm.to_vec(),
+            page_limit,
+            v1: StrategyDefinition::new_as_rwasm(config, wasm).expect("v1 compiles"),
+            v2: Module::compile(
+                wasm,
+                "main",
+                page_limit,
+                N_DEFAULT_MAX_CODE_LEN,
+                &host::import_linker(),
+                fuel,
+            )?,
+        })
+    }
+
+    fn instantiate_v1(&self, fuel_limit: Option<u64>) -> Result<StrategyExecutor<Host>, TrapCode> {
+        self.v1.create_executor(
+            Arc::new(host::import_linker()),
             Host::default(),
             |caller, id, params, results| host::handler(caller, id, params, results),
-            None,
-            Some(page_limit),
+            fuel_limit,
+            Some(self.page_limit),
         )
-        .expect("v1 instantiates")
+    }
+
+    /// Runs the program on every input in turn, on one instance of v1 and one of v2 that keep
+    /// their memory, globals, fuel and log of host calls between runs, and describes each
+    /// disagreement. Returns the fuel v1 consumed too.
+    fn run(&self, inputs: &[Vec<i32>], fuel_limit: Option<u64>) -> (Vec<String>, u64) {
+        let handler: HostHandler<Host> =
+            |caller, id, params, results| host::handler(caller, id, params, results);
+        let v2 = Instance::with_fuel_limit(&self.v2, Host::default(), handler, fuel_limit);
+        let (mut v1, mut v2) = match (self.instantiate_v1(fuel_limit), v2) {
+            (Ok(v1), Ok(v2)) => (v1, v2),
+            (Err(v1), Err(Error::Instantiation(v2))) if v1 == v2 => return (Vec::new(), 0),
+            (v1, v2) => {
+                let (v1, v2) = (v1.err(), v2.err());
+                return (vec![format!("instantiation: v1 {v1:?}, v2 {v2:?}")], 0);
+            }
+        };
+        let results = self.v2.entry_function().results() as usize;
+        let mut differences = Vec::new();
+        for input in inputs {
+            let (expected, memory) = run_v1(&mut v1, input, results);
+            let result = run_v2(&mut v2, input);
+            if result != expected {
+                differences.push(format!("on {input:?}: v1 {expected:?}, v2 {result:?}"));
+            }
+            if v2.memory() != memory {
+                let at = memory.iter().zip(v2.memory()).position(|(a, b)| a != b);
+                differences.push(format!(
+                    "on {input:?}: memories of {} and {} bytes differ at {at:?}",
+                    memory.len(),
+                    v2.memory().len()
+                ));
+            }
+            let globals = mutable_globals_v1(&v1, &self.wasm);
+            if v2.globals() != globals {
+                differences.push(format!(
+                    "on {input:?}: v1 left the globals {globals:?}, v2 {:?}",
+                    v2.globals()
+                ));
+            }
+            let expected = (fuel_consumed_v1(&v1), v1.remaining_fuel());
+            let fuel = (v2.fuel_consumed(), v2.fuel_remaining());
+            if fuel != expected {
+                differences.push(format!(
+                    "on {input:?} under {fuel_limit:?}: v1 consumed and left {expected:?}, v2 {fuel:?}"
+                ));
+            }
+            let (expected, calls) = (&v1.data().calls, &v2.data().calls);
+            if calls != expected {
+                differences.push(format!(
+                    "on {input:?}: the host saw {expected:?} from v1, {calls:?} from v2"
+                ));
+            }
+        }
+        (differences, fuel_consumed_v1(&v1))
+    }
+}
+
+fn fuel_consumed_v1(executor: &StrategyExecutor<Host>) -> u64 {
+    let StrategyExecutor::Rwasm { store, .. } = executor else {
+        unreachable!("the tests run v1 on the rWasm VM");
+    };
+    store.fuel_consumed()
 }
 
 fn instantiate_v2(module: &Module) -> Instance<'_, Host> {
@@ -100,53 +190,12 @@ fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32
     words
 }
 
-/// Runs `wasm` on every input in turn, on one instance of v1 and one of v2 that keep their
-/// memory, globals and log of host calls between runs, and describes each disagreement.
+/// What [`Pair::run`] finds for `wasm` without fuel.
 fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
-    let module = match Module::compile(
-        wasm,
-        "main",
-        page_limit,
-        N_DEFAULT_MAX_CODE_LEN,
-        &host::import_linker(),
-        None,
-    ) {
-        Ok(module) => module,
-        Err(err) => return vec![format!("v2 does not compile it: {err}")],
-    };
-    let results = module.entry_function().results() as usize;
-    let mut v1 = instantiate_v1(wasm, page_limit);
-    let mut v2 = instantiate_v2(&module);
-    let mut differences = Vec::new();
-    for input in inputs {
-        let (expected, memory) = run_v1(&mut v1, input, results);
-        let result = run_v2(&mut v2, input);
-        if result != expected {
-            differences.push(format!("on {input:?}: v1 {expected:?}, v2 {result:?}"));
-        }
-        if v2.memory() != memory {
-            let at = memory.iter().zip(v2.memory()).position(|(a, b)| a != b);
-            differences.push(format!(
-                "on {input:?}: memories of {} and {} bytes differ at {at:?}",
-                memory.len(),
-                v2.memory().len()
-            ));
-        }
-        let globals = mutable_globals_v1(&v1, wasm);
-        if v2.globals() != globals {
-            differences.push(format!(
-                "on {input:?}: v1 left the globals {globals:?}, v2 {:?}",
-                v2.globals()
-            ));
-        }
-        let (expected, calls) = (&v1.data().calls, &v2.data().calls);
-        if calls != expected {
-            differences.push(format!(
-                "on {input:?}: the host saw {expected:?} from v1, {calls:?} from v2"
-            ));
-        }
+    match Pair::compile(wasm, page_limit, None) {
+        Ok(pair) => pair.run(inputs, None).0,
+        Err(err) => vec![format!("v2 does not compile it: {err}")],
     }
-    differences
 }
 
 #[test]
@@ -164,18 +213,25 @@ fn the_corpus_runs_as_on_v1() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Runs generated programs from `RWASM_V2_TESTGEN_SEED` (default 0) on, for as many seeds as
-/// `RWASM_V2_TESTGEN_CASES` says (default 300) one without and one with a host, and reports every
-/// one v2 does not run as v1.
-#[test]
-fn generated_programs_run_as_on_v1() {
+/// The first seed and the number of seeds the generated programs run for.
+fn seeds() -> (u64, u64) {
     let env = |name: &str, default: u64| {
         std::env::var(name)
             .map(|value| value.parse().expect("a number"))
             .unwrap_or(default)
     };
-    let first = env("RWASM_V2_TESTGEN_SEED", 0);
-    let count = env("RWASM_V2_TESTGEN_CASES", 300);
+    (
+        env("RWASM_V2_TESTGEN_SEED", 0),
+        env("RWASM_V2_TESTGEN_CASES", 300),
+    )
+}
+
+/// Runs generated programs from `RWASM_V2_TESTGEN_SEED` (default 0) on, for as many seeds as
+/// `RWASM_V2_TESTGEN_CASES` says (default 300) one without and one with a host, and reports every
+/// one v2 does not run as v1.
+#[test]
+fn generated_programs_run_as_on_v1() {
+    let (first, count) = seeds();
     let mut failures = Vec::new();
     for program in
         (first..first + count).flat_map(|seed| [generate(seed), generate_with_host(seed)])

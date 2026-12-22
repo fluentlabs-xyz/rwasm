@@ -3,7 +3,12 @@ mod host;
 mod tests;
 
 use crate::{
-    v2::{i64_ops, instruction::for_each_instruction_family, Error, Import, Instruction, Module},
+    v2::{
+        fuel::{bulk_cost, pages_cost, FuelMeter},
+        i64_ops,
+        instruction::for_each_instruction_family,
+        Error, Instruction, Module,
+    },
     GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
 use alloc::{vec, vec::Vec};
@@ -11,13 +16,14 @@ use core::hint::unreachable_unchecked;
 use host::Host;
 pub use host::{HostCaller, HostHandler};
 
-/// A module's state: its memory, its globals and the host's data `T`, which persist from run to
-/// run, and the buffers its runs reuse.
+/// A module's state: its memory, its globals, its fuel and the host's data `T`, which persist
+/// from run to run, and the buffers its runs reuse.
 pub struct Instance<'m, T = ()> {
     module: &'m Module,
     host: Host<T>,
     memory: GlobalMemory,
     globals: Vec<u32>,
+    fuel: FuelMeter,
     /// Room for the largest frame of the module at every call depth. A callee's frame starts
     /// inside its caller's, so no run reaches the end.
     registers: Vec<u32>,
@@ -121,6 +127,7 @@ macro_rules! define_run {
         ///
         /// `registers` holds `N_MAX_RECURSION_DEPTH + 1` times the largest frame of `module`,
         /// `globals` as many cells as the module, and `calls` is empty.
+        #[allow(clippy::too_many_arguments)]
         unsafe fn run<T, O: Observer>(
             module: &Module,
             host: &mut Host<T>,
@@ -128,9 +135,11 @@ macro_rules! define_run {
             calls: &mut Vec<Caller>,
             memory: &mut GlobalMemory,
             globals: &mut [u32],
+            fuel: &mut FuelMeter,
             observer: &mut O,
         ) -> Result<(), TrapCode> {
             let functions = module.functions();
+            let charges_bulk = module.metering().charges_bulk();
             let stack = registers.as_mut_ptr();
             let mut function = module.entry() as usize;
             let mut frame = 0usize;
@@ -289,13 +298,25 @@ macro_rules! define_run {
                         set!(dst, u32::from(memory.current_pages()))
                     }
                     Instruction::MemoryGrow { dst, delta } => {
-                        let old = Pages::new(get!(delta)).and_then(|delta| memory.grow(delta));
+                        let delta = get!(delta);
+                        // v1 does not charge where its own guard, a signed one, already fails
+                        let size = u32::from(memory.current_pages()).wrapping_add(delta);
+                        if charges_bulk && size as i32 <= module.memory().page_limit as i32 {
+                            fuel.charge(pages_cost(delta).into())?;
+                        }
+                        let old = Pages::new(delta).and_then(|delta| memory.grow(delta));
                         set!(dst, old.map_or(u32::MAX, u32::from))
                     }
                     Instruction::MemoryCopy { dst, src, len } => {
+                        if charges_bulk {
+                            fuel.charge(bulk_cost(get!(len)).into())?;
+                        }
                         memory.copy_within(get!(src) as usize, get!(dst) as usize, get!(len) as usize)?
                     }
                     Instruction::MemoryFill { dst, value, len } => {
+                        if charges_bulk {
+                            fuel.charge(bulk_cost(get!(len)).into())?;
+                        }
                         memory
                             .tracked_mut(get!(dst) as usize, get!(len) as usize)?
                             .fill(get!(value) as u8)
@@ -367,15 +388,18 @@ macro_rules! define_run {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
                             return Err(TrapCode::StackOverflow);
                         }
-                        let &Import { id, signature, .. } =
-                            module.imports().get_unchecked(import as usize);
-                        let signature = module.signatures().get_unchecked(signature as usize);
+                        let import = module.imports().get_unchecked(import as usize);
+                        let signature =
+                            module.signatures().get_unchecked(import.signature as usize);
                         let window = core::slice::from_raw_parts_mut(
                             regs.add(base as usize),
                             signature.window_words(),
                         );
-                        host.call(memory, id, signature, window)?;
+                        fuel.charge(import.params_cost.into())?;
+                        fuel.charge(import.schedule.cost(window)?.into())?;
+                        host.call(memory, fuel, import.id, signature, window)?;
                     }
+                    Instruction::Fuel { cost } => fuel.charge(cost.into())?,
                     Instruction::Return { base, count } => {
                         core::ptr::copy(regs.add(base as usize), regs, count as usize);
                         let Some(caller) = calls.pop() else {
@@ -388,8 +412,6 @@ macro_rules! define_run {
                         pc = caller.pc as usize;
                         continue;
                     }
-                    // the fuel is not metered yet
-                    Instruction::Fuel { .. } => {}
                     Instruction::Trap { code } => return Err(code),
                 }
                 pc += 1;
@@ -401,7 +423,7 @@ macro_rules! define_run {
 for_each_instruction_family!(define_run);
 
 impl<'m> Instance<'m> {
-    /// Instantiates `module` without a host: a `CallHost` traps with
+    /// Instantiates `module` without a host and without a fuel limit: a `CallHost` traps with
     /// [`TrapCode::UnknownExternalFunction`].
     pub fn new(module: &'m Module) -> Self {
         Self::with_host(module, (), |_, _, _, _| {
@@ -411,10 +433,32 @@ impl<'m> Instance<'m> {
 }
 
 impl<'m, T> Instance<'m, T> {
-    /// Instantiates `module`: its memory with the data segments in it, its globals, and room for
-    /// every frame a run can reach. `handler` serves its host calls and works on `data`.
+    /// Instantiates `module` without a fuel limit: its memory with the data segments in it, its
+    /// globals, and room for every frame a run can reach. `handler` serves its host calls and
+    /// works on `data`.
     pub fn with_host(module: &'m Module, data: T, handler: HostHandler<T>) -> Self {
+        Self::with_fuel_limit(module, data, handler, None)
+            .expect("no charge fails without a fuel limit")
+    }
+
+    /// As [`Instance::with_host`], with `fuel_limit` for everything the instance does, its
+    /// instantiation included; `None` is no limit. A limit of `u64::MAX` never runs out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Instantiation`] when the initial memory costs more than the limit.
+    pub fn with_fuel_limit(
+        module: &'m Module,
+        data: T,
+        handler: HostHandler<T>,
+        fuel_limit: Option<u64>,
+    ) -> Result<Self, Error> {
         let init = module.memory();
+        let mut fuel = FuelMeter::new(fuel_limit);
+        if module.metering().charges_bulk() {
+            fuel.charge(pages_cost(init.initial_pages).into())
+                .map_err(Error::Instantiation)?;
+        }
         let mut memory = GlobalMemory::new(
             Pages::new_unchecked(init.initial_pages),
             Pages::new_unchecked(init.page_limit),
@@ -430,21 +474,22 @@ impl<'m, T> Instance<'m, T> {
             .map(|function| function.registers() as usize)
             .max()
             .unwrap_or(0);
-        Self {
+        Ok(Self {
             module,
             host: Host { data, handler },
             memory,
             globals: module.globals().to_vec(),
+            fuel,
             registers: vec![0; (N_MAX_RECURSION_DEPTH + 1) * frame],
             calls: Vec::with_capacity(N_MAX_RECURSION_DEPTH),
-        }
+        })
     }
 
     /// Runs the module's entry function on `params` and writes its results into `results`, both
     /// as words: an i64 is two, the low one first.
     ///
-    /// The memory, the globals and the host's data are as the last run left them, a trapped one
-    /// included; every register of the entry function but the params starts at zero.
+    /// The memory, the globals, the fuel and the host's data are as the last run left them, a
+    /// trapped one included; every register of the entry function but the params starts at zero.
     ///
     /// # Errors
     ///
@@ -518,6 +563,7 @@ impl<'m, T> Instance<'m, T> {
                 &mut self.calls,
                 &mut self.memory,
                 &mut self.globals,
+                &mut self.fuel,
                 observer,
             )
         }
@@ -536,6 +582,22 @@ impl<'m, T> Instance<'m, T> {
     /// The host's data as the last run left them.
     pub fn data(&self) -> &T {
         &self.host.data
+    }
+
+    /// The fuel consumed since instantiation, which is part of it, or since the last
+    /// [`Instance::reset_fuel`]. A charge that failed consumed nothing.
+    pub fn fuel_consumed(&self) -> u64 {
+        self.fuel.consumed()
+    }
+
+    /// What is left of the fuel limit; `None` without one.
+    pub fn fuel_remaining(&self) -> Option<u64> {
+        self.fuel.remaining()
+    }
+
+    /// Replaces the fuel limit and forgets what was consumed.
+    pub fn reset_fuel(&mut self, fuel_limit: u64) {
+        self.fuel = FuelMeter::new(Some(fuel_limit));
     }
 
     /// The global cells as the last run left them.

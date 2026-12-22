@@ -35,6 +35,9 @@ const WRITE: SysFuncIdx = 0x0405;
 const FAIL: SysFuncIdx = 0x0506;
 const SPLIT: SysFuncIdx = 0x0607;
 const MIX: SysFuncIdx = 0x0708;
+const FUEL: SysFuncIdx = 0x0809;
+const BURN: SysFuncIdx = 0x090a;
+const REFUEL: SysFuncIdx = 0x0a0b;
 
 /// The host's functions.
 ///
@@ -43,7 +46,9 @@ const MIX: SysFuncIdx = 0x0708;
 /// - `split`: the low word and the high word, the latter as an i64.
 /// - `hash(address, len)` reads memory; `write(address, seed, len)` writes it.
 /// - `fail(code)`: the trap of that code, or `code` itself if it is none that ends a run.
-pub const FUNCTIONS: [HostFunction; 7] = [
+/// - `fuel`: the fuel left, or -1 without a limit. `burn(amount)` consumes fuel; `refuel(limit)`
+///   replaces the limit.
+pub const FUNCTIONS: [HostFunction; 10] = [
     HostFunction {
         name: "tick",
         id: TICK,
@@ -85,6 +90,24 @@ pub const FUNCTIONS: [HostFunction; 7] = [
         id: MIX,
         params: &[I64, I32, I64],
         results: &[I64],
+    },
+    HostFunction {
+        name: "fuel",
+        id: FUEL,
+        params: &[],
+        results: &[I64],
+    },
+    HostFunction {
+        name: "burn",
+        id: BURN,
+        params: &[I64],
+        results: &[],
+    },
+    HostFunction {
+        name: "refuel",
+        id: REFUEL,
+        params: &[I64],
+        results: &[],
     },
 ];
 
@@ -189,6 +212,11 @@ pub fn handler<C: StoreTr<Host>>(
             let mixed = a.wrapping_mul(0x0001_0000_01b3).wrapping_add(i64::from(b));
             results[0] = Value::I64(mixed.rotate_left(17) ^ c);
         }
+        (FUEL, []) => {
+            results[0] = Value::I64(caller.remaining_fuel().map_or(-1, |fuel| fuel as i64))
+        }
+        (BURN, &[Value::I64(amount)]) => caller.try_consume_fuel(amount as u64)?,
+        (REFUEL, &[Value::I64(limit)]) => caller.reset_fuel(limit as u64),
         _ => return Err(TrapCode::UnknownExternalFunction),
     }
     Ok(())

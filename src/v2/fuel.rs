@@ -1,11 +1,12 @@
-//! Fuel: what a metered module charges.
+//! Fuel: what a metered module charges, and the meter an instance charges it to.
 //!
 //! The amounts and the points where they are charged are v1's, so a program consumes the same
 //! fuel on both and runs out of it at the same limits.
 
-#[cfg(doc)]
-use crate::TrapCode;
-use rwasm_fuel_policy::{FUEL_MAX_LINEAR_X, FUEL_MAX_QUADRATIC_X};
+use crate::{TrapCode, N_BYTES_PER_MEMORY_PAGE};
+use rwasm_fuel_policy::{
+    FUEL_MAX_LINEAR_X, FUEL_MAX_QUADRATIC_X, MEMORY_BYTES_PER_FUEL, MEMORY_BYTES_PER_FUEL_LOG2,
+};
 
 /// The most one charge takes. An implementation can keep the fuel left in a signed 32-bit word
 /// and refill it: what is left after a charge is then never below `i32::MIN`.
@@ -108,5 +109,89 @@ impl HostSchedule {
             }
         };
         usize::from(param) < param_words && largest <= u128::from(MAX_CHARGE)
+    }
+
+    /// The cost of a call with these param words, by a schedule that is valid for them.
+    pub(crate) fn cost(self, params: &[u32]) -> Result<u32, TrapCode> {
+        let words = |param: u16, most: u32| match params.get(usize::from(param)) {
+            Some(&bytes) if bytes <= most => Ok(bytes.div_ceil(32)),
+            Some(_) | None => Err(TrapCode::IntegerOverflow),
+        };
+        Ok(match self {
+            Self::None => 0,
+            Self::Const(cost) => cost,
+            Self::Linear {
+                param,
+                word_cost,
+                base,
+            } => words(param, FUEL_MAX_LINEAR_X)?
+                .wrapping_mul(word_cost)
+                .wrapping_add(base),
+            Self::Quadratic {
+                param,
+                word_cost,
+                divisor,
+                rate,
+            } => {
+                let words = words(param, FUEL_MAX_QUADRATIC_X)?;
+                let square = words.wrapping_mul(words).checked_div(divisor);
+                word_cost
+                    .wrapping_mul(words)
+                    .wrapping_add(square.unwrap_or_default())
+                    .wrapping_mul(rate)
+            }
+        })
+    }
+}
+
+/// What `memory.copy` or `memory.fill` of `len` bytes costs where bulk operations pay: one per
+/// started 64 bytes. It wraps, as v1's does, only for a length no memory holds.
+pub(crate) fn bulk_cost(len: u32) -> u32 {
+    len.wrapping_add(MEMORY_BYTES_PER_FUEL - 1) >> MEMORY_BYTES_PER_FUEL_LOG2
+}
+
+/// What `memory.grow` by `pages` costs where bulk operations pay: one per 64 bytes, of a number
+/// of bytes that wraps, as v1's does, only for pages no memory holds.
+pub(crate) fn pages_cost(pages: u32) -> u32 {
+    pages.wrapping_mul(N_BYTES_PER_MEMORY_PAGE) >> MEMORY_BYTES_PER_FUEL_LOG2
+}
+
+/// The fuel of an instance. Without a limit, or under one of `u64::MAX`, consumption saturates
+/// and no charge fails, as in v1's store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FuelMeter {
+    limit: Option<u64>,
+    remaining: u64,
+}
+
+impl FuelMeter {
+    pub(crate) fn new(limit: Option<u64>) -> Self {
+        Self {
+            limit,
+            remaining: limit.unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Takes `cost`, or nothing and fails with [`TrapCode::OutOfFuel`].
+    #[inline(always)]
+    pub(crate) fn charge(&mut self, cost: u64) -> Result<(), TrapCode> {
+        self.remaining = match self.remaining.checked_sub(cost) {
+            Some(remaining) => remaining,
+            None if self.full() == u64::MAX => 0,
+            None => return Err(TrapCode::OutOfFuel),
+        };
+        Ok(())
+    }
+
+    fn full(&self) -> u64 {
+        self.limit.unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn consumed(&self) -> u64 {
+        self.full() - self.remaining
+    }
+
+    pub(crate) fn remaining(&self) -> Option<u64> {
+        self.limit.map(|_| self.remaining)
     }
 }
