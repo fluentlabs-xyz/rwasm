@@ -226,9 +226,8 @@ impl Module {
     /// bound. `import_linker` gives each function the module imports the id the host's handler is
     /// called with, and its type, as it does for v1; a module without imports takes an empty one.
     ///
-    /// Its functions hold at most `code_limit` instructions together. Compilation stops at the
-    /// limit, so a module that expands far beyond its size costs no more than the limit does; v1's
-    /// default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
+    /// Its functions hold at most `code_limit` instructions together: compilation stops at the
+    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
     ///
     /// # Errors
     ///
