@@ -1,7 +1,10 @@
 //! A deterministic host for programs that import functions, one for v1 and v2: the handler is
 //! generic over the caller, so a difference between two runs cannot come from it.
 
-use crate::{ImportLinker, ImportName, StoreTr, SysFuncIdx, TrapCode, ValType, Value};
+use crate::{
+    ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams, StoreTr, SysFuncIdx,
+    SyscallFuelParams, TrapCode, ValType, Value,
+};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use num_traits::FromPrimitive;
@@ -85,6 +88,31 @@ pub const FUNCTIONS: [HostFunction; 7] = [
     },
 ];
 
+/// The fuel schedule of the function `id`: one of each kind, the metered param last and between
+/// others.
+fn schedule(id: SysFuncIdx) -> SyscallFuelParams {
+    match id {
+        NOTE => SyscallFuelParams::Const(7),
+        HASH => SyscallFuelParams::LinearFuel(LinearFuelParams {
+            base_fuel: 3,
+            param_index: 1,
+            word_cost: 2,
+        }),
+        WRITE => SyscallFuelParams::QuadraticFuel(QuadraticFuelParams {
+            local_depth: 1,
+            word_cost: 3,
+            divisor: 4,
+            fuel_denom_rate: 5,
+        }),
+        MIX => SyscallFuelParams::LinearFuel(LinearFuelParams {
+            base_fuel: 0,
+            param_index: 2,
+            word_cost: 1,
+        }),
+        _ => SyscallFuelParams::None,
+    }
+}
+
 /// The linker that knows [`FUNCTIONS`].
 pub fn import_linker() -> ImportLinker {
     let mut linker = ImportLinker::default();
@@ -92,7 +120,7 @@ pub fn import_linker() -> ImportLinker {
         linker.insert_function(
             ImportName::new("host", function.name),
             function.id,
-            Default::default(),
+            schedule(function.id),
             function.params,
             function.results,
         );
@@ -126,8 +154,7 @@ pub fn handler<C: StoreTr<Host>>(
     caller.data_mut().calls.push((id, params.to_vec()));
     match (id, params) {
         (TICK, []) => results[0] = Value::I32(caller.data().calls.len() as i32),
-        // neither VM is given a fuel limit
-        (NOTE, [Value::I32(_), Value::I64(_)]) => caller.try_consume_fuel(u64::MAX)?,
+        (NOTE, [Value::I32(_), Value::I64(_)]) => {}
         (HASH, &[Value::I32(address), Value::I32(len)]) => {
             let bytes =
                 caller.memory_read_into_vec(address as u32 as usize, len as u32 as usize)?;

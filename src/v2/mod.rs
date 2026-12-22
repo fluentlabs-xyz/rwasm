@@ -8,12 +8,17 @@
 //! every other float operator traps, as on v1 without its `fpu` feature; signatures and globals
 //! have no floats. The binary form carries v1's magic with version byte `0x02`.
 //!
+//! A module compiled with a [`FuelConfig`] charges fuel as v1 does under the same flags: the
+//! operators of a stretch of code without a branch target or a taken branch pay together, before
+//! the first of them has an effect.
+//!
 //! Little-endian hosts only: the low half of an i64 is its first register, so a pair is read and
 //! written as one `u64`. The crate leaves this module out on a big-endian host.
 
 mod compiler;
 mod error;
 mod executor;
+mod fuel;
 mod i64_ops;
 mod instruction;
 mod module;
@@ -22,6 +27,7 @@ pub mod testgen;
 
 pub use error::{CheckError, DecodeError, Error, FunctionRule};
 pub use executor::{Counts, HostCaller, HostHandler, Instance};
+pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{
     BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target, UnaryOp,
     UnaryOp64, ValueType,

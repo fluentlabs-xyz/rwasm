@@ -181,6 +181,8 @@ macro_rules! define_instructions {
         ///   params and results where `Call` has them; what it leaves of the caller's registers
         ///   from `base` on is unspecified past the results. It traps with `StackOverflow` where
         ///   a `Call` does, before the host sees it, and an error of the host ends the run.
+        /// - `Fuel`: takes `cost` from the fuel left, or takes nothing and traps with `OutOfFuel`
+        ///   where less is left.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.
         /// - `Trap`: traps with `code`.
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -224,6 +226,7 @@ macro_rules! define_instructions {
             Call { func: u16, base: Reg },
             CallIndirect { sig: u16, base: Reg, index: Reg },
             CallHost { import: u16, base: Reg },
+            Fuel { cost: u32 },
             Return { base: Reg, count: u16 },
             Trap { code: TrapCode },
         }
@@ -474,6 +477,7 @@ macro_rules! define_instructions {
                     Self::Call { func, base } => Family::Call { func, base },
                     Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
                     Self::CallHost { import, base } => Family::CallHost { import, base },
+                    Self::Fuel { cost } => Family::Fuel { cost },
                     Self::Return { base, count } => Family::Return { base, count },
                     Self::Trap { code } => Family::Trap { code },
                 }
@@ -511,6 +515,7 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
                     $( Self::$s_var { .. } | Self::$sl_var { .. } => return false, )*
@@ -545,6 +550,7 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
                     $( Self::$u_var { .. } => return false, )*
@@ -599,6 +605,7 @@ impl Instruction {
             | Family::Call { .. }
             | Family::CallIndirect { .. }
             | Family::CallHost { .. }
+            | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => None,
         }
@@ -686,6 +693,7 @@ impl Instruction {
             | Family::Br { .. }
             | Family::Call { .. }
             | Family::CallHost { .. }
+            | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => [None; 3],
         };
@@ -832,6 +840,9 @@ pub enum Family {
     CallHost {
         import: u16,
         base: Reg,
+    },
+    Fuel {
+        cost: u32,
     },
     Return {
         base: Reg,
@@ -1069,6 +1080,7 @@ mod tests {
                 Instruction::CallHost { import: 1, base: 2 },
                 Family::CallHost { import: 1, base: 2 },
             ),
+            (Instruction::Fuel { cost: 7 }, Family::Fuel { cost: 7 }),
             (Instruction::Br { target: 4 }, Family::Br { target: 4 }),
             (
                 Instruction::BrEqz { cond: 1, target: 4 },

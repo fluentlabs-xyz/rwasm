@@ -1,9 +1,13 @@
 //! The v2 wire format, every integer little-endian:
 //!
-//! - `ef 52` (the rWasm magic), version `02`, `u32` entry index;
+//! - `ef 52` (the rWasm magic), version `02`, one byte for the metering: `00` for none, `01`, or
+//!   `02` where bulk operations pay for their size; `u32` entry index;
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
 //!   params first: `7f` for i32, `7e` for i64;
-//! - `u32` import count; per import the `u32` id of the host function and its `u16` signature index;
+//! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
+//!   the `u32` charge for its params and its schedule, one byte and the fields after it: `00` for
+//!   none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost and base, `03` and
+//!   the `u16` param, `u32` word cost, divisor and rate;
 //! - `u32` function count; per function `u16` signature index, locals and registers, a `u32`
 //!   instruction count and that many 8-byte records `u16 opcode, u16 a, u16 b, u16 c`;
 //! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
@@ -13,7 +17,10 @@
 
 use super::{Body, DataSegment, Import, Memory, Module, Parts, Signature};
 use crate::{
-    v2::{instruction::for_each_instruction_family, DecodeError, Error, Instruction, ValueType},
+    v2::{
+        instruction::for_each_instruction_family, DecodeError, Error, HostSchedule, Instruction,
+        Metering, ValueType,
+    },
     TrapCode, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
 };
 use alloc::vec::Vec;
@@ -28,6 +35,7 @@ const SELECT: u16 = 0x0003;
 const MOVE64: u16 = 0x0004;
 const SELECT64: u16 = 0x0005;
 const OFFSET: u16 = 0x0006;
+const FUEL: u16 = 0x0007;
 const BR: u16 = 0x0080;
 const BR_EQZ: u16 = 0x0081;
 const BR_NEZ: u16 = 0x0082;
@@ -43,6 +51,15 @@ const GLOBAL_GET: u16 = 0x008b;
 const GLOBAL_SET: u16 = 0x008c;
 const MEMORY_FILL: u16 = 0x008d;
 const CALL_HOST: u16 = 0x008e;
+
+const METERING_OFF: u8 = 0;
+const METERING_OPERATORS: u8 = 1;
+const METERING_BULK: u8 = 2;
+
+const SCHEDULE_NONE: u8 = 0;
+const SCHEDULE_CONST: u8 = 1;
+const SCHEDULE_LINEAR: u8 = 2;
+const SCHEDULE_QUADRATIC: u8 = 3;
 
 const TYPE_I32: u8 = 0x7f;
 const TYPE_I64: u8 = 0x7e;
@@ -81,6 +98,7 @@ macro_rules! define_codec {
                     Instruction::$sl_var { src, base } => [$sl_code, src, base, 0],
                 )*
                 Instruction::Offset { value } => [OFFSET, 0, value as u16, (value >> 16) as u16],
+                Instruction::Fuel { cost } => [FUEL, 0, cost as u16, (cost >> 16) as u16],
                 Instruction::MemorySize { dst } => [MEMORY_SIZE, dst, 0, 0],
                 Instruction::MemoryGrow { dst, delta } => [MEMORY_GROW, dst, delta, 0],
                 Instruction::MemoryCopy { dst, src, len } => [MEMORY_COPY, dst, src, len],
@@ -128,6 +146,7 @@ macro_rules! define_codec {
                     $sl_code => (Instruction::$sl_var { src: a, base: b }, c),
                 )*
                 OFFSET => (Instruction::Offset { value: b as u32 | (c as u32) << 16 }, a),
+                FUEL => (Instruction::Fuel { cost: b as u32 | (c as u32) << 16 }, a),
                 MEMORY_SIZE => (Instruction::MemorySize { dst: a }, b | c),
                 MEMORY_GROW => (Instruction::MemoryGrow { dst: a, delta: b }, c),
                 MEMORY_COPY => (Instruction::MemoryCopy { dst: a, src: b, len: c }, 0),
@@ -172,6 +191,11 @@ impl Module {
         writer
             .bytes
             .extend_from_slice(&[RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V2]);
+        writer.bytes.push(match self.metering {
+            Metering::Off => METERING_OFF,
+            Metering::Operators => METERING_OPERATORS,
+            Metering::OperatorsAndBulk => METERING_BULK,
+        });
         writer.u32(self.entry);
         writer.count(self.signatures.len());
         for Signature { params, results } in &self.signatures {
@@ -186,9 +210,11 @@ impl Module {
             }
         }
         writer.count(self.imports.len());
-        for Import { id, signature } in &self.imports {
-            writer.u32(*id);
-            writer.u16(*signature);
+        for import in &self.imports {
+            writer.u32(import.id);
+            writer.u16(import.signature);
+            writer.u32(import.params_cost);
+            writer.schedule(import.schedule);
         }
         writer.count(self.functions.len());
         for function in &self.functions {
@@ -226,7 +252,7 @@ impl Module {
     /// # Errors
     ///
     /// [`Error::Decode`] for a wrong magic or version, missing or trailing bytes, an unknown
-    /// opcode, trap code or value type, or a nonzero unused field; [`Error::Check`] for a module
+    /// opcode, trap code, value type, metering or schedule, or a nonzero unused field; [`Error::Check`] for a module
     /// that decodes but fails the module check.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader { bytes };
@@ -237,6 +263,12 @@ impl Module {
         if version != RWASM_VERSION_V2 {
             return Err(DecodeError::UnsupportedVersion(version).into());
         }
+        let metering = match reader.take()? {
+            [METERING_OFF] => Metering::Off,
+            [METERING_OPERATORS] => Metering::Operators,
+            [METERING_BULK] => Metering::OperatorsAndBulk,
+            [byte] => return Err(DecodeError::UnknownMetering(byte).into()),
+        };
         let entry = reader.u32()?;
         let signatures = reader.list(4, |reader| {
             let params = reader.u16()?;
@@ -250,10 +282,12 @@ impl Module {
                     .collect::<Result<_, _>>()?,
             ))
         })?;
-        let imports = reader.list(6, |reader| {
+        let imports = reader.list(11, |reader| {
             Ok(Import {
                 id: reader.u32()?,
                 signature: reader.u16()?,
+                params_cost: reader.u32()?,
+                schedule: reader.schedule()?,
             })
         })?;
         let functions = reader.list(10, |reader| {
@@ -287,6 +321,7 @@ impl Module {
             return Err(DecodeError::TrailingBytes.into());
         }
         Ok(Self::from_parts(Parts {
+            metering,
             entry,
             signatures,
             imports,
@@ -309,6 +344,38 @@ impl Writer {
 
     fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn schedule(&mut self, schedule: HostSchedule) {
+        match schedule {
+            HostSchedule::None => self.bytes.push(SCHEDULE_NONE),
+            HostSchedule::Const(cost) => {
+                self.bytes.push(SCHEDULE_CONST);
+                self.u32(cost);
+            }
+            HostSchedule::Linear {
+                param,
+                word_cost,
+                base,
+            } => {
+                self.bytes.push(SCHEDULE_LINEAR);
+                self.u16(param);
+                self.u32(word_cost);
+                self.u32(base);
+            }
+            HostSchedule::Quadratic {
+                param,
+                word_cost,
+                divisor,
+                rate,
+            } => {
+                self.bytes.push(SCHEDULE_QUADRATIC);
+                self.u16(param);
+                self.u32(word_cost);
+                self.u32(divisor);
+                self.u32(rate);
+            }
+        }
     }
 
     /// The length of a list, which came from a Wasm binary or this encoding, both of which
@@ -354,6 +421,25 @@ impl<'a> Reader<'a> {
             [TYPE_I32] => Ok(ValueType::I32),
             [TYPE_I64] => Ok(ValueType::I64),
             [byte] => Err(DecodeError::UnknownValueType(byte)),
+        }
+    }
+
+    fn schedule(&mut self) -> Result<HostSchedule, DecodeError> {
+        match self.take()? {
+            [SCHEDULE_NONE] => Ok(HostSchedule::None),
+            [SCHEDULE_CONST] => Ok(HostSchedule::Const(self.u32()?)),
+            [SCHEDULE_LINEAR] => Ok(HostSchedule::Linear {
+                param: self.u16()?,
+                word_cost: self.u32()?,
+                base: self.u32()?,
+            }),
+            [SCHEDULE_QUADRATIC] => Ok(HostSchedule::Quadratic {
+                param: self.u16()?,
+                word_cost: self.u32()?,
+                divisor: self.u32()?,
+                rate: self.u32()?,
+            }),
+            [byte] => Err(DecodeError::UnknownSchedule(byte)),
         }
     }
 

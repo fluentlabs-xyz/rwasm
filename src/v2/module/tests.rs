@@ -11,6 +11,10 @@ use crate::{
 use alloc::vec;
 
 fn compile(wat: &str) -> Module {
+    compile_with(wat, None)
+}
+
+fn compile_with(wat: &str, fuel: Option<FuelConfig>) -> Module {
     let wasm = wat::parse_str(wat).unwrap();
     Module::compile(
         &wasm,
@@ -18,6 +22,7 @@ fn compile(wat: &str) -> Module {
         1024,
         N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
+        fuel,
     )
     .unwrap()
 }
@@ -32,20 +37,65 @@ fn small() -> Module {
 #[test]
 fn every_corpus_module_round_trips() {
     for case in corpus::cases().into_iter().chain(corpus::host_cases()) {
-        let module = compile(&case.wat);
-        assert_eq!(
-            Module::decode(&module.encode()).unwrap(),
-            module,
-            "{}",
-            case.name
-        );
+        for fuel in [None, Some(FuelConfig::default()), Some(EVERY_CHARGE)] {
+            let module = compile_with(&case.wat, fuel);
+            assert_eq!(
+                Module::decode(&module.encode()).unwrap(),
+                module,
+                "{}",
+                case.name
+            );
+        }
     }
+}
+
+const EVERY_CHARGE: FuelConfig = FuelConfig {
+    bulk_operations: true,
+    params_and_locals: true,
+    host_schedules: true,
+};
+
+#[test]
+fn the_charges_of_a_module_encode_to_the_documented_bytes() {
+    let module = compile_with(
+        r#"(module (import "host" "note" (func (param i32 i64)))
+            (import "host" "hash" (func (param i32 i32) (result i32)))
+            (import "host" "write" (func (param i32 i64 i32)))
+            (func (export "main") (param i32) (result i32) local.get 0))"#,
+        Some(EVERY_CHARGE),
+    );
+    let bytes = module.encode();
+    let expected: &[u8] = &[
+        0xef, 0x52, 0x02, 0x02, 0, 0, 0, 0, // header, metered with bulk operations, entry
+        4, 0, 0, 0, // four signatures
+        2, 0, 0, 0, 0x7f, 0x7e, 2, 0, 1, 0, 0x7f, 0x7f, 0x7f, // `note`, `hash`
+        3, 0, 0, 0, 0x7f, 0x7e, 0x7f, 1, 0, 1, 0, 0x7f, 0x7f, // `write`, `main`
+        3, 0, 0, 0, // three imports
+        0x03, 0x02, 0, 0, 0, 0, 3, 0, 0, 0, // `note`: three param words
+        1, 7, 0, 0, 0, // a constant
+        0x04, 0x03, 0, 0, 1, 0, 2, 0, 0, 0, // `hash`: two
+        2, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, // linear in word 1
+        0x05, 0x04, 0, 0, 2, 0, 4, 0, 0, 0, // `write`: four
+        3, 3, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, // quadratic in word 3
+        1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 2, 0, 0, 0, // one function of two instructions
+        0x07, 0, 0, 0, 3, 0, 0, 0, // Fuel 3
+        0x84, 0, 0, 0, 1, 0, 0, 0, // Return r0, 1
+    ];
+    assert_eq!(&bytes[..expected.len()], expected);
+    let mut metering = bytes.clone();
+    metering[3] = 3;
+    assert_eq!(decode_error(&metering), DecodeError::UnknownMetering(3));
+    let mut schedule = bytes;
+    // the kind of `note`'s
+    schedule[52] = 4;
+    assert_eq!(decode_error(&schedule), DecodeError::UnknownSchedule(4));
 }
 
 #[test]
 fn a_small_module_encodes_to_the_documented_bytes() {
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, // magic, version 2
+        0,    // not metered
         0, 0, 0, 0, // entry
         1, 0, 0, 0, // one signature
         1, 0, 1, 0, 0x7f, 0x7f, // one param and one result, both i32
@@ -74,12 +124,13 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
               local.get 0 i32.const 4 local.get 0 call $mix drop))"#,
     );
     let expected: &[u8] = &[
-        0xef, 0x52, 0x02, 0, 0, 0, 0, // header, entry
+        0xef, 0x52, 0x02, 0, 0, 0, 0, 0, // header, not metered, entry
         2, 0, 0, 0, // two signatures
         3, 0, 1, 0, 0x7e, 0x7f, 0x7e, 0x7e, // i64, i32 and i64 params, an i64 result
         1, 0, 0, 0, 0x7e, // an i64 param
         1, 0, 0, 0, 0x08, 0x07, 0, 0, 0,
         0, // one import: the host's 0x708 of the first signature
+        0, 0, 0, 0, 0, // free of charge
         1, 0, 0, 0, 1, 0, 1, 0, 8,
         0, // one function of the second one, one local, eight registers
         8, 0, 0, 0, // eight instructions
@@ -108,7 +159,7 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
 }
 
 /// Where the first record of [`small`] starts in its encoding.
-const RECORDS: usize = 35;
+const RECORDS: usize = 36;
 
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
@@ -154,11 +205,11 @@ fn decoding_rejects_malformed_bytes() {
     assert_eq!(decode_error(&trap), DecodeError::UnknownTrapCode(0x42));
     // the result type of the only signature
     let mut float = bytes.clone();
-    float[16] = 0x7d;
+    float[17] = 0x7d;
     assert_eq!(decode_error(&float), DecodeError::UnknownValueType(0x7d));
     // a signature count no input of this size holds
     let mut count = bytes;
-    count[7..11].fill(0xff);
+    count[8..12].fill(0xff);
     assert_eq!(decode_error(&count), DecodeError::UnexpectedEnd);
 }
 
@@ -218,6 +269,15 @@ fn rule(parts: Parts) -> FunctionRule {
     }
 }
 
+fn free_import(signature: u16) -> Import {
+    Import {
+        id: 9,
+        signature,
+        params_cost: 0,
+        schedule: HostSchedule::None,
+    }
+}
+
 const RETURN_NOTHING: Instruction = Return { base: 0, count: 0 };
 
 #[test]
@@ -244,7 +304,7 @@ fn the_check_bounds_the_signatures() {
         FunctionRule::SignatureOutOfRange { signature: 1 }
     );
     let mut import = parts(0, 0, 0, vec![RETURN_NOTHING]);
-    let names = |signature| Import { id: 9, signature };
+    let names = |signature| free_import(signature);
     import.imports = vec![names(0), names(1)];
     assert_eq!(
         check(import),
@@ -348,10 +408,7 @@ fn the_check_bounds_the_frame_window_of_a_call() {
             let module = |base| {
                 let mut parts = parts(0, 0, 5, vec![call(base), RETURN_NOTHING]);
                 parts.signatures.push(signature.clone());
-                parts.imports.push(Import {
-                    id: 9,
-                    signature: 1,
-                });
+                parts.imports.push(free_import(1));
                 parts.functions.push(Body {
                     signature: 1,
                     locals: 0,
@@ -393,13 +450,7 @@ fn the_check_rejects_a_call_of_nothing() {
         FunctionRule::CalleeOutOfRange { pc: 0, func: 1 }
     );
     let host = |imports: usize| Parts {
-        imports: vec![
-            Import {
-                id: 9,
-                signature: 0
-            };
-            imports
-        ],
+        imports: vec![free_import(0); imports],
         ..parts(
             0,
             0,
@@ -710,4 +761,52 @@ fn the_check_rejects_code_that_does_not_end_in_a_terminator() {
         )),
         Ok(())
     );
+}
+
+#[test]
+fn the_check_bounds_every_charge_and_allows_none_in_a_free_module() {
+    let module = |metering, cost| Parts {
+        metering,
+        ..parts(0, 0, 0, vec![Fuel { cost }, RETURN_NOTHING])
+    };
+    let refused = FunctionRule::FuelCharge { pc: 0 };
+    assert_eq!(check(module(Metering::Operators, MAX_CHARGE)), Ok(()));
+    assert_eq!(rule(module(Metering::Operators, MAX_CHARGE + 1)), refused);
+    assert_eq!(rule(module(Metering::Off, 1)), refused);
+}
+
+#[test]
+fn the_check_bounds_what_an_import_costs() {
+    let module = |metering, params_cost, schedule| {
+        let mut parts = parts(2, 0, 2, vec![RETURN_NOTHING]);
+        parts.metering = metering;
+        parts.imports.push(Import {
+            params_cost,
+            schedule,
+            ..free_import(0)
+        });
+        check(parts)
+    };
+    let refused = Err(CheckError::ImportFuel { import: 0 });
+    let quadratic = |param, divisor, rate| HostSchedule::Quadratic {
+        param,
+        word_cost: 0,
+        divisor,
+        rate,
+    };
+    // 40,960 words at most, whose square is 1,677,721,600
+    for (cost, schedule, expected) in [
+        (0, HostSchedule::None, Ok(())),
+        (MAX_CHARGE, HostSchedule::Const(MAX_CHARGE), Ok(())),
+        (MAX_CHARGE + 1, HostSchedule::None, refused),
+        (0, HostSchedule::Const(MAX_CHARGE + 1), refused),
+        (0, quadratic(1, 1, 1), Ok(())),
+        (0, quadratic(1, 1, 2), refused),
+        (0, quadratic(1, 0, 1), refused),
+        (0, quadratic(2, 1, 1), refused),
+    ] {
+        assert_eq!(module(Metering::Operators, cost, schedule), expected);
+    }
+    assert_eq!(module(Metering::Off, 1, HostSchedule::None), refused);
+    assert_eq!(module(Metering::Off, 0, HostSchedule::Const(1)), refused);
 }

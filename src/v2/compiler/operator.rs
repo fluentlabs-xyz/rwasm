@@ -89,9 +89,20 @@ pub(super) fn classify<'a>(
 ) -> Result<Op<'a>, Error> {
     use Operator as O;
     use ValueType::{I32, I64};
+    // An access that no size the memory can have holds is v1's unconditional trap: the code after
+    // it is dead, which shows in what it charges.
+    let never = |bytes: usize, memarg: &MemArg| {
+        memarg.offset.saturating_add(bytes as u64) > declarations.memory_bytes
+    };
     // validation bounds the offset of an access to a 32-bit memory by `u32::MAX`
-    let load = |op, memarg: MemArg| Op::Load(op, memarg.offset as u32);
-    let store = |op, memarg: MemArg| Op::Store(op, memarg.offset as u32);
+    let load = |op: LoadOp, memarg: MemArg| match never(op.bytes(), &memarg) {
+        true => Op::Trap(TrapCode::MemoryOutOfBounds),
+        false => Op::Load(op, memarg.offset as u32),
+    };
+    let store = |op: StoreOp, memarg: MemArg| match never(op.bytes(), &memarg) {
+        true => Op::Trap(TrapCode::MemoryOutOfBounds),
+        false => Op::Store(op, memarg.offset as u32),
+    };
     let global = |index: u32| declarations.globals[index as usize];
     Ok(match operator {
         O::Nop => Op::Nop,

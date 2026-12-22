@@ -3,7 +3,10 @@ mod codec;
 mod tests;
 
 use crate::{
-    v2::{CheckError, Error, Family, FunctionRule, Instruction, ValueType},
+    v2::{
+        CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction, Metering,
+        ValueType, MAX_CHARGE,
+    },
     ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::vec::Vec;
@@ -58,6 +61,10 @@ pub struct Import {
     pub id: SysFuncIdx,
     /// The index of the function's signature in [`Module::signatures`].
     pub signature: u16,
+    /// The fuel a call pays for its params, before the schedule.
+    pub params_cost: u32,
+    /// What a call pays after that, before the host runs.
+    pub schedule: HostSchedule,
 }
 
 /// What a module holds of a function beside its signature.
@@ -132,6 +139,7 @@ pub struct DataSegment {
 /// The parts of a module before the module check.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Parts {
+    pub(crate) metering: Metering,
     pub(crate) entry: u32,
     pub(crate) signatures: Vec<Signature>,
     pub(crate) imports: Vec<Import>,
@@ -149,6 +157,7 @@ pub(crate) struct Parts {
 /// its rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
+    metering: Metering,
     entry: u32,
     signatures: Vec<Signature>,
     imports: Vec<Import>,
@@ -162,6 +171,7 @@ impl Module {
     /// Builds a module from its parts if they pass the module check.
     pub(crate) fn from_parts(parts: Parts) -> Result<Self, CheckError> {
         let Parts {
+            metering,
             entry,
             signatures,
             imports,
@@ -187,6 +197,16 @@ impl Module {
         if let Some(import) = imports.iter().position(|import| !in_range(import)) {
             return Err(CheckError::ImportSignatureOutOfRange { import });
         }
+        let payable = |import: &Import| {
+            let free = import.params_cost == 0 && import.schedule == HostSchedule::None;
+            let param_words = signatures[import.signature as usize].param_words();
+            free || metering.is_on()
+                && import.params_cost <= MAX_CHARGE
+                && import.schedule.is_valid(param_words)
+        };
+        if let Some(import) = imports.iter().position(|import| !payable(import)) {
+            return Err(CheckError::ImportFuel { import });
+        }
         check_memory(&memory)?;
         let null_or_function = |entry: &Option<u32>| {
             entry.is_none_or(|function| (function as usize) < functions.len())
@@ -195,6 +215,7 @@ impl Module {
             return Err(CheckError::TableEntryOutOfRange { entry });
         }
         let context = Context {
+            metering,
             signatures: &signatures,
             imports: &imports,
             functions: functions.iter().map(|body| body.signature).collect(),
@@ -209,6 +230,7 @@ impl Module {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            metering,
             entry,
             signatures,
             imports,
@@ -229,25 +251,34 @@ impl Module {
     /// Its functions hold at most `code_limit` instructions together: compilation stops at the
     /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
     ///
+    /// With a `fuel` the module charges for what it runs, for its operators and for what the
+    /// config names beside them; without one it charges nothing and holds no `Fuel`.
+    ///
     /// # Errors
     ///
     /// [`Error::Wasm`] for an invalid binary; [`Error::Unsupported`] or
     /// [`Error::UnsupportedOperator`] for anything outside the subset; [`Error::UnknownImport`] or
     /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
-    /// with another type; [`Error::MissingEntry`] if no function is exported as `entry`;
+    /// with another type; [`Error::ImportSchedule`] for one whose schedule cannot be charged;
+    /// [`Error::MissingEntry`] if no function is exported as `entry`;
     /// [`Error::FunctionTooLarge`] or [`Error::TooManyRegisters`] for a function past the
     /// instruction or register bound; [`Error::ModuleTooLarge`] for a module past `code_limit`;
     /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
-    /// [`Error::Check`] for a memory that starts above its page limit or a data segment outside
-    /// it.
+    /// [`Error::Check`] for a memory that starts above its page limit, a data segment outside
+    /// it, or a charge that can exceed [`MAX_CHARGE`].
     pub fn compile(
         wasm: &[u8],
         entry: &str,
         page_limit: u32,
         code_limit: u32,
         import_linker: &ImportLinker,
+        fuel: Option<FuelConfig>,
     ) -> Result<Self, Error> {
-        crate::v2::compiler::compile(wasm, entry, page_limit, code_limit, import_linker)
+        crate::v2::compiler::compile(wasm, entry, page_limit, code_limit, import_linker, fuel)
+    }
+
+    pub fn metering(&self) -> Metering {
+        self.metering
     }
 
     /// The index of the function [`crate::v2::Instance`] runs.
@@ -316,6 +347,7 @@ fn check_memory(memory: &Memory) -> Result<(), CheckError> {
 
 /// What the code of a function may name in its module.
 struct Context<'a> {
+    metering: Metering,
     signatures: &'a [Signature],
     imports: &'a [Import],
     /// The signature of each function.
@@ -384,7 +416,8 @@ impl Context<'_> {
             | Family::BrTable { .. }
             | Family::Call { .. }
             | Family::CallIndirect { .. }
-            | Family::CallHost { .. } => Err(FunctionRule::NoTerminator),
+            | Family::CallHost { .. }
+            | Family::Fuel { .. } => Err(FunctionRule::NoTerminator),
         }
     }
 
@@ -452,6 +485,11 @@ impl Context<'_> {
                 let offset_follows = matches!(code.get(pc + 1), Some(Instruction::Offset { .. }));
                 if instruction.is_long() && !offset_follows {
                     return Err(FunctionRule::MissingOffset { pc });
+                }
+            }
+            Family::Fuel { cost } => {
+                if !self.metering.is_on() || cost > MAX_CHARGE {
+                    return Err(FunctionRule::FuelCharge { pc });
                 }
             }
             Family::Offset { .. } => {

@@ -6,12 +6,12 @@ use crate::{
             corpus::{ARITH_LOOP, COLLATZ, FIB},
             host,
         },
-        CheckError, Error, Import,
+        CheckError, Error, FuelConfig, HostSchedule, Import,
         Instruction::{self, *},
         Module, ValueType,
     },
-    ImportLinker, ImportName, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN,
-    N_DEFAULT_MAX_MEMORY_PAGES,
+    ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams, SyscallFuelParams, TrapCode,
+    ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
@@ -25,6 +25,7 @@ fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error
         N_DEFAULT_MAX_MEMORY_PAGES,
         N_DEFAULT_MAX_CODE_LEN,
         import_linker,
+        None,
     )
 }
 
@@ -440,11 +441,15 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
         [
             Import {
                 id: 0x0203,
-                signature: 0
+                signature: 0,
+                params_cost: 0,
+                schedule: HostSchedule::None,
             },
             Import {
                 id: 0x0708,
-                signature: 1
+                signature: 1,
+                params_cost: 0,
+                schedule: HostSchedule::None,
             },
         ]
     );
@@ -765,6 +770,7 @@ fn bounds_the_instructions_of_all_functions_together() {
             N_DEFAULT_MAX_MEMORY_PAGES,
             code_limit,
             &ImportLinker::default(),
+            None,
         )
     };
     let module = compile(N_DEFAULT_MAX_CODE_LEN).unwrap();
@@ -822,5 +828,255 @@ fn rejects_a_function_past_the_register_bound() {
     assert!(
         matches!(result, Err(Error::TooManyRegisters { registers: 65536 })),
         "{result:?}"
+    );
+}
+
+const EVERY_CHARGE: FuelConfig = FuelConfig {
+    bulk_operations: true,
+    params_and_locals: true,
+    host_schedules: true,
+};
+
+fn compile_metered(
+    import_linker: &ImportLinker,
+    wat: &str,
+    fuel: FuelConfig,
+) -> Result<Module, Error> {
+    Module::compile(
+        &wat::parse_str(wat).unwrap(),
+        "main",
+        N_DEFAULT_MAX_MEMORY_PAGES,
+        N_DEFAULT_MAX_CODE_LEN,
+        import_linker,
+        Some(fuel),
+    )
+}
+
+fn assert_metered_listing(wat: &str, expected: &[Instruction]) {
+    let module = compile_metered(&host::import_linker(), wat, EVERY_CHARGE).unwrap();
+    assert_eq!(module.entry_function().code(), expected);
+}
+
+#[test]
+fn a_loop_pays_at_its_head_and_the_code_behind_a_branch_on_its_own() {
+    assert_metered_listing(
+        FIB,
+        &[
+            // the entry, one param and three locals; the constant and the set
+            Fuel { cost: 1 + 4 + 2 },
+            Const { dst: 2, value: 1 },
+            // the loop's head, up to the branch out
+            Fuel { cost: 3 },
+            BrEqz {
+                cond: 0,
+                target: 10,
+            },
+            Fuel {
+                cost: 4 + 4 + 4 + 1,
+            },
+            I32Add {
+                dst: 3,
+                lhs: 1,
+                rhs: 2,
+            },
+            Move { dst: 1, src: 2 },
+            Move { dst: 2, src: 3 },
+            I32AddImm {
+                dst: 0,
+                lhs: 0,
+                rhs: -1,
+            },
+            Br { target: 2 },
+            Fuel { cost: 1 },
+            Return { base: 1, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn each_arm_of_an_if_and_the_code_after_it_pay_on_their_own() {
+    // the comparison is still fused with the branch
+    assert_metered_listing(
+        r#"(module (memory 1) (func (export "main") (param i32 i64) (result i32)
+            local.get 0 i32.const 3 i32.lt_s if (result i32) i32.const 4 else
+            i32.const 0 i32.load end
+            block end nop drop i32.const 5))"#,
+        &[
+            Fuel { cost: 1 + 3 + 4 },
+            BrGeSImm {
+                lhs: 0,
+                rhs: 3,
+                target: 5,
+            },
+            Fuel { cost: 1 },
+            Const { dst: 3, value: 4 },
+            Br { target: 8 },
+            Fuel { cost: 1 + 2 },
+            Const { dst: 3, value: 0 },
+            I32Load {
+                dst: 3,
+                base: 3,
+                offset: 0,
+            },
+            Fuel { cost: 1 },
+            Const { dst: 3, value: 5 },
+            Return { base: 3, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn a_branch_that_moves_values_pays_before_it_and_the_code_behind_it_on_its_own() {
+    assert_metered_listing(
+        r#"(module (func (export "main") (param i32) (result i32)
+            block (result i32)
+              i32.const 7 local.get 0 local.get 0 br_if 0 i32.add
+            end))"#,
+        &[
+            Fuel { cost: 1 + 1 + 4 },
+            BrEqz { cond: 0, target: 4 },
+            Move { dst: 1, src: 0 },
+            Br { target: 6 },
+            Fuel { cost: 1 },
+            I32AddImm {
+                dst: 1,
+                lhs: 0,
+                rhs: 7,
+            },
+            Return { base: 1, count: 1 },
+        ],
+    );
+}
+
+#[test]
+fn what_v1_charges_nothing_for_is_not_charged() {
+    let operators_only = FuelConfig::default();
+    let wat = r#"(module (func (export "main") (param i64) (local i64 i32)
+        block nop end block return end))"#;
+    let code = |fuel| {
+        let module = compile_metered(&ImportLinker::default(), wat, fuel).unwrap();
+        module.entry_function().code().to_vec()
+    };
+    let end = Return { base: 5, count: 0 };
+    assert_eq!(code(EVERY_CHARGE), [Fuel { cost: 1 + 2 + 2 }, end]);
+    assert_eq!(code(operators_only), [Fuel { cost: 1 }, end]);
+}
+
+#[test]
+fn an_access_no_memory_can_hold_is_a_trap_that_ends_its_path() {
+    let module = |memory: &str, access: &str| {
+        format!(
+            r#"(module (memory {memory}) (func (export "main") (param i32) (result i32)
+                local.get 0 {access} drop i32.const 5))"#
+        )
+    };
+    let trap = Trap {
+        code: TrapCode::MemoryOutOfBounds,
+    };
+    for (memory, access) in [
+        ("1 1", "i32.load offset=65533"),
+        ("1", "i32.load16_u offset=0xffffffff"),
+    ] {
+        assert_metered_listing(&module(memory, access), &[Fuel { cost: 2 + 1 + 2 }, trap]);
+        assert_listing(&module(memory, access), 2, &[trap]);
+    }
+    for (memory, access) in [
+        ("1 1", "i32.load offset=65532"),
+        // the page limit does not count
+        ("1", "i32.load8_u offset=0xffffffff"),
+        ("1 60000", "i32.load offset=0xe0000000"),
+    ] {
+        let code = compile(&module(memory, access)).unwrap();
+        assert!(!code.entry_function().code().contains(&trap), "{access}");
+    }
+}
+
+fn linker(schedule: SyscallFuelParams) -> ImportLinker {
+    let mut linker = ImportLinker::default();
+    let params = &[ValType::I32, ValType::I64, ValType::I32];
+    linker.insert_function(ImportName::new("host", "f"), 7, schedule, params, &[]);
+    linker
+}
+
+const IMPORTS_F: &str = r#"(module (import "host" "f" (func $f (param i32 i64 i32)))
+    (func (export "main") (call $f (i32.const 1) (i64.const 2) (i32.const 3))))"#;
+
+#[test]
+fn an_import_carries_the_charges_of_its_calls() {
+    let linear = |param_index| {
+        SyscallFuelParams::LinearFuel(LinearFuelParams {
+            base_fuel: 400,
+            param_index,
+            word_cost: 500,
+        })
+    };
+    let quadratic = SyscallFuelParams::QuadraticFuel(QuadraticFuelParams {
+        local_depth: 1,
+        word_cost: 3,
+        divisor: 512,
+        fuel_denom_rate: 20,
+    });
+    let import = |schedule: &SyscallFuelParams, fuel| {
+        let module = compile_metered(&linker(schedule.clone()), IMPORTS_F, fuel).unwrap();
+        let import = module.imports()[0];
+        (import.params_cost, import.schedule)
+    };
+    // the param's place counts words: an i64 before it takes two
+    let linear_on = |param| HostSchedule::Linear {
+        param,
+        word_cost: 500,
+        base: 400,
+    };
+    assert_eq!(import(&linear(1), EVERY_CHARGE), (4, linear_on(3)));
+    assert_eq!(import(&linear(3), EVERY_CHARGE), (4, linear_on(0)));
+    assert_eq!(
+        import(&quadratic, EVERY_CHARGE),
+        (
+            4,
+            HostSchedule::Quadratic {
+                param: 3,
+                word_cost: 3,
+                divisor: 512,
+                rate: 20
+            }
+        )
+    );
+    assert_eq!(
+        import(&SyscallFuelParams::Const(9), EVERY_CHARGE),
+        (4, HostSchedule::Const(9))
+    );
+    assert_eq!(
+        import(&linear(1), FuelConfig::default()),
+        (0, HostSchedule::None)
+    );
+}
+
+#[test]
+fn rejects_a_schedule_that_cannot_be_charged() {
+    let refused =
+        |schedule| compile_metered(&linker(schedule), IMPORTS_F, EVERY_CHARGE).unwrap_err();
+    let linear = |param_index, word_cost| {
+        SyscallFuelParams::LinearFuel(LinearFuelParams {
+            base_fuel: 0,
+            param_index,
+            word_cost,
+        })
+    };
+    // no such param, no param at all, and one that is no length
+    for schedule in [
+        linear(4, 1),
+        linear(0, 1),
+        linear(2, 1),
+        SyscallFuelParams::Const(1 << 32),
+    ] {
+        let error = refused(schedule);
+        assert!(matches!(error, Error::ImportSchedule(_)), "{error}");
+    }
+    // at its largest param, 2^22 words, one costs exactly 2^31 and the other more
+    assert!(compile_metered(&linker(linear(1, 512)), IMPORTS_F, EVERY_CHARGE).is_ok());
+    let error = refused(linear(1, 513));
+    assert!(
+        matches!(error, Error::Check(CheckError::ImportFuel { import: 0 })),
+        "{error}"
     );
 }

@@ -17,6 +17,9 @@ pub enum Error {
     UnknownImport(ImportName),
     /// The module imports a function with another type than the import linker gives it.
     ImportTypeMismatch(ImportName),
+    /// The import linker gives a function a fuel schedule that cannot be charged: a constant above
+    /// `u32`, or a param that is none of the function's or no i32.
+    ImportSchedule(ImportName),
     /// No function is exported under the requested entry name.
     MissingEntry,
     /// A function needs more instructions than a `u16` target reaches.
@@ -35,6 +38,9 @@ pub enum Error {
     ParamCount { expected: u16, given: usize },
     /// The number of result words given differs from the entry function's.
     ResultCount { expected: u16, given: usize },
+    /// The module could not be instantiated: its initial memory costs more than the fuel limit.
+    /// Nothing was consumed.
+    Instantiation(TrapCode),
     /// Execution trapped.
     Trap(TrapCode),
 }
@@ -49,6 +55,9 @@ pub enum DecodeError {
     UnknownOpcode(u16),
     UnknownTrapCode(u16),
     UnknownValueType(u8),
+    UnknownMetering(u8),
+    /// The kind of an import's fuel schedule.
+    UnknownSchedule(u8),
     /// A field the instruction does not use holds a nonzero value.
     NonzeroUnusedField {
         opcode: u16,
@@ -69,6 +78,11 @@ pub enum CheckError {
     },
     /// An import names no signature of the module.
     ImportSignatureOutOfRange {
+        import: usize,
+    },
+    /// What an import costs: it stands in a module that is not metered, can exceed
+    /// [`crate::v2::MAX_CHARGE`], depends on no param word of the function or divides by zero.
+    ImportFuel {
         import: usize,
     },
     /// The page limit is above [`crate::N_MAX_ALLOWED_MEMORY_PAGES`].
@@ -170,6 +184,11 @@ pub enum FunctionRule {
     StrayOffset {
         pc: usize,
     },
+    /// A `Fuel` stands in a module that is not metered, or takes more than
+    /// [`crate::v2::MAX_CHARGE`].
+    FuelCharge {
+        pc: usize,
+    },
     /// The last instruction is no `Br`, `Return` or `Trap`.
     NoTerminator,
 }
@@ -204,6 +223,12 @@ impl fmt::Display for Error {
             Self::ImportTypeMismatch(name) => {
                 write!(f, "import {name} has another type than the host's function")
             }
+            Self::ImportSchedule(name) => {
+                write!(
+                    f,
+                    "import {name} has a fuel schedule that cannot be charged"
+                )
+            }
             Self::MissingEntry => write!(f, "missing entrypoint"),
             Self::FunctionTooLarge { instructions } => {
                 write!(f, "function needs {instructions} instructions, above 65536")
@@ -223,6 +248,7 @@ impl fmt::Display for Error {
             Self::ResultCount { expected, given } => {
                 write!(f, "entry returns {expected} result words, {given} given")
             }
+            Self::Instantiation(code) => write!(f, "instantiation failed: {code}"),
             Self::Trap(code) => write!(f, "{code}"),
         }
     }

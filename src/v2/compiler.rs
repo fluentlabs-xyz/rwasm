@@ -1,3 +1,4 @@
+mod fuel;
 mod function;
 mod operator;
 #[cfg(test)]
@@ -7,9 +8,10 @@ use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
         module::{DataSegment, Import, Memory, Parts, Signature},
-        Error, Module, ValueType,
+        Error, FuelConfig, HostSchedule, Metering, Module, ValueType,
     },
-    CompilationConfig, ImportLinker, ImportName, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
+    CompilationConfig, ImportLinker, ImportName, N_BYTES_PER_MEMORY_PAGE,
+    N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
 use alloc::{format, vec, vec::Vec};
 use function::FunctionTranslator;
@@ -26,13 +28,15 @@ const MAX_INDICES: usize = 1 << 16;
 
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
 /// translates every function into at most `code_limit` instructions in all; the entry is the
-/// function exported as `entry`, and `import_linker` resolves the imported ones.
+/// function exported as `entry`, and `import_linker` resolves the imported ones. With `fuel` it
+/// charges for what it runs.
 pub(crate) fn compile(
     wasm: &[u8],
     entry: &str,
     page_limit: u32,
     code_limit: u32,
     import_linker: &ImportLinker,
+    fuel: Option<FuelConfig>,
 ) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
@@ -40,8 +44,18 @@ pub(crate) fn compile(
     parser.set_features(features);
     let mut entry_index = None;
     let mut allocations = FuncValidatorAllocations::default();
-    let mut declarations = Declarations::default();
-    let mut parts = Parts::default();
+    let mut declarations = Declarations {
+        fuel,
+        ..Declarations::default()
+    };
+    let mut parts = Parts {
+        metering: match fuel {
+            None => Metering::Off,
+            Some(fuel) if fuel.bulk_operations => Metering::OperatorsAndBulk,
+            Some(_) => Metering::Operators,
+        },
+        ..Parts::default()
+    };
     let mut code_left = code_limit as usize;
     for payload in parser.parse_all(wasm) {
         let payload = payload?;
@@ -58,7 +72,9 @@ pub(crate) fn compile(
                 }
             }
             Payload::TableSection(section) => parts.table = read_table(section)?,
-            Payload::MemorySection(section) => parts.memory = read_memory(section, page_limit)?,
+            Payload::MemorySection(section) => {
+                parts.memory = declarations.read_memory(section, page_limit)?;
+            }
             Payload::TagSection(section) if section.count() > 0 => {
                 return Err(Error::Unsupported("tags"));
             }
@@ -110,6 +126,9 @@ struct Declarations {
     /// The Wasm type of each function, the imported ones first.
     functions: Vec<u32>,
     globals: Vec<Global>,
+    /// The bytes the memory can have by its declaration alone, whatever the page limit.
+    memory_bytes: u64,
+    fuel: Option<FuelConfig>,
 }
 
 /// How code reads a Wasm global.
@@ -168,9 +187,24 @@ impl Declarations {
             if entity.intrinsic.is_some() {
                 return Err(Error::Unsupported("imports the linker marks intrinsic"));
             }
+            let signature = self.signature_of_type(ty)?;
+            let params = self.signatures[signature as usize].params();
+            let mut costs = (0, HostSchedule::None);
+            if let Some(config) = self.fuel {
+                if config.params_and_locals {
+                    costs.0 = fuel::params_cost(params);
+                }
+                if config.host_schedules {
+                    costs.1 = fuel::schedule(&entity.syscall_fuel_param, params)
+                        .ok_or(Error::ImportSchedule(name))?;
+                }
+            }
+            let (params_cost, schedule) = costs;
             self.imports.push(Import {
                 id: entity.sys_func_idx,
-                signature: self.signature_of_type(ty)?,
+                signature,
+                params_cost,
+                schedule,
             });
             self.functions.push(ty);
         }
@@ -203,6 +237,27 @@ impl Declarations {
             return Err(Error::Unsupported("more than 65536 global cells"));
         }
         Ok(cells)
+    }
+
+    fn read_memory(
+        &mut self,
+        section: &MemorySectionReader,
+        page_limit: u32,
+    ) -> Result<Memory, Error> {
+        let mut memory = Memory::default();
+        // validation allows one memory, of at most 65,536 pages
+        for ty in section.clone() {
+            let ty = ty?;
+            memory.initial_pages = ty.initial as u32;
+            let page_limit = page_limit.min(N_MAX_ALLOWED_MEMORY_PAGES);
+            memory.page_limit = ty
+                .maximum
+                .map_or(page_limit, |maximum| page_limit.min(maximum as u32));
+            self.memory_bytes = ty
+                .maximum
+                .map_or(1 << 32, |pages| pages * u64::from(N_BYTES_PER_MEMORY_PAGE));
+        }
+        Ok(memory)
     }
 
     /// The signature of the Wasm type `index`.
@@ -256,20 +311,6 @@ fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
         .and_then(|expr| expr.eval_const())
         .map(|value| value as u64)
         .ok_or(Error::Unsupported("this constant expression"))
-}
-
-fn read_memory(section: &MemorySectionReader, page_limit: u32) -> Result<Memory, Error> {
-    let mut memory = Memory::default();
-    // validation allows one memory, of at most 65,536 pages
-    for ty in section.clone() {
-        let ty = ty?;
-        memory.initial_pages = ty.initial as u32;
-        let page_limit = page_limit.min(N_MAX_ALLOWED_MEMORY_PAGES);
-        memory.page_limit = ty
-            .maximum
-            .map_or(page_limit, |maximum| page_limit.min(maximum as u32));
-    }
-    Ok(memory)
 }
 
 fn read_data(section: &DataSectionReader) -> Result<Vec<DataSegment>, Error> {

@@ -367,7 +367,7 @@ macro_rules! define_run {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
                             return Err(TrapCode::StackOverflow);
                         }
-                        let &Import { id, signature } =
+                        let &Import { id, signature, .. } =
                             module.imports().get_unchecked(import as usize);
                         let signature = module.signatures().get_unchecked(signature as usize);
                         let window = core::slice::from_raw_parts_mut(
@@ -388,6 +388,8 @@ macro_rules! define_run {
                         pc = caller.pc as usize;
                         continue;
                     }
+                    // the fuel is not metered yet
+                    Instruction::Fuel { .. } => {}
                     Instruction::Trap { code } => return Err(code),
                 }
                 pc += 1;

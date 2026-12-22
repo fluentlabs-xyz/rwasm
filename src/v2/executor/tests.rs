@@ -109,6 +109,7 @@ fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String>
         page_limit,
         N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
+        None,
     ) {
         Ok(module) => module,
         Err(err) => return vec![format!("v2 does not compile it: {err}")],
@@ -297,6 +298,7 @@ fn compile(wasm: &[u8]) -> Module {
         N_DEFAULT_MAX_MEMORY_PAGES,
         N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
+        None,
     )
     .unwrap()
 }
@@ -371,6 +373,7 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
             page_limit,
             N_DEFAULT_MAX_CODE_LEN,
             &ImportLinker::default(),
+            None,
         )
         .unwrap();
         let mut instance = Instance::new(&module);
@@ -395,6 +398,7 @@ fn no_limit_lets_a_memory_pass_v1s_cap() {
         above,
         N_DEFAULT_MAX_CODE_LEN,
         &ImportLinker::default(),
+        None,
     )
     .unwrap();
     assert_eq!(module.memory().page_limit, N_MAX_ALLOWED_MEMORY_PAGES);

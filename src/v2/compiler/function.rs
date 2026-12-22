@@ -8,6 +8,7 @@
 mod state;
 
 use super::{
+    fuel::{locals_cost, operator_cost, params_cost, ENTRY_COST},
     operator::{classify, BlockTypes, Op},
     register_type, Declarations,
 };
@@ -101,6 +102,9 @@ pub(super) struct FunctionTranslator<'a> {
     code_left: usize,
     frames: Vec<Frame>,
     mark: Option<Mark>,
+    /// The `Fuel` that pays for the code from the last point on where paths part or meet, once an
+    /// operator there has cost anything.
+    charge: Option<usize>,
     reachable: bool,
 }
 
@@ -117,6 +121,7 @@ impl<'a> FunctionTranslator<'a> {
             code_left,
             frames: Vec::new(),
             mark: None,
+            charge: None,
             reachable: true,
         }
     }
@@ -152,12 +157,26 @@ impl<'a> FunctionTranslator<'a> {
             entered: true,
             end_branches: Vec::new(),
         });
+        let mut entry_cost = ENTRY_COST;
+        if self
+            .declarations
+            .fuel
+            .is_some_and(|fuel| fuel.params_and_locals)
+        {
+            let params = signature.params();
+            entry_cost += params_cost(params) + locals_cost(self.locals.len() - params.len());
+        }
+        self.pay(entry_cost)?;
         let mut reader = body.get_operators_reader()?;
         while !reader.eof() {
             let offset = reader.original_position();
             let operator = reader.read()?;
             validator.op(offset, &operator)?;
+            let cost = operator_cost(&operator);
             let op = classify(operator, self.declarations)?;
+            if self.reachable {
+                self.pay(cost)?;
+            }
             self.operator(op)?;
         }
         reader.finish()?;
@@ -337,6 +356,23 @@ impl<'a> FunctionTranslator<'a> {
         self.code.push(instruction);
         self.mark = None;
         Ok(self.code.len() - 1)
+    }
+
+    /// Charges `cost` in a metered module. The first cost after a point where paths part or meet
+    /// puts a `Fuel` before the code it pays for, the later ones add to it.
+    fn pay(&mut self, cost: u32) -> Result<(), Error> {
+        if cost == 0 || self.declarations.fuel.is_none() {
+            return Ok(());
+        }
+        let Some(charge) = self.charge else {
+            self.charge = Some(self.emit(Instruction::Fuel { cost })?);
+            return Ok(());
+        };
+        if let Instruction::Fuel { cost: total } = &mut self.code[charge] {
+            // the module check refuses a sum this could cut
+            *total = total.saturating_add(cost);
+        }
+        Ok(())
     }
 
     fn emit_move(&mut self, ty: ValueType, dst: Reg, src: Reg) -> Result<usize, Error> {
@@ -594,6 +630,7 @@ impl<'a> FunctionTranslator<'a> {
     fn visit_loop(&mut self, types: BlockTypes) -> Result<(), Error> {
         self.enter_frame(types.params.len())?;
         let head = self.pin()?;
+        self.charge = None;
         self.push_frame(FrameKind::Loop { head }, types);
         Ok(())
     }
@@ -652,6 +689,7 @@ impl<'a> FunctionTranslator<'a> {
         self.enter_frame(types.params.len())?;
         let branch = self.conditional_branch(cond, fused, true)?;
         let else_branch = self.emit(branch)?;
+        self.charge = None;
         self.push_frame(
             FrameKind::If {
                 else_branch: Some(else_branch),
@@ -687,6 +725,7 @@ impl<'a> FunctionTranslator<'a> {
         }
         self.stack.truncate(entries);
         self.push_temps(&params)?;
+        self.charge = None;
         self.reachable = true;
         Ok(())
     }
@@ -696,6 +735,8 @@ impl<'a> FunctionTranslator<'a> {
         if !frame.entered {
             return Ok(());
         }
+        // v1 starts a charge behind every inner `end`, a loop's too
+        self.charge = None;
         match frame.kind {
             FrameKind::Function => {
                 if self.reachable {
@@ -801,13 +842,16 @@ impl<'a> FunctionTranslator<'a> {
         let (cond, fused) = self.condition();
         if !self.branch_needs_moves(index) {
             let branch = self.conditional_branch(cond, fused, false)?;
-            return self.emit_branch_to_label(index, branch);
+            self.emit_branch_to_label(index, branch)?;
+            self.charge = None;
+            return Ok(());
         }
         let branch = self.conditional_branch(cond, fused, true)?;
         let over = self.emit(branch)?;
         self.branch_to(index)?;
         let target = self.pin()?;
         self.patch(over, target);
+        self.charge = None;
         Ok(())
     }
 
