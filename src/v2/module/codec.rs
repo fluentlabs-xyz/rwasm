@@ -3,6 +3,7 @@
 //! - `ef 52` (the rWasm magic), version `02`, `u32` entry index;
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
 //!   params first: `7f` for i32, `7e` for i64;
+//! - `u32` import count; per import the `u32` id of the host function and its `u16` signature index;
 //! - `u32` function count; per function `u16` signature index, locals and registers, a `u32`
 //!   instruction count and that many 8-byte records `u16 opcode, u16 a, u16 b, u16 c`;
 //! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
@@ -10,7 +11,7 @@
 //! - `u32` global cell count and a `u32` per cell;
 //! - `u32` table entry count and a `u32` function index per entry, `ffffffff` for a null one.
 
-use super::{Body, DataSegment, Memory, Module, Parts, Signature};
+use super::{Body, DataSegment, Import, Memory, Module, Parts, Signature};
 use crate::{
     v2::{instruction::for_each_instruction_family, DecodeError, Error, Instruction, ValueType},
     TrapCode, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
@@ -40,6 +41,7 @@ const MEMORY_GROW: u16 = 0x0089;
 const MEMORY_COPY: u16 = 0x008a;
 const GLOBAL_GET: u16 = 0x008b;
 const GLOBAL_SET: u16 = 0x008c;
+const CALL_HOST: u16 = 0x008e;
 
 const TYPE_I32: u8 = 0x7f;
 const TYPE_I64: u8 = 0x7e;
@@ -93,6 +95,7 @@ macro_rules! define_codec {
                 Instruction::BrTable { index, len } => [BR_TABLE, index, len, 0],
                 Instruction::Call { func, base } => [CALL, func, base, 0],
                 Instruction::CallIndirect { sig, base, index } => [CALL_INDIRECT, sig, base, index],
+                Instruction::CallHost { import, base } => [CALL_HOST, import, base, 0],
                 Instruction::Return { base, count } => [RETURN, base, count, 0],
                 Instruction::Trap { code } => [TRAP, code as u16, 0, 0],
             }
@@ -138,6 +141,7 @@ macro_rules! define_codec {
                 BR_TABLE => (Instruction::BrTable { index: a, len: b }, c),
                 CALL => (Instruction::Call { func: a, base: b }, c),
                 CALL_INDIRECT => (Instruction::CallIndirect { sig: a, base: b, index: c }, 0),
+                CALL_HOST => (Instruction::CallHost { import: a, base: b }, c),
                 RETURN => (Instruction::Return { base: a, count: b }, c),
                 TRAP => {
                     let code = u8::try_from(a)
@@ -177,6 +181,11 @@ impl Module {
                     ValueType::I64 => TYPE_I64,
                 });
             }
+        }
+        writer.count(self.imports.len());
+        for Import { id, signature } in &self.imports {
+            writer.u32(*id);
+            writer.u16(*signature);
         }
         writer.count(self.functions.len());
         for function in &self.functions {
@@ -238,6 +247,12 @@ impl Module {
                     .collect::<Result<_, _>>()?,
             ))
         })?;
+        let imports = reader.list(6, |reader| {
+            Ok(Import {
+                id: reader.u32()?,
+                signature: reader.u16()?,
+            })
+        })?;
         let functions = reader.list(10, |reader| {
             Ok(Body {
                 signature: reader.u16()?,
@@ -271,6 +286,7 @@ impl Module {
         Ok(Self::from_parts(Parts {
             entry,
             signatures,
+            imports,
             functions,
             memory,
             globals,

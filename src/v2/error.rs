@@ -1,4 +1,4 @@
-use crate::TrapCode;
+use crate::{ImportName, TrapCode};
 use alloc::string::String;
 use core::fmt::{self, Formatter};
 use wasmparser::BinaryReaderError;
@@ -13,6 +13,10 @@ pub enum Error {
     Unsupported(&'static str),
     /// A function uses an operator outside the v2 subset; the string is the operator.
     UnsupportedOperator(String),
+    /// The module imports a function the import linker does not know.
+    UnknownImport(ImportName),
+    /// The module imports a function with another type than the import linker gives it.
+    ImportTypeMismatch(ImportName),
     /// No function is exported under the requested entry name.
     MissingEntry,
     /// A function needs more instructions than a `u16` target reaches.
@@ -60,6 +64,10 @@ pub enum CheckError {
     /// The params or the results of a signature need more registers than a frame holds.
     SignatureTooLarge {
         signature: usize,
+    },
+    /// An import names no signature of the module.
+    ImportSignatureOutOfRange {
+        import: usize,
     },
     /// The page limit is above [`crate::N_MAX_ALLOWED_MEMORY_PAGES`].
     PageLimitTooLarge {
@@ -139,6 +147,11 @@ pub enum FunctionRule {
         pc: usize,
         signature: u16,
     },
+    /// A `CallHost` names no import of the module.
+    ImportOutOfRange {
+        pc: usize,
+        import: u16,
+    },
     /// The params or the results of a call reach outside the caller's frame.
     CallOutOfRange {
         pc: usize,
@@ -185,6 +198,10 @@ impl fmt::Display for Error {
             Self::Wasm(err) => write!(f, "malformed wasm binary ({err})"),
             Self::Unsupported(what) => write!(f, "rwasm v2 does not support {what}"),
             Self::UnsupportedOperator(op) => write!(f, "rwasm v2 does not support operator {op}"),
+            Self::UnknownImport(name) => write!(f, "unknown import {name}"),
+            Self::ImportTypeMismatch(name) => {
+                write!(f, "import {name} has another type than the host's function")
+            }
             Self::MissingEntry => write!(f, "missing entrypoint"),
             Self::FunctionTooLarge { instructions } => {
                 write!(f, "function needs {instructions} instructions, above 65536")

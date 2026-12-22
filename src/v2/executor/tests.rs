@@ -1,12 +1,14 @@
 use super::*;
 use crate::{
-    always_failing_syscall_handler,
     v2::{
         module::{Body, Parts, Signature},
-        testgen::{corpus, generate},
+        testgen::{
+            corpus, generate, generate_with_host,
+            host::{self, Host},
+        },
         Function, ValueType,
     },
-    CompilationConfig, ImportLinker, StrategyDefinition, StrategyExecutor, Value,
+    CompilationConfig, ImportLinker, StoreTr, StrategyDefinition, StrategyExecutor, Value,
     N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::{
@@ -19,27 +21,41 @@ use alloc::{
 /// The results of `main`, or its trap, and the memory it left.
 type Outcome = (Result<Vec<i32>, TrapCode>, Vec<u8>);
 
-fn instantiate_v1(wasm: &[u8], page_limit: u32) -> StrategyExecutor<()> {
+fn instantiate_v1(wasm: &[u8], page_limit: u32) -> StrategyExecutor<Host> {
+    let import_linker = Arc::new(host::import_linker());
     let config = CompilationConfig::default()
         .with_entrypoint_name("main".into())
         .with_consume_fuel(false)
-        .with_max_allowed_memory_pages(page_limit);
+        .with_max_allowed_memory_pages(page_limit)
+        .with_import_linker(import_linker.clone());
     StrategyDefinition::new_as_rwasm(config, wasm)
         .expect("v1 compiles")
         .create_executor(
-            Arc::new(ImportLinker::default()),
-            (),
-            always_failing_syscall_handler,
+            import_linker,
+            Host::default(),
+            |caller, id, params, results| host::handler(caller, id, params, results),
             None,
             Some(page_limit),
         )
         .expect("v1 instantiates")
 }
 
-fn run_v1(executor: &mut StrategyExecutor<()>, inputs: &[i32], results: usize) -> Outcome {
+fn instantiate_v2(module: &Module) -> Instance<'_, Host> {
+    Instance::with_host(module, Host::default(), |caller, id, params, results| {
+        host::handler(caller, id, params, results)
+    })
+}
+
+fn run_v1(executor: &mut StrategyExecutor<Host>, inputs: &[i32], results: usize) -> Outcome {
     let params: Vec<Value> = inputs.iter().map(|&x| Value::I32(x)).collect();
     let mut out = vec![Value::I32(0); results];
-    let outcome = executor.execute("main", &params, &mut out);
+    executor.data_mut().halted = false;
+    let mut outcome = executor.execute("main", &params, &mut out);
+    if executor.data().halted {
+        // v1 reports a halt as success with zero results
+        assert_eq!(outcome, Ok(()));
+        outcome = Err(TrapCode::ExecutionHalted);
+    }
     let results = out.iter().map(|value| value.i32().unwrap()).collect();
     (
         outcome.map(|()| results),
@@ -47,7 +63,7 @@ fn run_v1(executor: &mut StrategyExecutor<()>, inputs: &[i32], results: usize) -
     )
 }
 
-fn run_v2(instance: &mut Instance, inputs: &[i32]) -> Result<Vec<i32>, TrapCode> {
+fn run_v2<T>(instance: &mut Instance<'_, T>, inputs: &[i32]) -> Result<Vec<i32>, TrapCode> {
     let params: Vec<UntypedValue> = inputs.iter().map(|&x| UntypedValue::from(x)).collect();
     let results = instance.module.entry_function().results() as usize;
     let mut out = vec![UntypedValue::default(); results];
@@ -60,7 +76,7 @@ fn run_v2(instance: &mut Instance, inputs: &[i32]) -> Result<Vec<i32>, TrapCode>
 
 /// The words of the module's mutable globals in v1's store, in the order of v2's cells: v1 keeps
 /// the high word of an i64 global `i` in word `2 * i` and its low word after it.
-fn mutable_globals_v1(executor: &StrategyExecutor<()>, wasm: &[u8]) -> Vec<u32> {
+fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32> {
     let StrategyExecutor::Rwasm { store, .. } = executor else {
         unreachable!("the tests run v1 on the rWasm VM");
     };
@@ -85,15 +101,15 @@ fn mutable_globals_v1(executor: &StrategyExecutor<()>, wasm: &[u8]) -> Vec<u32> 
 }
 
 /// Runs `wasm` on every input in turn, on one instance of v1 and one of v2 that keep their
-/// memory and globals between runs, and describes each disagreement.
+/// memory, globals and log of host calls between runs, and describes each disagreement.
 fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
-    let module = match Module::compile(wasm, "main", page_limit) {
+    let module = match Module::compile(wasm, "main", page_limit, &host::import_linker()) {
         Ok(module) => module,
         Err(err) => return vec![format!("v2 does not compile it: {err}")],
     };
     let results = module.entry_function().results() as usize;
     let mut v1 = instantiate_v1(wasm, page_limit);
-    let mut v2 = Instance::new(&module);
+    let mut v2 = instantiate_v2(&module);
     let mut differences = Vec::new();
     for input in inputs {
         let (expected, memory) = run_v1(&mut v1, input, results);
@@ -116,14 +132,21 @@ fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String>
                 v2.globals()
             ));
         }
+        let (expected, calls) = (&v1.data().calls, &v2.data().calls);
+        if calls != expected {
+            differences.push(format!(
+                "on {input:?}: the host saw {expected:?} from v1, {calls:?} from v2"
+            ));
+        }
     }
     differences
 }
 
 #[test]
 fn the_corpus_runs_as_on_v1() {
-    let failures: Vec<String> = corpus::cases()
+    let failures: Vec<String> = [corpus::cases(), corpus::host_cases()]
         .iter()
+        .flatten()
         .flat_map(|case| {
             let wasm = wat::parse_str(&case.wat).unwrap();
             differences(&wasm, &case.inputs, N_DEFAULT_MAX_MEMORY_PAGES)
@@ -134,8 +157,9 @@ fn the_corpus_runs_as_on_v1() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Runs generated programs from `RWASM_V2_TESTGEN_SEED` (default 0) on, as many as
-/// `RWASM_V2_TESTGEN_CASES` says (default 300), and reports every one v2 does not run as v1.
+/// Runs generated programs from `RWASM_V2_TESTGEN_SEED` (default 0) on, for as many seeds as
+/// `RWASM_V2_TESTGEN_CASES` says (default 300) one without and one with a host, and reports every
+/// one v2 does not run as v1.
 #[test]
 fn generated_programs_run_as_on_v1() {
     let env = |name: &str, default: u64| {
@@ -146,8 +170,10 @@ fn generated_programs_run_as_on_v1() {
     let first = env("RWASM_V2_TESTGEN_SEED", 0);
     let count = env("RWASM_V2_TESTGEN_CASES", 300);
     let mut failures = Vec::new();
-    for seed in first..first + count {
-        let program = generate(seed);
+    for program in
+        (first..first + count).flat_map(|seed| [generate(seed), generate_with_host(seed)])
+    {
+        let seed = program.seed;
         let differences = differences(&program.wasm, &program.inputs, N_DEFAULT_MAX_MEMORY_PAGES);
         if !differences.is_empty() {
             failures.push(format!(
@@ -159,8 +185,9 @@ fn generated_programs_run_as_on_v1() {
     }
     assert!(
         failures.is_empty(),
-        "{} of {count} generated programs differ:\n{}",
+        "{} of {} generated programs differ:\n{}",
         failures.len(),
+        2 * count,
         failures.join("\n\n")
     );
 }
@@ -222,8 +249,49 @@ fn generated_programs_reach_every_instruction_family_and_trap() {
     assert!(trapped < runs / 2, "{trapped} of {runs} runs trapped");
 }
 
+/// The fixed sample calls every function of the host, in more runs that return than ones that
+/// end in an error, and ends some with the host's.
+#[test]
+fn generated_programs_call_every_host_function() {
+    let mut called = BTreeSet::new();
+    let mut traps = BTreeSet::new();
+    let mut trapped = 0;
+    let mut runs = 0;
+    for seed in 0..300 {
+        let program = generate_with_host(seed);
+        let module = compile(&program.wasm);
+        let mut instance = instantiate_v2(&module);
+        for input in &program.inputs {
+            runs += 1;
+            if let Err(code) = run_v2(&mut instance, input) {
+                trapped += 1;
+                traps.insert(code);
+            }
+        }
+        called.extend(instance.data().calls.iter().map(|(id, _)| *id));
+    }
+    assert_eq!(
+        called.into_iter().collect::<Vec<_>>(),
+        host::FUNCTIONS.map(|function| function.id)
+    );
+    // no instruction of a generated program ends a run with these
+    let of_the_host = [
+        TrapCode::OutOfFuel,
+        TrapCode::IllegalOpcode,
+        TrapCode::ExecutionHalted,
+    ];
+    assert!(traps.is_superset(&of_the_host.into()), "{traps:?}");
+    assert!(trapped < runs / 2, "{trapped} of {runs} runs trapped");
+}
+
 fn compile(wasm: &[u8]) -> Module {
-    Module::compile(wasm, "main", N_DEFAULT_MAX_MEMORY_PAGES).unwrap()
+    Module::compile(
+        wasm,
+        "main",
+        N_DEFAULT_MAX_MEMORY_PAGES,
+        &host::import_linker(),
+    )
+    .unwrap()
 }
 
 fn compile_wat(wat: &str) -> Module {
@@ -290,7 +358,7 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
             Vec::<String>::new(),
             "(memory {memory}) under {page_limit}"
         );
-        let module = Module::compile(&wasm, "main", page_limit).unwrap();
+        let module = Module::compile(&wasm, "main", page_limit, &ImportLinker::default()).unwrap();
         let mut instance = Instance::new(&module);
         let grown = inputs.map(|input| run_v2(&mut instance, &input));
         assert_eq!(grown.last(), Some(&Ok(vec![pages])));
@@ -307,7 +375,7 @@ fn no_limit_lets_a_memory_pass_v1s_cap() {
     let above = N_MAX_ALLOWED_MEMORY_PAGES + 1;
     let inputs = [vec![above as i32], vec![1]];
     assert_eq!(differences(&wasm, &inputs, above), Vec::<String>::new());
-    let module = Module::compile(&wasm, "main", above).unwrap();
+    let module = Module::compile(&wasm, "main", above, &ImportLinker::default()).unwrap();
     assert_eq!(module.memory().page_limit, N_MAX_ALLOWED_MEMORY_PAGES);
 }
 
@@ -353,5 +421,81 @@ fn a_counted_run_counts_executed_instructions_and_function_entries() {
                 entries: vec![1, 1, 1]
             }
         )
+    );
+}
+
+#[test]
+fn a_host_call_counts_as_one_instruction_whether_it_fails_or_not() {
+    let module = compile_wat(
+        r#"(module (import "host" "fail" (func $fail (param i32) (result i32)))
+          (func (export "main") (param i32) (result i32) local.get 0 call $fail))"#,
+    );
+    let run = |code: i32| {
+        let mut instance = instantiate_v2(&module);
+        let mut out = [UntypedValue::default()];
+        let (result, counts) = instance.execute_counted(&[code.into()], &mut out);
+        (result.map_err(|err| format!("{err}")), counts)
+    };
+    // `Move`, `CallHost`, `Return`
+    let counts = |executed: [u64; 3]| Counts {
+        executed: vec![executed.to_vec()],
+        entries: vec![1],
+    };
+    assert_eq!(run(300), (Ok(()), counts([1, 1, 1])));
+    assert_eq!(
+        run(TrapCode::ExecutionHalted as i32),
+        (Err("execution halted".into()), counts([1, 1, 0]))
+    );
+}
+
+/// One past the bound the host is not called at all: v1 traps on the call of the import's own
+/// function.
+#[test]
+fn the_host_is_not_called_past_the_depth_bound() {
+    let module = compile_wat(
+        r#"(module (import "host" "tick" (func $tick (result i32)))
+          (func $down (param i32) (result i32)
+            local.get 0 i32.eqz if call $tick return end
+            local.get 0 i32.const 1 i32.sub call $down)
+          (func (export "main") (param i32) (result i32) local.get 0 call $down))"#,
+    );
+    let run = |depth| {
+        let mut instance = instantiate_v2(&module);
+        (run_v2(&mut instance, &[depth]), instance.data().calls.len())
+    };
+    let bound = N_MAX_RECURSION_DEPTH as i32;
+    // `$down` is active `depth + 1` times when it reaches the host
+    assert_eq!(run(bound - 2), (Ok(vec![1]), 1));
+    assert_eq!(run(bound - 1), (Err(TrapCode::StackOverflow), 0));
+}
+
+#[test]
+fn a_host_result_of_another_type_ends_the_run() {
+    let module = compile_wat(
+        r#"(module (import "host" "split" (func $split (param i64) (result i32 i64)))
+          (func (export "main") (result i32) i64.const 7 call $split drop))"#,
+    );
+    let run =
+        |handler: HostHandler<()>| run_v2(&mut Instance::with_host(&module, (), handler), &[]);
+    assert_eq!(run(|_, _, _, _| Ok(())), Ok(vec![0]));
+    let mistyped = run(|_, _, _, results| {
+        results[1] = Value::I32(1);
+        Ok(())
+    });
+    assert_eq!(mistyped, Err(TrapCode::BadSignature));
+}
+
+#[test]
+fn a_host_call_without_a_host_traps() {
+    let module = compile_wat(
+        r#"(module (import "host" "tick" (func $tick (result i32)))
+          (func (export "main") (param i32) (result i32)
+            local.get 0 if call $tick return end i32.const 5))"#,
+    );
+    let mut instance = Instance::new(&module);
+    assert_eq!(run_v2(&mut instance, &[0]), Ok(vec![5]));
+    assert_eq!(
+        run_v2(&mut instance, &[1]),
+        Err(TrapCode::UnknownExternalFunction)
     );
 }

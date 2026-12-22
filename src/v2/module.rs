@@ -4,7 +4,7 @@ mod tests;
 
 use crate::{
     v2::{CheckError, Error, Family, FunctionRule, Instruction, ValueType},
-    N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
+    ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
@@ -44,6 +44,20 @@ impl Signature {
     pub fn result_words(&self) -> usize {
         self.results.iter().map(|ty| ty.words()).sum()
     }
+
+    /// The registers a call uses from its `base` on: for the params, then for the results.
+    pub(crate) fn window_words(&self) -> usize {
+        self.param_words().max(self.result_words())
+    }
+}
+
+/// A function the module imports from the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Import {
+    /// The id the import linker gives the function, which the host's handler is called with.
+    pub id: SysFuncIdx,
+    /// The index of the function's signature in [`Module::signatures`].
+    pub signature: u16,
 }
 
 /// What a module holds of a function beside its signature.
@@ -120,6 +134,7 @@ pub struct DataSegment {
 pub(crate) struct Parts {
     pub(crate) entry: u32,
     pub(crate) signatures: Vec<Signature>,
+    pub(crate) imports: Vec<Import>,
     pub(crate) functions: Vec<Body>,
     pub(crate) memory: Memory,
     pub(crate) globals: Vec<u32>,
@@ -136,6 +151,7 @@ pub(crate) struct Parts {
 pub struct Module {
     entry: u32,
     signatures: Vec<Signature>,
+    imports: Vec<Import>,
     functions: Vec<Function>,
     memory: Memory,
     globals: Vec<u32>,
@@ -148,6 +164,7 @@ impl Module {
         let Parts {
             entry,
             signatures,
+            imports,
             functions,
             memory,
             globals,
@@ -162,11 +179,13 @@ impl Module {
                 functions: functions.len(),
             });
         }
-        let too_large = |signature: &Signature| {
-            signature.param_words().max(signature.result_words()) > MAX_REGISTERS
-        };
+        let too_large = |signature: &Signature| signature.window_words() > MAX_REGISTERS;
         if let Some(signature) = signatures.iter().position(too_large) {
             return Err(CheckError::SignatureTooLarge { signature });
+        }
+        let in_range = |import: &Import| (import.signature as usize) < signatures.len();
+        if let Some(import) = imports.iter().position(|import| !in_range(import)) {
+            return Err(CheckError::ImportSignatureOutOfRange { import });
         }
         check_memory(&memory)?;
         let null_or_function = |entry: &Option<u32>| {
@@ -177,6 +196,7 @@ impl Module {
         }
         let context = Context {
             signatures: &signatures,
+            imports: &imports,
             functions: functions.iter().map(|body| body.signature).collect(),
             globals: globals.len(),
         };
@@ -191,6 +211,7 @@ impl Module {
         Ok(Self {
             entry,
             signatures,
+            imports,
             functions,
             memory,
             globals,
@@ -202,19 +223,27 @@ impl Module {
     ///
     /// Its memory holds at most `page_limit` pages, or its declared maximum or
     /// [`N_MAX_ALLOWED_MEMORY_PAGES`] if one of them is smaller: `memory.grow` fails above this
-    /// bound.
+    /// bound. `import_linker` gives each function the module imports the id the host's handler is
+    /// called with, and its type, as it does for v1; a module without imports takes an empty one.
     ///
     /// # Errors
     ///
     /// [`Error::Wasm`] for an invalid binary; [`Error::Unsupported`] or
-    /// [`Error::UnsupportedOperator`] for anything outside the subset; [`Error::MissingEntry`]
-    /// if no function is exported as `entry`; [`Error::FunctionTooLarge`] or
-    /// [`Error::TooManyRegisters`] for a function past the instruction or register bound;
+    /// [`Error::UnsupportedOperator`] for anything outside the subset; [`Error::UnknownImport`] or
+    /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
+    /// with another type; [`Error::MissingEntry`] if no function is exported as `entry`;
+    /// [`Error::FunctionTooLarge`] or [`Error::TooManyRegisters`] for a function past the
+    /// instruction or register bound;
     /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
     /// [`Error::Check`] for a memory that starts above its page limit or a data segment outside
     /// it.
-    pub fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Self, Error> {
-        crate::v2::compiler::compile(wasm, entry, page_limit)
+    pub fn compile(
+        wasm: &[u8],
+        entry: &str,
+        page_limit: u32,
+        import_linker: &ImportLinker,
+    ) -> Result<Self, Error> {
+        crate::v2::compiler::compile(wasm, entry, page_limit, import_linker)
     }
 
     /// The index of the function [`crate::v2::Instance`] runs.
@@ -226,9 +255,16 @@ impl Module {
         &self.functions[self.entry as usize]
     }
 
-    /// The signatures `CallIndirect` and [`Function::signature`] name by index.
+    /// The signatures `CallIndirect`, [`Function::signature`] and [`Import::signature`] name by
+    /// index.
     pub fn signatures(&self) -> &[Signature] {
         &self.signatures
+    }
+
+    /// The host functions `CallHost` names by index, in the order of the Wasm module's imports:
+    /// two of them can have one id. They are not among [`Module::functions`].
+    pub fn imports(&self) -> &[Import] {
+        &self.imports
     }
 
     pub fn functions(&self) -> &[Function] {
@@ -277,6 +313,7 @@ fn check_memory(memory: &Memory) -> Result<(), CheckError> {
 /// What the code of a function may name in its module.
 struct Context<'a> {
     signatures: &'a [Signature],
+    imports: &'a [Import],
     /// The signature of each function.
     functions: Vec<u16>,
     globals: usize,
@@ -341,7 +378,8 @@ impl Context<'_> {
             | Family::BrCmp { .. }
             | Family::BrTable { .. }
             | Family::Call { .. }
-            | Family::CallIndirect { .. } => Err(FunctionRule::NoTerminator),
+            | Family::CallIndirect { .. }
+            | Family::CallHost { .. } => Err(FunctionRule::NoTerminator),
         }
     }
 
@@ -393,6 +431,13 @@ impl Context<'_> {
                 self.check_call(pc, *signature, base, in_frame)?;
             }
             Family::CallIndirect { sig, base, .. } => self.check_call(pc, sig, base, in_frame)?,
+            Family::CallHost { import, base } => {
+                let &Import { signature, .. } = self
+                    .imports
+                    .get(import as usize)
+                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
+                self.check_call(pc, signature, base, in_frame)?;
+            }
             Family::GlobalGet { cell, .. } | Family::GlobalSet { cell, .. } => {
                 if cell as usize >= self.globals {
                     return Err(FunctionRule::GlobalOutOfRange { pc, cell });
@@ -443,7 +488,7 @@ impl Context<'_> {
             .signatures
             .get(signature as usize)
             .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
-        if !in_frame(base, types.param_words().max(types.result_words())) {
+        if !in_frame(base, types.window_words()) {
             return Err(FunctionRule::CallOutOfRange { pc });
         }
         Ok(())

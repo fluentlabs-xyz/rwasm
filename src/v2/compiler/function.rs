@@ -11,12 +11,9 @@ use super::{
     operator::{classify, BlockTypes, Op},
     value_type, Declarations,
 };
-use crate::{
-    v2::{
-        module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
-        ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
-    },
-    TrapCode,
+use crate::v2::{
+    module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
+    ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
 };
 use alloc::vec::Vec;
 use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
@@ -216,12 +213,13 @@ impl<'a> FunctionTranslator<'a> {
                 | Op::Drop
                 | Op::Select
                 | Op::Nop
-                | Op::Unreachable
+                | Op::Trap(_)
                 | Op::Br(_)
                 | Op::BrIf(_)
                 | Op::BrTable(_)
                 | Op::Call { .. }
                 | Op::CallIndirect { .. }
+                | Op::CallHost { .. }
                 | Op::Return => Ok(()),
             };
         }
@@ -250,10 +248,8 @@ impl<'a> FunctionTranslator<'a> {
             }
             Op::Select => self.select(),
             Op::Nop => Ok(()),
-            Op::Unreachable => {
-                self.emit(Instruction::Trap {
-                    code: TrapCode::UnreachableCodeReached,
-                })?;
+            Op::Trap(code) => {
+                self.emit(Instruction::Trap { code })?;
                 self.reachable = false;
                 Ok(())
             }
@@ -271,6 +267,7 @@ impl<'a> FunctionTranslator<'a> {
             Op::BrTable(targets) => self.visit_br_table(targets),
             Op::Call { func, signature } => self.call(func, signature),
             Op::CallIndirect { signature } => self.call_indirect(signature),
+            Op::CallHost { import, signature } => self.call_host(import, signature),
             Op::Return => {
                 self.return_sequence(self.frames[0].types.results.len())?;
                 self.reachable = false;

@@ -176,6 +176,10 @@ macro_rules! define_instructions {
         ///   write, and the module check does not verify that.
         /// - `CallIndirect`: the same for the function in table entry `r(index)`, which must have
         ///   signature `sig`.
+        /// - `CallHost`: calls the host function the module's import `import` names, with the
+        ///   params and results where `Call` has them; what it leaves of the caller's registers
+        ///   from `base` on is unspecified past the results. It traps with `StackOverflow` where
+        ///   a `Call` does, before the host sees it, and an error of the host ends the run.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.
         /// - `Trap`: traps with `code`.
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -217,6 +221,7 @@ macro_rules! define_instructions {
             BrTable { index: Reg, len: u16 },
             Call { func: u16, base: Reg },
             CallIndirect { sig: u16, base: Reg, index: Reg },
+            CallHost { import: u16, base: Reg },
             Return { base: Reg, count: u16 },
             Trap { code: TrapCode },
         }
@@ -465,6 +470,7 @@ macro_rules! define_instructions {
                     Self::BrTable { index, len } => Family::BrTable { index, len },
                     Self::Call { func, base } => Family::Call { func, base },
                     Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
+                    Self::CallHost { import, base } => Family::CallHost { import, base },
                     Self::Return { base, count } => Family::Return { base, count },
                     Self::Trap { code } => Family::Trap { code },
                 }
@@ -500,6 +506,7 @@ macro_rules! define_instructions {
                     | Self::BrTable { .. }
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
+                    | Self::CallHost { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
                     $( Self::$s_var { .. } | Self::$sl_var { .. } => return false, )*
@@ -532,6 +539,7 @@ macro_rules! define_instructions {
                     | Self::BrTable { .. }
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
+                    | Self::CallHost { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
                     $( Self::$u_var { .. } => return false, )*
@@ -584,6 +592,7 @@ impl Instruction {
             | Family::BrTable { .. }
             | Family::Call { .. }
             | Family::CallIndirect { .. }
+            | Family::CallHost { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => None,
         }
@@ -603,8 +612,8 @@ impl Instruction {
         )
     }
 
-    /// Every register operand with its type. The `base` of `Call`, `CallIndirect` and `Return` is
-    /// a position in the frame that may equal its size, not a register operand.
+    /// Every register operand with its type. The `base` of the calls and of `Return` is a
+    /// position in the frame that may equal its size, not a register operand.
     pub fn operands(&self) -> impl Iterator<Item = (Reg, ValueType)> {
         use ValueType::{I32, I64};
         let rhs = |rhs, ty| match rhs {
@@ -667,6 +676,7 @@ impl Instruction {
             Family::Offset { .. }
             | Family::Br { .. }
             | Family::Call { .. }
+            | Family::CallHost { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => [None; 3],
         };
@@ -804,6 +814,10 @@ pub enum Family {
         sig: u16,
         base: Reg,
         index: Reg,
+    },
+    CallHost {
+        import: u16,
+        base: Reg,
     },
     Return {
         base: Reg,
@@ -1024,6 +1038,10 @@ mod tests {
                     base: 2,
                     index: 3,
                 },
+            ),
+            (
+                Instruction::CallHost { import: 1, base: 2 },
+                Family::CallHost { import: 1, base: 2 },
             ),
             (Instruction::Br { target: 4 }, Family::Br { target: 4 }),
             (

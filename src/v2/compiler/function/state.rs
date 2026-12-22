@@ -114,6 +114,12 @@ impl FunctionTranslator<'_> {
         self.push_results(signature)
     }
 
+    pub(super) fn call_host(&mut self, import: u16, signature: u16) -> Result<(), Error> {
+        let base = self.place_args(signature)?;
+        self.emit(Instruction::CallHost { import, base })?;
+        self.push_results(signature)
+    }
+
     pub(super) fn call_indirect(&mut self, signature: u16) -> Result<(), Error> {
         let entry = self.pop();
         let index = self.operand(entry)?;

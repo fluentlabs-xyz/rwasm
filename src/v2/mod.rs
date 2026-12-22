@@ -1,10 +1,10 @@
-//! rWasm v2: register instructions for integer Wasm without imports.
+//! rWasm v2: register instructions for integer Wasm.
 //!
 //! An experiment beside v1, sharing nothing mutable with it: a Wasm module of the subset (i32 and
 //! i64 operators, locals, `select`, structured control flow, one linear memory with
-//! `memory.copy`, globals, direct calls and calls through one table; no imports, floats, table
-//! instructions or tail calls) compiles into a [`Module`] of frame-relative register code, which
-//! an [`Instance`] runs. The binary form carries v1's magic with version byte `0x02`.
+//! `memory.copy`, globals, direct calls, calls through one table and calls of
+//! imported functions; no floats, table instructions or tail calls) compiles into a [`Module`] of
+//! frame-relative register code, which an [`Instance`] runs. The binary form carries v1's magic with version byte `0x02`.
 
 mod compiler;
 mod error;
@@ -16,12 +16,12 @@ mod module;
 pub mod testgen;
 
 pub use error::{CheckError, DecodeError, Error, FunctionRule};
-pub use executor::{Counts, Instance};
+pub use executor::{Counts, HostCaller, HostHandler, Instance};
 pub use instruction::{
     BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target, UnaryOp,
     UnaryOp64, ValueType,
 };
 pub use module::{
-    DataSegment, Function, Memory, Module, Signature, MAX_INSTRUCTIONS, MAX_REGISTERS,
+    DataSegment, Function, Import, Memory, Module, Signature, MAX_INSTRUCTIONS, MAX_REGISTERS,
     RWASM_VERSION_V2,
 };

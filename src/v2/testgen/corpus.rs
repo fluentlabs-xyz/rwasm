@@ -2,6 +2,7 @@
 //! inputs to run them on. Every program exports `main`.
 
 mod calls;
+mod host;
 mod memory;
 mod wide;
 
@@ -645,7 +646,7 @@ fn fused_comparisons() -> Vec<Case> {
         .collect()
 }
 
-/// The whole hand corpus.
+/// The hand corpus of programs without imports.
 pub fn cases() -> Vec<Case> {
     let mut cases = operators();
     cases.extend(control());
@@ -655,4 +656,9 @@ pub fn cases() -> Vec<Case> {
     cases.extend(memory::cases());
     cases.extend(calls::cases());
     cases
+}
+
+/// The programs that import the functions of [`host`](super::host).
+pub fn host_cases() -> Vec<Case> {
+    host::cases()
 }

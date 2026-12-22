@@ -6,27 +6,33 @@ mod tests;
 use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
-        module::{DataSegment, Memory, Parts, Signature},
+        module::{DataSegment, Import, Memory, Parts, Signature},
         Error, Module, ValueType,
     },
-    CompilationConfig, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
+    CompilationConfig, ImportLinker, ImportName, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
 use alloc::{format, vec, vec::Vec};
 use function::FunctionTranslator;
 use hashbrown::HashMap;
 use wasmparser::{
     ConstExpr, DataKind, DataSectionReader, ElementItems, ElementKind, ElementSectionReader,
-    ExternalKind, FuncValidatorAllocations, GlobalSectionReader, MemorySectionReader, Parser,
-    Payload, RefType, TableInit, TableSectionReader, TypeSectionReader, ValType, ValidPayload,
-    Validator,
+    ExternalKind, FuncType, FuncValidatorAllocations, GlobalSectionReader, ImportSectionReader,
+    MemorySectionReader, Parser, Payload, RefType, TableInit, TableSectionReader, TypeRef,
+    TypeSectionReader, ValType, ValidPayload, Validator,
 };
 
-/// Every index a `u16` operand names: functions, signatures and global cells.
+/// Every index a `u16` operand names: functions, imports, signatures and global cells.
 const MAX_INDICES: usize = 1 << 16;
 
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
-/// translates every function; the entry is the function exported as `entry`.
-pub(crate) fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Module, Error> {
+/// translates every function; the entry is the function exported as `entry`, and `import_linker`
+/// resolves the imported ones.
+pub(crate) fn compile(
+    wasm: &[u8],
+    entry: &str,
+    page_limit: u32,
+    import_linker: &ImportLinker,
+) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
     let mut parser = Parser::new(0);
@@ -40,14 +46,12 @@ pub(crate) fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Modul
         let valid = validator.payload(&payload)?;
         match &payload {
             Payload::TypeSection(section) => declarations.read_types(section)?,
-            Payload::ImportSection(section) if section.count() > 0 => {
-                return Err(Error::Unsupported("imports"));
-            }
+            Payload::ImportSection(section) => declarations.read_imports(section, import_linker)?,
             Payload::FunctionSection(section) => {
                 for index in section.clone() {
                     declarations.functions.push(index?);
                 }
-                if declarations.functions.len() > MAX_INDICES {
+                if section.count() as usize > MAX_INDICES {
                     return Err(Error::Unsupported("more than 65536 functions"));
                 }
             }
@@ -60,7 +64,9 @@ pub(crate) fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Modul
                 parts.globals = declarations.read_globals(section)?;
             }
             Payload::StartSection { .. } => return Err(Error::Unsupported("start functions")),
-            Payload::ElementSection(section) => read_elements(section, &mut parts.table)?,
+            Payload::ElementSection(section) => {
+                read_elements(section, &declarations, &mut parts.table)?;
+            }
             Payload::DataSection(section) => parts.memory.data = read_data(section)?,
             Payload::ExportSection(section) => {
                 for export in section.clone() {
@@ -81,19 +87,24 @@ pub(crate) fn compile(wasm: &[u8], entry: &str, page_limit: u32) -> Result<Modul
             allocations = validator.into_allocations();
         }
     }
-    parts.entry = entry_index.ok_or(Error::MissingEntry)?;
+    parts.entry = declarations
+        .own_function(entry_index.ok_or(Error::MissingEntry)?)
+        .ok_or(Error::Unsupported("an imported function as the entry"))?;
     parts.signatures = declarations.signatures;
+    parts.imports = declarations.imports;
     Ok(Module::from_parts(parts)?)
 }
 
 /// What function bodies name by index, read from the sections before the code.
 #[derive(Default)]
 struct Declarations {
+    types: Vec<FuncType>,
     signatures: Vec<Signature>,
     /// Per Wasm type the index of its signature, or `None` for a type that uses values outside
     /// the subset: declaring one is no error, using it is.
-    types: Vec<Option<u16>>,
-    /// The Wasm type of each function.
+    type_signatures: Vec<Option<u16>>,
+    imports: Vec<Import>,
+    /// The Wasm type of each function, the imported ones first.
     functions: Vec<u32>,
     globals: Vec<Global>,
 }
@@ -112,9 +123,10 @@ impl Declarations {
         let mut indices = HashMap::new();
         for ty in section.clone().into_iter_err_on_gc_types() {
             let ty = ty?;
+            self.types.push(ty.clone());
             let (Ok(params), Ok(results)) = (value_types(ty.params()), value_types(ty.results()))
             else {
-                self.types.push(None);
+                self.type_signatures.push(None);
                 continue;
             };
             let signature = Signature::new(params, results);
@@ -124,7 +136,43 @@ impl Declarations {
             });
             let index = u16::try_from(index)
                 .map_err(|_| Error::Unsupported("more than 65536 signatures"))?;
-            self.types.push(Some(index));
+            self.type_signatures.push(Some(index));
+        }
+        Ok(())
+    }
+
+    fn read_imports(
+        &mut self,
+        section: &ImportSectionReader,
+        import_linker: &ImportLinker,
+    ) -> Result<(), Error> {
+        for import in section.clone().into_imports() {
+            let import = import?;
+            let ty = match import.ty {
+                TypeRef::Func(ty) | TypeRef::FuncExact(ty) => ty,
+                TypeRef::Table(_) => return Err(Error::Unsupported("imported tables")),
+                TypeRef::Memory(_) => return Err(Error::Unsupported("imported memories")),
+                TypeRef::Global(_) => return Err(Error::Unsupported("imported globals")),
+                TypeRef::Tag(_) => return Err(Error::Unsupported("tags")),
+            };
+            let name = ImportName::new(import.module, import.name);
+            let Some(entity) = import_linker.resolve_by_import_name(&name) else {
+                return Err(Error::UnknownImport(name));
+            };
+            if !entity.matches_func_type(&self.types[ty as usize]) {
+                return Err(Error::ImportTypeMismatch(name));
+            }
+            if entity.intrinsic.is_some() {
+                return Err(Error::Unsupported("imports the linker marks intrinsic"));
+            }
+            self.imports.push(Import {
+                id: entity.sys_func_idx,
+                signature: self.signature_of_type(ty)?,
+            });
+            self.functions.push(ty);
+        }
+        if self.imports.len() > MAX_INDICES {
+            return Err(Error::Unsupported("more than 65536 imports"));
         }
         Ok(())
     }
@@ -156,12 +204,18 @@ impl Declarations {
 
     /// The signature of the Wasm type `index`.
     fn signature_of_type(&self, index: u32) -> Result<u16, Error> {
-        self.types[index as usize].ok_or(UNSUPPORTED_TYPE)
+        self.type_signatures[index as usize].ok_or(UNSUPPORTED_TYPE)
     }
 
     /// The signature of the Wasm function `index`.
     fn signature_of_function(&self, index: u32) -> Result<u16, Error> {
         self.signature_of_type(self.functions[index as usize])
+    }
+
+    /// The index among the module's own functions of the Wasm function `index`, or `None` for an
+    /// imported one, whose `index` is its place among the imports.
+    fn own_function(&self, index: u32) -> Option<u32> {
+        index.checked_sub(self.imports.len() as u32)
     }
 }
 
@@ -181,8 +235,8 @@ fn value_types(types: &[ValType]) -> Result<Vec<ValueType>, Error> {
 
 /// The bits of a constant expression; an i32 is sign-extended.
 ///
-/// Validation lets only an imported global into one, and the subset has no imports, so no
-/// expression needs a value from outside itself.
+/// Validation lets only an imported global into one, and the subset has none, so no expression
+/// needs a value from outside itself.
 fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
     CompiledExpr::new(expr)
         .ok()
@@ -244,7 +298,16 @@ fn read_table(section: &TableSectionReader) -> Result<Vec<Option<u32>>, Error> {
 }
 
 /// Writes the active element segments of `section` into `table`, in order.
-fn read_elements(section: &ElementSectionReader, table: &mut [Option<u32>]) -> Result<(), Error> {
+fn read_elements(
+    section: &ElementSectionReader,
+    declarations: &Declarations,
+    table: &mut [Option<u32>],
+) -> Result<(), Error> {
+    let own_function = |index| {
+        declarations
+            .own_function(index)
+            .ok_or(Error::Unsupported("imported functions in the table"))
+    };
     for (index, segment) in section.clone().into_iter().enumerate() {
         let segment = segment?;
         let offset = match segment.kind {
@@ -255,15 +318,16 @@ fn read_elements(section: &ElementSectionReader, table: &mut [Option<u32>]) -> R
         let functions = match segment.items {
             ElementItems::Functions(items) => items
                 .into_iter()
-                .map(|function| Ok(Some(function?)))
+                .map(|function| own_function(function?).map(Some))
                 .collect::<Result<Vec<_>, Error>>()?,
-            // validation leaves `ref.func` and `ref.null` in a funcref table without imports
+            // validation leaves `ref.func` and `ref.null` in a funcref table without imported
+            // globals
             ElementItems::Expressions(_, items) => items
                 .into_iter()
                 .map(|expr| {
                     let expr = CompiledExpr::new(expr?)
                         .map_err(|_| Error::Unsupported("this constant expression"))?;
-                    Ok(expr.funcref())
+                    expr.funcref().map(own_function).transpose()
                 })
                 .collect::<Result<Vec<_>, Error>>()?,
         };

@@ -1,17 +1,21 @@
+mod host;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    v2::{i64_ops, instruction::for_each_instruction_family, Error, Instruction, Module},
+    v2::{i64_ops, instruction::for_each_instruction_family, Error, Import, Instruction, Module},
     GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
 use alloc::{vec, vec::Vec};
 use core::hint::unreachable_unchecked;
+use host::Host;
+pub use host::{HostCaller, HostHandler};
 
-/// A module's state: its memory and globals, which persist from run to run, and the buffers its
-/// runs reuse.
-pub struct Instance<'m> {
+/// A module's state: its memory, its globals and the host's data `T`, which persist from run to
+/// run, and the buffers its runs reuse.
+pub struct Instance<'m, T = ()> {
     module: &'m Module,
+    host: Host<T>,
     memory: GlobalMemory,
     globals: Vec<u32>,
     /// Room for the largest frame of the module at every call depth. A callee's frame starts
@@ -127,8 +131,9 @@ macro_rules! define_run {
         ///
         /// `registers` holds `N_MAX_RECURSION_DEPTH + 1` times the largest frame of `module`,
         /// `globals` as many cells as the module, and `calls` is empty.
-        unsafe fn run<O: Observer>(
+        unsafe fn run<T, O: Observer>(
             module: &Module,
+            host: &mut Host<T>,
             registers: &mut [u32],
             calls: &mut Vec<Caller>,
             memory: &mut GlobalMemory,
@@ -144,9 +149,9 @@ macro_rules! define_run {
             let mut pc = 0usize;
             // SAFETY (for every use below): the module check bounds each register operand, pair
             // and call window by the function's frame, each target, `BrTable` record and `Offset`
-            // record by its code, each callee and global cell by the module, and ends the code
-            // with a `Br`, `Return` or `Trap`, so the fetch never runs past it. A frame starts
-            // inside its caller's and at most `N_MAX_RECURSION_DEPTH` calls are active, so
+            // record by its code, each callee, import and global cell by the module, and ends the
+            // code with a `Br`, `Return` or `Trap`, so the fetch never runs past it. A frame
+            // starts inside its caller's and at most `N_MAX_RECURSION_DEPTH` calls are active, so
             // every frame lies inside `registers`.
             macro_rules! get {
                 ($reg:expr) => {
@@ -363,6 +368,19 @@ macro_rules! define_run {
                         enter!(callee, base);
                         continue;
                     }
+                    Instruction::CallHost { import, base } => {
+                        if calls.len() >= N_MAX_RECURSION_DEPTH {
+                            return Err(TrapCode::StackOverflow);
+                        }
+                        let &Import { id, signature } =
+                            module.imports().get_unchecked(import as usize);
+                        let signature = module.signatures().get_unchecked(signature as usize);
+                        let window = core::slice::from_raw_parts_mut(
+                            regs.add(base as usize),
+                            signature.window_words(),
+                        );
+                        host.call(memory, id, signature, window)?;
+                    }
                     Instruction::Return { base, count } => {
                         core::ptr::copy(regs.add(base as usize), regs, count as usize);
                         let Some(caller) = calls.pop() else {
@@ -386,9 +404,19 @@ macro_rules! define_run {
 for_each_instruction_family!(define_run);
 
 impl<'m> Instance<'m> {
-    /// Instantiates `module`: its memory with the data segments in it, its globals, and room for
-    /// every frame a run can reach.
+    /// Instantiates `module` without a host: a `CallHost` traps with
+    /// [`TrapCode::UnknownExternalFunction`].
     pub fn new(module: &'m Module) -> Self {
+        Self::with_host(module, (), |_, _, _, _| {
+            Err(TrapCode::UnknownExternalFunction)
+        })
+    }
+}
+
+impl<'m, T> Instance<'m, T> {
+    /// Instantiates `module`: its memory with the data segments in it, its globals, and room for
+    /// every frame a run can reach. `handler` serves its host calls and works on `data`.
+    pub fn with_host(module: &'m Module, data: T, handler: HostHandler<T>) -> Self {
         let init = module.memory();
         let mut memory = GlobalMemory::new(
             Pages::new_unchecked(init.initial_pages),
@@ -407,6 +435,7 @@ impl<'m> Instance<'m> {
             .unwrap_or(0);
         Self {
             module,
+            host: Host { data, handler },
             memory,
             globals: module.globals().to_vec(),
             registers: vec![0; (N_MAX_RECURSION_DEPTH + 1) * frame],
@@ -417,13 +446,14 @@ impl<'m> Instance<'m> {
     /// Runs the module's entry function on `params` and writes its results into `results`, both
     /// as words: an i64 is two, the low one first.
     ///
-    /// The memory and the globals are as the last run left them, a trapped one included; every
-    /// register of the entry function but the params starts at zero.
+    /// The memory, the globals and the host's data are as the last run left them, a trapped one
+    /// included; every register of the entry function but the params starts at zero.
     ///
     /// # Errors
     ///
     /// [`Error::ParamCount`] or [`Error::ResultCount`] when the slices do not match the entry
-    /// function's signature, checked before anything runs; [`Error::Trap`] when execution traps.
+    /// function's signature, checked before anything runs; [`Error::Trap`] when execution traps
+    /// or a host call fails, with the handler's code.
     pub fn execute(
         &mut self,
         params: &[UntypedValue],
@@ -486,6 +516,7 @@ impl<'m> Instance<'m> {
         unsafe {
             run(
                 self.module,
+                &mut self.host,
                 &mut self.registers,
                 &mut self.calls,
                 &mut self.memory,
@@ -503,6 +534,11 @@ impl<'m> Instance<'m> {
     /// The linear memory as the last run left it.
     pub fn memory(&self) -> &[u8] {
         self.memory.data()
+    }
+
+    /// The host's data as the last run left them.
+    pub fn data(&self) -> &T {
+        &self.host.data
     }
 
     /// The global cells as the last run left them.

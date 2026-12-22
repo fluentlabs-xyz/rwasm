@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     v2::{
         instruction::for_each_instruction_family,
-        testgen::corpus,
+        testgen::{corpus, host},
         CheckError, DecodeError,
         Instruction::{self, *},
     },
@@ -11,7 +11,8 @@ use crate::{
 use alloc::vec;
 
 fn compile(wat: &str) -> Module {
-    Module::compile(&wat::parse_str(wat).unwrap(), "main", 1024).unwrap()
+    let wasm = wat::parse_str(wat).unwrap();
+    Module::compile(&wasm, "main", 1024, &host::import_linker()).unwrap()
 }
 
 fn small() -> Module {
@@ -23,7 +24,7 @@ fn small() -> Module {
 
 #[test]
 fn every_corpus_module_round_trips() {
-    for case in corpus::cases() {
+    for case in corpus::cases().into_iter().chain(corpus::host_cases()) {
         let module = compile(&case.wat);
         assert_eq!(
             Module::decode(&module.encode()).unwrap(),
@@ -41,6 +42,7 @@ fn a_small_module_encodes_to_the_documented_bytes() {
         0, 0, 0, 0, // entry
         1, 0, 0, 0, // one signature
         1, 0, 1, 0, 0x7f, 0x7f, // one param and one result, both i32
+        0, 0, 0, 0, // no imports
         1, 0, 0, 0, // one function
         0, 0, 0, 0, 3, 0, // signature, locals, registers
         2, 0, 0, 0, // two instructions
@@ -56,18 +58,29 @@ fn a_small_module_encodes_to_the_documented_bytes() {
 #[test]
 fn every_part_of_a_module_encodes_to_the_documented_bytes() {
     let module = compile(
-        r#"(module (memory 1 2) (data (i32.const 3) "ab")
+        r#"(module (import "host" "mix" (func $mix (param i64 i32 i64) (result i64)))
+            (memory 1 2) (data (i32.const 3) "ab")
             (global (mut i64) (i64.const 0x200000001)) (table 2 funcref) (elem (i32.const 1) $f)
             (func $f (export "main") (param i64) (local i32)
-              local.get 1 local.get 0 i64.store offset=0x12345))"#,
+              local.get 1 local.get 0 i64.store offset=0x12345
+              local.get 0 i32.const 4 local.get 0 call $mix drop))"#,
     );
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, 0, 0, 0, 0, // header, entry
-        1, 0, 0, 0, 1, 0, 0, 0, 0x7e, // one signature of one i64 param
-        1, 0, 0, 0, 0, 0, 1, 0, 6, 0, // one function of one local and six registers
-        3, 0, 0, 0, // three instructions
+        2, 0, 0, 0, // two signatures
+        3, 0, 1, 0, 0x7e, 0x7f, 0x7e, 0x7e, // i64, i32 and i64 params, an i64 result
+        1, 0, 0, 0, 0x7e, // an i64 param
+        1, 0, 0, 0, 0x08, 0x07, 0, 0, 0,
+        0, // one import: the host's 0x708 of the first signature
+        1, 0, 0, 0, 1, 0, 1, 0, 8,
+        0, // one function of the second one, one local, eight registers
+        7, 0, 0, 0, // seven instructions
         0x33, 1, 0, 0, 2, 0, 0, 0, // I64StoreLong r0, r2
         0x06, 0, 0, 0, 0x45, 0x23, 1, 0, // Offset 0x12345
+        0x04, 0, 3, 0, 0, 0, 0, 0, // Move64 r3, r0
+        0x01, 0, 5, 0, 4, 0, 0, 0, // Const r5, 4
+        0x04, 0, 6, 0, 0, 0, 0, 0, // Move64 r6, r0
+        0x8e, 0, 0, 0, 3, 0, 0, 0, // CallHost import 0, r3
         0x84, 0, 3, 0, 0, 0, 0, 0, // Return r3, 0
         1, 0, 0, 0, 2, 0, 0, 0, // one page, limit 2
         1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, b'a', b'b', // one segment at 3
@@ -86,7 +99,7 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
 }
 
 /// Where the first record of [`small`] starts in its encoding.
-const RECORDS: usize = 31;
+const RECORDS: usize = 35;
 
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
@@ -221,6 +234,13 @@ fn the_check_bounds_the_signatures() {
         rule(missing),
         FunctionRule::SignatureOutOfRange { signature: 1 }
     );
+    let mut import = parts(0, 0, 0, vec![RETURN_NOTHING]);
+    let names = |signature| Import { id: 9, signature };
+    import.imports = vec![names(0), names(1)];
+    assert_eq!(
+        check(import),
+        Err(CheckError::ImportSignatureOutOfRange { import: 1 })
+    );
     let mut large = parts(0, 0, 0, vec![RETURN_NOTHING]);
     large
         .signatures
@@ -309,6 +329,7 @@ fn the_check_bounds_the_frame_window_of_a_call() {
     ] {
         for call in [
             |base| Call { func: 1, base },
+            |base| CallHost { import: 0, base },
             |base| CallIndirect {
                 sig: 1,
                 base,
@@ -318,6 +339,10 @@ fn the_check_bounds_the_frame_window_of_a_call() {
             let module = |base| {
                 let mut parts = parts(0, 0, 5, vec![call(base), RETURN_NOTHING]);
                 parts.signatures.push(signature.clone());
+                parts.imports.push(Import {
+                    id: 9,
+                    signature: 1,
+                });
                 parts.functions.push(Body {
                     signature: 1,
                     locals: 0,
@@ -357,6 +382,26 @@ fn the_check_rejects_a_call_of_nothing() {
             vec![Call { func: 1, base: 0 }, RETURN_NOTHING]
         )),
         FunctionRule::CalleeOutOfRange { pc: 0, func: 1 }
+    );
+    let host = |imports: usize| Parts {
+        imports: vec![
+            Import {
+                id: 9,
+                signature: 0
+            };
+            imports
+        ],
+        ..parts(
+            0,
+            0,
+            0,
+            vec![CallHost { import: 1, base: 0 }, RETURN_NOTHING],
+        )
+    };
+    assert_eq!(check(host(2)), Ok(()));
+    assert_eq!(
+        rule(host(1)),
+        FunctionRule::ImportOutOfRange { pc: 0, import: 1 }
     );
     let indirect = CallIndirect {
         sig: 1,

@@ -5,11 +5,15 @@
 //! params and returning one i32, and terminates: a loop only jumps back through a counter
 //! local the generator owns and no other code writes, and a function only calls functions
 //! generated before it. Traps (division by zero, overflow, `unreachable`, accesses out of
-//! bounds, bad indirect calls) are part of what is generated.
+//! bounds, bad indirect calls, errors of the host) are part of what is generated.
 
 pub mod corpus;
+pub mod host;
 
-use crate::v2::ValueType::{self, I32, I64};
+use crate::{
+    v2::ValueType::{self, I32, I64},
+    ValType,
+};
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -71,8 +75,18 @@ const MAX_LOOP_DEPTH: u32 = 2;
 const MAX_CALLS: u32 = 3;
 const TABLE_SIZE: usize = 6;
 
-/// Generates the program for `seed`; the same seed always gives the same program.
+/// Generates the program for `seed`, which imports nothing; the same seed always gives the same
+/// program.
 pub fn generate(seed: u64) -> Program {
+    program(seed, false)
+}
+
+/// Generates a program for `seed` that imports and calls the functions of [`host`].
+pub fn generate_with_host(seed: u64) -> Program {
+    program(seed, true)
+}
+
+fn program(seed: u64, hosted: bool) -> Program {
     let mut rng = StdRng::seed_from_u64(seed);
     let globals = (0..rng.random_range(2..=4))
         .map(|_| (random_type(&mut rng), rng.random_range(0..4) > 0))
@@ -83,6 +97,7 @@ pub fn generate(seed: u64) -> Program {
         functions: Vec::new(),
         table: vec![None; TABLE_SIZE],
         in_table: rng.random_range(0..=helpers),
+        hosted,
     };
     for slot in &mut module.table {
         if module.in_table > 0 && rng.random_range(0..5) > 0 {
@@ -90,6 +105,9 @@ pub fn generate(seed: u64) -> Program {
         }
     }
     let mut wat = String::from("(module");
+    if hosted {
+        wat.push_str(&host::imports());
+    }
     for (index, &(ty, mutable)) in module.globals.iter().enumerate() {
         let (name, value) = (ty.name(), interesting(&mut rng, ty));
         let ty = if mutable {
@@ -190,6 +208,8 @@ struct Module {
     /// The table holds only functions below this index, and only functions from it on call
     /// through the table, so an indirect call cannot recurse either.
     in_table: usize,
+    /// Whether the module imports the functions of [`host`].
+    hosted: bool,
 }
 
 /// A label code inside a frame can branch to.
@@ -424,9 +444,12 @@ impl<'a> Generator<'a> {
         self.emit(&format!("{op}{offset}"));
     }
 
-    /// Calls a random function, directly or through the table, and returns the results it
-    /// left on the stack; `None` if there is nothing to call.
+    /// Calls a random function, the host's, directly or through the table, and returns the
+    /// results it left on the stack; `None` if there is nothing to call.
     fn call(&mut self, depth: u32) -> Option<Vec<ValueType>> {
+        if self.module.hosted && self.chance(50) {
+            return Some(self.call_host(depth));
+        }
         let function = self.module.functions.len();
         if self.calls >= MAX_CALLS || function == 0 {
             return None;
@@ -459,6 +482,33 @@ impl<'a> Generator<'a> {
             list("result", &results)
         ));
         Some(results)
+    }
+
+    /// Calls a random function of the host with params that let most calls succeed.
+    fn call_host(&mut self, depth: u32) -> Vec<ValueType> {
+        let function = &host::FUNCTIONS[self.rng.random_range(0..host::FUNCTIONS.len())];
+        let last = function.params.len().saturating_sub(1);
+        for (i, &ty) in function.params.iter().enumerate() {
+            match function.name {
+                "hash" | "write" if i == 0 => self.address(depth),
+                "hash" | "write" if i == last => {
+                    self.value(I32, depth);
+                    self.emit("i32.const 0xff i32.and");
+                }
+                "fail" if self.chance(15) => {
+                    // out of fuel, an illegal opcode or a halt, which no instruction ends with
+                    let code = [0x09, 0x0b, 0xff][self.rng.random_range(0..3)];
+                    self.emit(&format!("i32.const {code}"));
+                }
+                "fail" => {
+                    self.value(I32, depth);
+                    self.emit("i32.const 0x100 i32.or");
+                }
+                _ => self.value(of_wasm(ty), depth),
+            }
+        }
+        self.emit(&format!("call $host_{}", function.name));
+        function.results.iter().map(|&ty| of_wasm(ty)).collect()
     }
 
     /// Pushes one value of type `ty`.
@@ -648,6 +698,12 @@ impl<'a> Generator<'a> {
             return self.set_local(ty);
         }
         let depth = depth + 1;
+        if self.module.hosted && self.chance(20) {
+            for ty in self.call_host(depth).into_iter().rev() {
+                self.set_local(ty);
+            }
+            return;
+        }
         match self.rng.random_range(0..16) {
             0 | 1 => {
                 let ty = self.some_type();
@@ -804,6 +860,14 @@ impl<'a> Generator<'a> {
         self.emit(&format!(
             "local.get {counter} i32.const 1 i32.sub local.tee {counter} br_if 0"
         ));
+    }
+}
+
+/// The type of a param or result of the host's functions, which use no others.
+fn of_wasm(ty: ValType) -> ValueType {
+    match ty {
+        ValType::I64 => I64,
+        _ => I32,
     }
 }
 

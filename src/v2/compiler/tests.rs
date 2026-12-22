@@ -1,19 +1,28 @@
 use crate::{
+    intrinsic::Intrinsic,
     v2::{
         module::Signature,
-        testgen::corpus::{ARITH_LOOP, COLLATZ, FIB},
-        CheckError, Error,
+        testgen::{
+            corpus::{ARITH_LOOP, COLLATZ, FIB},
+            host,
+        },
+        CheckError, Error, Import,
         Instruction::{self, *},
         Module, ValueType,
     },
-    N_DEFAULT_MAX_MEMORY_PAGES,
+    ImportLinker, ImportName, ValType, N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
+    compile_with(&host::import_linker(), wat)
+}
+
+fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error> {
     Module::compile(
         &wat::parse_str(wat).unwrap(),
         "main",
         N_DEFAULT_MAX_MEMORY_PAGES,
+        import_linker,
     )
 }
 
@@ -391,6 +400,48 @@ fn a_call_places_its_args_and_leaves_the_rest_where_it_is() {
 }
 
 #[test]
+fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
+    // r0, r1 the param; the args are i64, i32, i64 at r2, r4 and r5
+    let wat = r#"(module (import "host" "note" (func $note (param i32 i64)))
+        (import "host" "mix" (func $mix (param i64 i32 i64) (result i64)))
+        (func $f (param i64) (result i64) local.get 0)
+        (func (export "main") (param i64) (result i64)
+         i64.const 5 i32.const 6 local.get 0 call $mix call $f
+         i32.const 1 local.get 0 call $note))"#;
+    assert_listing(
+        wat,
+        7,
+        &[
+            Const { dst: 2, value: 5 },
+            Const { dst: 3, value: 0 },
+            Const { dst: 4, value: 6 },
+            Move64 { dst: 5, src: 0 },
+            CallHost { import: 1, base: 2 },
+            Call { func: 0, base: 2 },
+            Const { dst: 4, value: 1 },
+            Move64 { dst: 5, src: 0 },
+            CallHost { import: 0, base: 4 },
+            Return { base: 2, count: 2 },
+        ],
+    );
+    let module = compile(wat).unwrap();
+    assert_eq!((module.entry(), module.functions().len()), (1, 2));
+    assert_eq!(
+        module.imports(),
+        [
+            Import {
+                id: 0x0203,
+                signature: 0
+            },
+            Import {
+                id: 0x0708,
+                signature: 1
+            },
+        ]
+    );
+}
+
+#[test]
 fn a_call_of_nothing_needs_no_registers() {
     assert_listing(
         r#"(module (func $f) (func (export "main") call $f call $f))"#,
@@ -464,7 +515,26 @@ fn rejects_each_feature_outside_the_subset() {
     let main = r#"(func (export "main"))"#;
     let types = "types other than i32 and i64";
     for (module, what) in [
-        (format!(r#"(import "env" "f" (func)) {main}"#), "imports"),
+        (format!(r#"(import "host" "t" (table 1 funcref)) {main}"#), "imported tables"),
+        (format!(r#"(import "host" "m" (memory 1)) {main}"#), "imported memories"),
+        (format!(r#"(import "host" "g" (global i32)) {main}"#), "imported globals"),
+        (
+            r#"(import "host" "tick" (func $f (result i32))) (export "main" (func $f))"#.into(),
+            "an imported function as the entry",
+        ),
+        (
+            format!(
+                r#"(import "host" "tick" (func $f (result i32))) (table 1 funcref) (elem (i32.const 0) $f) {main}"#
+            ),
+            "imported functions in the table",
+        ),
+        (
+            format!(
+                r#"(import "host" "tick" (func $f (result i32))) (table 1 funcref)
+                   (elem (i32.const 0) funcref (ref.func $f)) {main}"#
+            ),
+            "imported functions in the table",
+        ),
         (format!(r#"(memory 1) (data "x") {main}"#), "passive data segments"),
         (format!("(table 1 funcref) (table 1 funcref) {main}"), "more than one table"),
         (
@@ -489,11 +559,11 @@ fn rejects_each_feature_outside_the_subset() {
         (r#"(func (export "main") (result f32) f32.const 0)"#.into(), types),
         (r#"(func (export "main") (local externref))"#.into(), types),
         (
-            r#"(func (export "main") block (result f64) unreachable end drop)"#.into(),
+            r#"(func (export "main") block (result externref) unreachable end drop)"#.into(),
             types,
         ),
         (
-            r#"(func (export "main") (param i32) local.get 0 block (param i32) (result f32) unreachable end drop)"#.into(),
+            r#"(func (export "main") (param i32) local.get 0 block (param i32) (result externref) unreachable end drop)"#.into(),
             types,
         ),
         (
@@ -502,6 +572,53 @@ fn rejects_each_feature_outside_the_subset() {
         ),
     ] {
         assert_unsupported(&format!("(module {module})"), what);
+    }
+}
+
+#[test]
+fn rejects_an_import_the_linker_does_not_serve() {
+    const F32: &[ValType] = &[ValType::F32];
+    let mut linker = ImportLinker::default();
+    let name = |field| ImportName::new("env", field);
+    linker.insert_function(name("known"), 7, Default::default(), &[ValType::I32], &[]);
+    linker.insert_function(name("float"), 8, Default::default(), F32, &[]);
+    linker.insert_intrinsic(name("intrinsic"), 9, Intrinsic::Replace(vec![]), &[], &[]);
+    let compile = |import: &str| {
+        compile_with(
+            &linker,
+            &format!(r#"(module (import {import}) (func (export "main")))"#),
+        )
+    };
+    assert!(compile(r#""env" "known" (func (param i32))"#).is_ok());
+    for (import, unknown) in [
+        (r#""env" "other" (func)"#, "env::other"),
+        (r#""other" "known" (func (param i32))"#, "other::known"),
+    ] {
+        match compile(import) {
+            Err(Error::UnknownImport(found)) => assert_eq!(found.to_string(), unknown),
+            other => panic!("expected {import} to be unknown, got {other:?}"),
+        }
+    }
+    for ty in ["", "(param i64)", "(param i32) (result i32)", "(param f32)"] {
+        match compile(&format!(r#""env" "known" (func {ty})"#)) {
+            Err(Error::ImportTypeMismatch(found)) => assert_eq!(found, name("known")),
+            other => panic!("expected the type {ty} to be refused, got {other:?}"),
+        }
+    }
+    for (import, what) in [
+        (
+            r#""env" "float" (func (param f32))"#,
+            "types other than i32 and i64",
+        ),
+        (
+            r#""env" "intrinsic" (func)"#,
+            "imports the linker marks intrinsic",
+        ),
+    ] {
+        match compile(import) {
+            Err(Error::Unsupported(found)) => assert_eq!(found, what),
+            other => panic!("expected {import} to be rejected for {what}, got {other:?}"),
+        }
     }
 }
 
@@ -555,16 +672,16 @@ fn rejects_segments_and_memories_outside_their_bounds() {
 #[test]
 fn rejects_an_operator_outside_the_subset_even_in_dead_code() {
     for (body, name) in [
-        ("f32.const 1 drop", "F32Const"),
-        (
-            "i32.const 0 i32.const 0 i32.const 0 memory.fill",
-            "MemoryFill",
-        ),
         (
             "i32.const 0 i32.const 0 i32.const 0 memory.init $d",
             "MemoryInit",
         ),
         ("data.drop $d", "DataDrop"),
+        ("f32.const 1 drop", "F32Const"),
+        (
+            "i32.const 0 i32.const 0 i32.const 0 memory.fill",
+            "MemoryFill",
+        ),
         ("i32.const 0 table.get drop", "TableGet"),
         ("table.size drop", "TableSize"),
         ("ref.null func drop", "RefNull"),

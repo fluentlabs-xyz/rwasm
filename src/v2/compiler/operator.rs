@@ -1,9 +1,12 @@
 //! The Wasm operators of the subset, with their indices resolved against the module.
 
 use super::{unsupported_operator, value_type, Declarations, Global};
-use crate::v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType};
+use crate::{
+    v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType},
+    TrapCode,
+};
 use alloc::vec::Vec;
-use wasmparser::{BlockType, MemArg, Operator};
+use wasmparser::{BlockType, MemArg, Operator, ValType};
 
 /// The types a block takes from the operand stack and leaves on it.
 #[derive(Debug, Clone, Default)]
@@ -34,7 +37,8 @@ pub(super) enum Op<'a> {
     Drop,
     Select,
     Nop,
-    Unreachable,
+    /// Traps with the code and ends the path.
+    Trap(TrapCode),
     Block(BlockTypes),
     Loop(BlockTypes),
     If(BlockTypes),
@@ -50,6 +54,10 @@ pub(super) enum Op<'a> {
     CallIndirect {
         signature: u16,
     },
+    CallHost {
+        import: u16,
+        signature: u16,
+    },
     Return,
 }
 
@@ -61,11 +69,13 @@ fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes,
             results: alloc::vec![value_type(ty)?],
         }),
         BlockType::FuncType(index) => {
-            let signature = declarations.signature_of_type(index)?;
-            let signature = &declarations.signatures[signature as usize];
+            let ty = &declarations.types[index as usize];
+            let types = |types: &[ValType]| -> Result<Vec<_>, Error> {
+                types.iter().map(|&ty| value_type(ty)).collect()
+            };
             Ok(BlockTypes {
-                params: signature.params().to_vec(),
-                results: signature.results().to_vec(),
+                params: types(ty.params())?,
+                results: types(ty.results())?,
             })
         }
     }
@@ -84,7 +94,7 @@ pub(super) fn classify<'a>(
     let global = |index: u32| declarations.globals[index as usize];
     Ok(match operator {
         O::Nop => Op::Nop,
-        O::Unreachable => Op::Unreachable,
+        O::Unreachable => Op::Trap(TrapCode::UnreachableCodeReached),
         O::Block { blockty } => Op::Block(block_types(blockty, declarations)?),
         O::Loop { blockty } => Op::Loop(block_types(blockty, declarations)?),
         O::If { blockty } => Op::If(block_types(blockty, declarations)?),
@@ -105,11 +115,20 @@ pub(super) fn classify<'a>(
         O::LocalTee { local_index } => Op::LocalTee(local_index),
         O::GlobalGet { global_index } => Op::GlobalGet(global(global_index)),
         O::GlobalSet { global_index } => Op::GlobalSet(global(global_index)),
-        O::Call { function_index } => Op::Call {
-            // the module has at most 65,536 functions
-            func: function_index as u16,
-            signature: declarations.signature_of_function(function_index)?,
-        },
+        O::Call { function_index } => {
+            let signature = declarations.signature_of_function(function_index)?;
+            // the module has at most 65,536 imports and as many functions of its own
+            match declarations.own_function(function_index) {
+                Some(func) => Op::Call {
+                    func: func as u16,
+                    signature,
+                },
+                None => Op::CallHost {
+                    import: function_index as u16,
+                    signature,
+                },
+            }
+        }
         O::CallIndirect { type_index, .. } => Op::CallIndirect {
             signature: declarations.signature_of_type(type_index)?,
         },
