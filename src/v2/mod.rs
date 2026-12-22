@@ -29,7 +29,7 @@ pub use error::{CheckError, DecodeError, Error, FunctionRule};
 pub use executor::{Counts, HostCaller, HostHandler, Instance};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{
-    BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target, UnaryOp,
+    Access, BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target, UnaryOp,
     UnaryOp64, ValueType,
 };
 pub use module::{

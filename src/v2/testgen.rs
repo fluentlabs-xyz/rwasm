@@ -7,8 +7,11 @@
 //! generated before it. Traps (division by zero, overflow, `unreachable`, accesses out of
 //! bounds, bad indirect calls, errors of the host) are part of what is generated.
 
+mod assembly;
 pub mod corpus;
 pub mod host;
+
+pub use assembly::{assemble, Assembly};
 
 use crate::{
     v2::ValueType::{self, I32, I64},

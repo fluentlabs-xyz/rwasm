@@ -26,6 +26,34 @@ impl ValueType {
     }
 }
 
+/// What an instruction does with a register.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Access {
+    Read,
+    /// Written on every way through the instruction that does not trap; the old value is unused.
+    Write,
+    /// Read and then written, or written on some ways only.
+    ReadWrite,
+    /// Left with an unspecified value, which no code reads before the next write.
+    Lost,
+}
+
+impl Access {
+    pub fn reads(self) -> bool {
+        match self {
+            Self::Read | Self::ReadWrite => true,
+            Self::Write | Self::Lost => false,
+        }
+    }
+
+    pub fn writes(self) -> bool {
+        match self {
+            Self::Write | Self::ReadWrite => true,
+            Self::Read | Self::Lost => false,
+        }
+    }
+}
+
 /// Lists every instruction family with its members and hands the list to `$callback`.
 ///
 /// Each member carries its record opcodes, its variant names, the name of its operation in
@@ -625,69 +653,87 @@ impl Instruction {
         )
     }
 
-    /// Every register operand with its type. The `base` of the calls and of `Return` is a
-    /// position in the frame that may equal its size, not a register operand.
-    pub fn operands(&self) -> impl Iterator<Item = (Reg, ValueType)> {
+    /// Every register operand with its type and what the instruction does with it. The `base` of the
+    /// calls and of `Return` is a position in the frame that may equal its size, not a register
+    /// operand: [`crate::v2::Module::accesses`] has the registers from there on too.
+    pub fn operands(&self) -> impl Iterator<Item = (Reg, ValueType, Access)> {
+        use Access::{Read, ReadWrite, Write};
         use ValueType::{I32, I64};
         let rhs = |rhs, ty| match rhs {
-            Rhs::Reg(reg) => Some((reg, ty)),
+            Rhs::Reg(reg) => Some((reg, ty, Read)),
             Rhs::Imm(_) => None,
         };
         let operands = match self.family() {
             Family::Const { dst, .. }
             | Family::MemorySize { dst }
-            | Family::GlobalGet { dst, .. } => [Some((dst, I32)), None, None],
+            | Family::GlobalGet { dst, .. } => [Some((dst, I32, Write)), None, None],
             Family::Move { dst, src } | Family::Unary { dst, src, .. } => {
-                [Some((dst, I32)), Some((src, I32)), None]
+                [Some((dst, I32, Write)), Some((src, I32, Read)), None]
             }
-            Family::Move64 { dst, src } => [Some((dst, I64)), Some((src, I64)), None],
-            Family::Unary64 { op, dst, src } => {
-                [Some((dst, op.result())), Some((src, op.source())), None]
-            }
+            Family::Move64 { dst, src } => [Some((dst, I64, Write)), Some((src, I64, Read)), None],
+            Family::Unary64 { op, dst, src } => [
+                Some((dst, op.result(), Write)),
+                Some((src, op.source(), Read)),
+                None,
+            ],
             Family::Binary {
                 dst,
                 lhs,
                 rhs: right,
                 ..
-            } => [Some((dst, I32)), Some((lhs, I32)), rhs(right, I32)],
+            } => [
+                Some((dst, I32, Write)),
+                Some((lhs, I32, Read)),
+                rhs(right, I32),
+            ],
             Family::Binary64 {
                 op,
                 dst,
                 lhs,
                 rhs: right,
             } => [
-                Some((dst, op.result(I64))),
-                Some((lhs, I64)),
+                Some((dst, op.result(I64), Write)),
+                Some((lhs, I64, Read)),
                 rhs(right, I64),
             ],
-            Family::Select { dst, src, cond } => {
-                [Some((dst, I32)), Some((src, I32)), Some((cond, I32))]
+            Family::Select { dst, src, cond } => [
+                Some((dst, I32, ReadWrite)),
+                Some((src, I32, Read)),
+                Some((cond, I32, Read)),
+            ],
+            Family::Select64 { dst, src, cond } => [
+                Some((dst, I64, ReadWrite)),
+                Some((src, I64, Read)),
+                Some((cond, I32, Read)),
+            ],
+            Family::Load { op, dst, base, .. } => [
+                Some((dst, op.result(), Write)),
+                Some((base, I32, Read)),
+                None,
+            ],
+            Family::Store { op, src, base, .. } => [
+                Some((src, op.source(), Read)),
+                Some((base, I32, Read)),
+                None,
+            ],
+            Family::MemoryGrow { dst, delta } => {
+                [Some((dst, I32, Write)), Some((delta, I32, Read)), None]
             }
-            Family::Select64 { dst, src, cond } => {
-                [Some((dst, I64)), Some((src, I64)), Some((cond, I32))]
-            }
-            Family::Load { op, dst, base, .. } => {
-                [Some((dst, op.result())), Some((base, I32)), None]
-            }
-            Family::Store { op, src, base, .. } => {
-                [Some((src, op.source())), Some((base, I32)), None]
-            }
-            Family::MemoryGrow { dst, delta } => [Some((dst, I32)), Some((delta, I32)), None],
             Family::MemoryCopy { dst, src, len } => {
-                [Some((dst, I32)), Some((src, I32)), Some((len, I32))]
+                [dst, src, len].map(|reg| Some((reg, I32, Read)))
             }
             Family::MemoryFill { dst, value, len } => {
-                [Some((dst, I32)), Some((value, I32)), Some((len, I32))]
+                [dst, value, len].map(|reg| Some((reg, I32, Read)))
             }
-            Family::GlobalSet { src, .. } => [Some((src, I32)), None, None],
+            Family::GlobalSet { src, .. } => [Some((src, I32, Read)), None, None],
             Family::BrEqz { cond, .. } | Family::BrNez { cond, .. } => {
-                [Some((cond, I32)), None, None]
+                [Some((cond, I32, Read)), None, None]
             }
             Family::BrCmp {
                 lhs, rhs: right, ..
-            } => [Some((lhs, I32)), rhs(right, I32), None],
+            } => [Some((lhs, I32, Read)), rhs(right, I32), None],
             Family::BrTable { index, .. } | Family::CallIndirect { index, .. } => {
-                [Some((index, I32)), None, None]
+                [Some((index, I32, Read)), None, None]
             }
             Family::Offset { .. }
             | Family::Br { .. }
