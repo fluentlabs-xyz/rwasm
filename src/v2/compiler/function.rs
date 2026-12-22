@@ -97,13 +97,15 @@ pub(super) struct FunctionTranslator<'a> {
     stack: Vec<Entry>,
     max_height: usize,
     code: Vec<Instruction>,
+    /// The instructions the module's limit leaves this function.
+    code_left: usize,
     frames: Vec<Frame>,
     mark: Option<Mark>,
     reachable: bool,
 }
 
 impl<'a> FunctionTranslator<'a> {
-    pub(super) fn new(declarations: &'a Declarations, signature: u16) -> Self {
+    pub(super) fn new(declarations: &'a Declarations, signature: u16, code_left: usize) -> Self {
         Self {
             declarations,
             signature,
@@ -112,6 +114,7 @@ impl<'a> FunctionTranslator<'a> {
             stack: Vec::new(),
             max_height: 0,
             code: Vec::new(),
+            code_left,
             frames: Vec::new(),
             mark: None,
             reachable: true,
@@ -326,6 +329,10 @@ impl<'a> FunctionTranslator<'a> {
             return Err(Error::FunctionTooLarge {
                 instructions: self.code.len() + 1,
             });
+        }
+        // Checked before each push: a few bytes of Wasm can carry a thousand values over a branch.
+        if self.code.len() >= self.code_left {
+            return Err(Error::ModuleTooLarge);
         }
         self.code.push(instruction);
         self.mark = None;

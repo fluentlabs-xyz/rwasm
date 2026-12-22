@@ -6,13 +6,20 @@ use crate::{
         CheckError, DecodeError,
         Instruction::{self, *},
     },
-    RwasmModule, TrapCode,
+    RwasmModule, TrapCode, N_DEFAULT_MAX_CODE_LEN,
 };
 use alloc::vec;
 
 fn compile(wat: &str) -> Module {
     let wasm = wat::parse_str(wat).unwrap();
-    Module::compile(&wasm, "main", 1024, &host::import_linker()).unwrap()
+    Module::compile(
+        &wasm,
+        "main",
+        1024,
+        N_DEFAULT_MAX_CODE_LEN,
+        &host::import_linker(),
+    )
+    .unwrap()
 }
 
 fn small() -> Module {

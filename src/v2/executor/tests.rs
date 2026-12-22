@@ -9,7 +9,7 @@ use crate::{
         Function, ValueType,
     },
     CompilationConfig, ImportLinker, StoreTr, StrategyDefinition, StrategyExecutor, Value,
-    N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
+    N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::{
     borrow::ToOwned,
@@ -103,7 +103,13 @@ fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32
 /// Runs `wasm` on every input in turn, on one instance of v1 and one of v2 that keep their
 /// memory, globals and log of host calls between runs, and describes each disagreement.
 fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
-    let module = match Module::compile(wasm, "main", page_limit, &host::import_linker()) {
+    let module = match Module::compile(
+        wasm,
+        "main",
+        page_limit,
+        N_DEFAULT_MAX_CODE_LEN,
+        &host::import_linker(),
+    ) {
         Ok(module) => module,
         Err(err) => return vec![format!("v2 does not compile it: {err}")],
     };
@@ -289,6 +295,7 @@ fn compile(wasm: &[u8]) -> Module {
         wasm,
         "main",
         N_DEFAULT_MAX_MEMORY_PAGES,
+        N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
     )
     .unwrap()
@@ -358,7 +365,14 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
             Vec::<String>::new(),
             "(memory {memory}) under {page_limit}"
         );
-        let module = Module::compile(&wasm, "main", page_limit, &ImportLinker::default()).unwrap();
+        let module = Module::compile(
+            &wasm,
+            "main",
+            page_limit,
+            N_DEFAULT_MAX_CODE_LEN,
+            &ImportLinker::default(),
+        )
+        .unwrap();
         let mut instance = Instance::new(&module);
         let grown = inputs.map(|input| run_v2(&mut instance, &input));
         assert_eq!(grown.last(), Some(&Ok(vec![pages])));
@@ -375,7 +389,14 @@ fn no_limit_lets_a_memory_pass_v1s_cap() {
     let above = N_MAX_ALLOWED_MEMORY_PAGES + 1;
     let inputs = [vec![above as i32], vec![1]];
     assert_eq!(differences(&wasm, &inputs, above), Vec::<String>::new());
-    let module = Module::compile(&wasm, "main", above, &ImportLinker::default()).unwrap();
+    let module = Module::compile(
+        &wasm,
+        "main",
+        above,
+        N_DEFAULT_MAX_CODE_LEN,
+        &ImportLinker::default(),
+    )
+    .unwrap();
     assert_eq!(module.memory().page_limit, N_MAX_ALLOWED_MEMORY_PAGES);
 }
 

@@ -10,7 +10,8 @@ use crate::{
         Instruction::{self, *},
         Module, ValueType,
     },
-    ImportLinker, ImportName, TrapCode, ValType, N_DEFAULT_MAX_MEMORY_PAGES,
+    ImportLinker, ImportName, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN,
+    N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
@@ -22,6 +23,7 @@ fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error
         &wat::parse_str(wat).unwrap(),
         "main",
         N_DEFAULT_MAX_MEMORY_PAGES,
+        N_DEFAULT_MAX_CODE_LEN,
         import_linker,
     )
 }
@@ -747,6 +749,47 @@ fn rejects_invalid_wasm() {
         compile(r#"(module (func (export "main") (result i32)))"#),
         Err(Error::Wasm(_))
     ));
+}
+
+#[test]
+fn bounds_the_instructions_of_all_functions_together() {
+    let wasm = wat::parse_str(
+        r#"(module (func $add (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))
+            (func (export "main") (result i32) (call $add (i32.const 1))))"#,
+    )
+    .unwrap();
+    let compile = |code_limit| {
+        Module::compile(
+            &wasm,
+            "main",
+            N_DEFAULT_MAX_MEMORY_PAGES,
+            code_limit,
+            &ImportLinker::default(),
+        )
+    };
+    let module = compile(N_DEFAULT_MAX_CODE_LEN).unwrap();
+    let needed: usize = module.functions().iter().map(|f| f.code().len()).sum();
+    assert!(compile(needed as u32).is_ok());
+    assert!(matches!(
+        compile(needed as u32 - 1),
+        Err(Error::ModuleTooLarge)
+    ));
+}
+
+#[test]
+fn stops_at_the_limit_where_branches_carry_many_values() {
+    // Each `br_if` is four bytes of Wasm and moves the 1000 values above the constant.
+    let results = "i32 ".repeat(1000);
+    let function = format!(
+        "(func (result {results}) (block (result {results}) i32.const 0 call $many {} br 0))",
+        "i32.const 0 br_if 0 ".repeat(60)
+    );
+    let wat = format!(
+        r#"(module (func $many (result {results}) {}) {} (func (export "main")))"#,
+        "i32.const 1 ".repeat(1000),
+        function.repeat(40)
+    );
+    assert!(matches!(compile(&wat), Err(Error::ModuleTooLarge)));
 }
 
 #[test]

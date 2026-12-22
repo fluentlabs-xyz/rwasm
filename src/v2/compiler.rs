@@ -25,12 +25,13 @@ use wasmparser::{
 const MAX_INDICES: usize = 1 << 16;
 
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
-/// translates every function; the entry is the function exported as `entry`, and `import_linker`
-/// resolves the imported ones.
+/// translates every function into at most `code_limit` instructions in all; the entry is the
+/// function exported as `entry`, and `import_linker` resolves the imported ones.
 pub(crate) fn compile(
     wasm: &[u8],
     entry: &str,
     page_limit: u32,
+    code_limit: u32,
     import_linker: &ImportLinker,
 ) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
@@ -41,6 +42,7 @@ pub(crate) fn compile(
     let mut allocations = FuncValidatorAllocations::default();
     let mut declarations = Declarations::default();
     let mut parts = Parts::default();
+    let mut code_left = code_limit as usize;
     for payload in parser.parse_all(wasm) {
         let payload = payload?;
         let valid = validator.payload(&payload)?;
@@ -81,8 +83,9 @@ pub(crate) fn compile(
         if let ValidPayload::Func(to_validate, body) = valid {
             let mut validator = to_validate.into_validator(allocations);
             let signature = declarations.signature_of_function(validator.index())?;
-            let function = FunctionTranslator::new(&declarations, signature)
+            let function = FunctionTranslator::new(&declarations, signature, code_left)
                 .translate(&mut validator, &body)?;
+            code_left -= function.code.len();
             parts.functions.push(function);
             allocations = validator.into_allocations();
         }

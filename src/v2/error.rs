@@ -21,6 +21,8 @@ pub enum Error {
     MissingEntry,
     /// A function needs more instructions than a `u16` target reaches.
     FunctionTooLarge { instructions: usize },
+    /// The functions together need more instructions than the caller's limit.
+    ModuleTooLarge,
     /// A function needs more registers than a `u16` register operand names.
     TooManyRegisters { registers: usize },
     /// An active element segment reaches outside the table.
@@ -206,6 +208,7 @@ impl fmt::Display for Error {
             Self::FunctionTooLarge { instructions } => {
                 write!(f, "function needs {instructions} instructions, above 65536")
             }
+            Self::ModuleTooLarge => write!(f, "module needs more instructions than its limit"),
             Self::TooManyRegisters { registers } => {
                 write!(f, "function needs {registers} registers, above 65535")
             }

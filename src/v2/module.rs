@@ -226,6 +226,10 @@ impl Module {
     /// bound. `import_linker` gives each function the module imports the id the host's handler is
     /// called with, and its type, as it does for v1; a module without imports takes an empty one.
     ///
+    /// Its functions hold at most `code_limit` instructions together. Compilation stops at the
+    /// limit, so a module that expands far beyond its size costs no more than the limit does; v1's
+    /// default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
+    ///
     /// # Errors
     ///
     /// [`Error::Wasm`] for an invalid binary; [`Error::Unsupported`] or
@@ -233,7 +237,7 @@ impl Module {
     /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
     /// with another type; [`Error::MissingEntry`] if no function is exported as `entry`;
     /// [`Error::FunctionTooLarge`] or [`Error::TooManyRegisters`] for a function past the
-    /// instruction or register bound;
+    /// instruction or register bound; [`Error::ModuleTooLarge`] for a module past `code_limit`;
     /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
     /// [`Error::Check`] for a memory that starts above its page limit or a data segment outside
     /// it.
@@ -241,9 +245,10 @@ impl Module {
         wasm: &[u8],
         entry: &str,
         page_limit: u32,
+        code_limit: u32,
         import_linker: &ImportLinker,
     ) -> Result<Self, Error> {
-        crate::v2::compiler::compile(wasm, entry, page_limit, import_linker)
+        crate::v2::compiler::compile(wasm, entry, page_limit, code_limit, import_linker)
     }
 
     /// The index of the function [`crate::v2::Instance`] runs.
