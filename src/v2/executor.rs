@@ -76,7 +76,7 @@ impl Observer for Counts {
     }
 }
 
-/// The low word of a pair is in its first register on every host.
+/// The low word of a pair is in its first register: on a little-endian host the pair is one `u64`.
 ///
 /// # Safety
 ///
@@ -84,12 +84,7 @@ impl Observer for Counts {
 #[inline(always)]
 unsafe fn read_pair(pair: *const u32) -> u64 {
     // SAFETY: the caller vouches for both registers.
-    let value = unsafe { pair.cast::<u64>().read_unaligned() };
-    if cfg!(target_endian = "big") {
-        value.rotate_left(32)
-    } else {
-        value
-    }
+    unsafe { pair.cast::<u64>().read_unaligned() }
 }
 
 /// # Safety
@@ -97,11 +92,6 @@ unsafe fn read_pair(pair: *const u32) -> u64 {
 /// `pair` points at two writable registers.
 #[inline(always)]
 unsafe fn write_pair(pair: *mut u32, value: u64) {
-    let value = if cfg!(target_endian = "big") {
-        value.rotate_left(32)
-    } else {
-        value
-    };
     // SAFETY: the caller vouches for both registers.
     unsafe { pair.cast::<u64>().write_unaligned(value) }
 }

@@ -11,6 +11,7 @@ mod isa;
 mod module;
 mod strategy;
 mod types;
+#[cfg(target_endian = "little")]
 pub mod v2;
 mod vm;
 #[cfg(feature = "wasmtime")]

@@ -7,6 +7,9 @@
 //! frame-relative register code, which an [`Instance`] runs. Float values are moved as bits, and
 //! every other float operator traps, as on v1 without its `fpu` feature; signatures and globals
 //! have no floats. The binary form carries v1's magic with version byte `0x02`.
+//!
+//! Little-endian hosts only: the low half of an i64 is its first register, so a pair is read and
+//! written as one `u64`. The crate leaves this module out on a big-endian host.
 
 mod compiler;
 mod error;
