@@ -10,7 +10,8 @@ use wasmparser::{FuncType, ValType};
 
 // The index tables keep each key's hash beside it: an insert hashes its name once, and growing a
 // table re-buckets stored hashes instead of hashing every name again. Under rWasm each 64-bit step
-// of the hash is a multi-instruction snippet, so hashing dominated building the linker.
+// of the hash is a multi-instruction snippet. Equal hashes never stand for equal keys: a guest's
+// hash seeds are known, so a name with the hash of another can be computed.
 #[derive(Debug, Default, Clone)]
 pub struct ImportLinker {
     entities: Vec<ImportLinkerEntity>,
@@ -238,46 +239,8 @@ impl ImportLinker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hashbrown::HashMap;
 
-    /// The linker as it was built on `HashMap`s, kept as the oracle for the table-based one.
-    #[derive(Default)]
-    struct MapLinker {
-        entities: Vec<ImportLinkerEntity>,
-        name_to_entity: HashMap<ImportName, usize>,
-        idx_to_entity: HashMap<u32, usize>,
-    }
-
-    impl MapLinker {
-        fn insert_entity(&mut self, import_name: ImportName, entity: ImportLinkerEntity) {
-            let sys_func_idx = entity.sys_func_idx;
-            if self.name_to_entity.contains_key(&import_name) {
-                panic!("import linker name collision: {}", import_name)
-            } else if self.idx_to_entity.contains_key(&sys_func_idx) {
-                panic!("import linker `sys_func_idx` collision: {}", import_name)
-            }
-            let index = self.entities.len();
-            self.entities.push(entity);
-            self.name_to_entity.insert(import_name, index);
-            self.idx_to_entity.insert(sys_func_idx, index);
-        }
-
-        fn resolve_by_import_name(&self, import_name: &ImportName) -> Option<&ImportLinkerEntity> {
-            self.entities.get(*self.name_to_entity.get(import_name)?)
-        }
-
-        fn resolve_by_func_idx(&self, sys_func_idx: u32) -> Option<&ImportLinkerEntity> {
-            self.entities.get(*self.idx_to_entity.get(&sys_func_idx)?)
-        }
-
-        fn find_symbols(&self) -> Vec<ImportName> {
-            let mut symbols: Vec<ImportName> = self.name_to_entity.keys().cloned().collect();
-            symbols.sort();
-            symbols
-        }
-    }
-
-    // The `fluentbase_v1preview` import names: the linker every Fluent system runtime links against.
+    // The names of `fluentbase_v1preview`; indexes, types and fuel are made up.
     const FIELDS: [&str; 48] = [
         "_exit",
         "_state",
@@ -360,73 +323,128 @@ mod tests {
             .expect("insert_entity panics with a formatted message")
     }
 
-    #[test]
-    fn table_linker_resolves_exactly_like_the_map_linker() {
+    fn filled() -> ImportLinker {
         let mut linker = ImportLinker::default();
-        let mut oracle = MapLinker::default();
         for (name, entity) in entries() {
-            linker.insert_entity(name.clone(), entity.clone());
-            oracle.insert_entity(name, entity);
+            linker.insert_entity(name, entity);
         }
-        let mut probes: Vec<ImportName> = entries().into_iter().map(|(name, _)| name).collect();
-        probes.push(ImportName::new("fluentbase_v1preview", "_absent"));
-        probes.push(ImportName::new("fluentbase_v1previe", "_exit"));
-        probes.push(ImportName::new("fluentbase_v1preview_exit", ""));
-        for name in &probes {
-            assert_eq!(
-                format!("{:?}", linker.resolve_by_import_name(name)),
-                format!("{:?}", oracle.resolve_by_import_name(name)),
-                "{name}"
-            );
-        }
-        for sys_func_idx in 0..0x700 {
-            assert_eq!(
-                format!("{:?}", linker.resolve_by_func_idx(sys_func_idx)),
-                format!("{:?}", oracle.resolve_by_func_idx(sys_func_idx)),
-                "{sys_func_idx:#x}"
-            );
-        }
-        assert_eq!(linker.find_symbols(), oracle.find_symbols());
-        let mut listed: Vec<String> = linker
-            .iter()
-            .map(|(name, entity)| format!("{name} {entity:?}"))
-            .collect();
-        let mut expected: Vec<String> = oracle
-            .name_to_entity
-            .iter()
-            .map(|(name, &index)| format!("{name} {:?}", oracle.entities[index]))
-            .collect();
-        listed.sort();
-        expected.sort();
-        assert_eq!(listed, expected);
+        linker
+    }
+
+    fn shown(entity: Option<&ImportLinkerEntity>) -> String {
+        format!("{entity:?}")
     }
 
     #[test]
-    fn table_linker_rejects_the_collisions_the_map_linker_rejects() {
-        let mut entries = entries();
-        let (first_name, first) = entries[0].clone();
-        let (_, mut same_idx) = entries.pop().expect("the list is not empty");
-        same_idx.sys_func_idx = first.sys_func_idx;
-        let fresh_name = ImportName::new("fluentbase_v1preview", "_fresh");
-        let filled = |entries: &Vec<(ImportName, ImportLinkerEntity)>| {
-            let mut linker = ImportLinker::default();
-            let mut oracle = MapLinker::default();
-            for (name, entity) in entries.iter().cloned() {
-                linker.insert_entity(name.clone(), entity.clone());
-                oracle.insert_entity(name, entity);
-            }
-            (linker, oracle)
-        };
-        for (name, entity) in [(first_name, first.clone()), (fresh_name, same_idx)] {
-            let (mut linker, mut oracle) = filled(&entries);
-            let (n, e) = (name.clone(), entity.clone());
-            let ours = panic_message(std::panic::AssertUnwindSafe(move || {
-                linker.insert_entity(n, e)
-            }));
-            let theirs = panic_message(std::panic::AssertUnwindSafe(move || {
-                oracle.insert_entity(name, entity)
-            }));
-            assert_eq!(ours, theirs);
+    fn every_entry_is_found_by_its_name_and_index_and_nothing_else_is() {
+        let linker = filled();
+        let entries = entries();
+        for (name, entity) in &entries {
+            assert_eq!(
+                shown(linker.resolve_by_import_name(name)),
+                shown(Some(entity)),
+                "{name}"
+            );
         }
+        for (module, field) in [
+            ("fluentbase_v1preview", "_absent"),
+            ("fluentbase_v1previe", "_exit"),
+            ("fluentbase_v1preview_exit", ""),
+        ] {
+            let name = ImportName::new(module, field);
+            assert!(linker.resolve_by_import_name(&name).is_none(), "{name}");
+        }
+        for sys_func_idx in 0..0x700 {
+            let expected = entries
+                .iter()
+                .find(|(_, entity)| entity.sys_func_idx == sys_func_idx);
+            assert_eq!(
+                shown(linker.resolve_by_func_idx(sys_func_idx)),
+                shown(expected.map(|(_, entity)| entity)),
+                "{sys_func_idx:#x}"
+            );
+        }
+        let mut names: Vec<ImportName> = entries.iter().map(|(name, _)| name.clone()).collect();
+        names.sort();
+        assert_eq!(linker.find_symbols(), names);
+        let sorted = |list: Vec<(ImportName, ImportLinkerEntity)>| {
+            let mut list: Vec<String> = list.iter().map(|entry| format!("{entry:?}")).collect();
+            list.sort();
+            list
+        };
+        assert_eq!(sorted(linker.iter().collect()), sorted(entries));
+    }
+
+    #[test]
+    fn a_name_or_index_already_taken_is_refused() {
+        let (taken_name, first) = entries().remove(0);
+        let fresh = ImportLinkerEntity {
+            sys_func_idx: 0x700,
+            ..first.clone()
+        };
+        let fresh_name = ImportName::new("fluentbase_v1preview", "_fresh");
+        for (name, entity, message) in [
+            (
+                taken_name.clone(),
+                fresh,
+                "import linker name collision: fluentbase_v1preview::_exit",
+            ),
+            (
+                fresh_name,
+                first.clone(),
+                "import linker `sys_func_idx` collision: fluentbase_v1preview::_fresh",
+            ),
+            (
+                taken_name,
+                first,
+                "import linker name collision: fluentbase_v1preview::_exit",
+            ),
+        ] {
+            let mut linker = filled();
+            let insert = std::panic::AssertUnwindSafe(move || linker.insert_entity(name, entity));
+            assert_eq!(panic_message(insert), message);
+        }
+    }
+
+    #[test]
+    fn a_key_with_the_hash_of_another_is_not_taken_for_it() {
+        let (name, entity) = entries().remove(0);
+        let mut linker = ImportLinker::default();
+        linker.entities.push(entity.clone());
+        let hash = linker.hasher.hash_one(&name);
+        let impostor = ImportName::new("fluentbase_v1preview", "_impostor");
+        let slot = NameSlot {
+            hash,
+            name: impostor,
+            entity: 0,
+        };
+        linker
+            .name_to_entity
+            .insert_unique(hash, slot, |slot| slot.hash);
+        let hash = linker.hasher.hash_one(entity.sys_func_idx);
+        let slot = IdxSlot {
+            hash,
+            sys_func_idx: entity.sys_func_idx + 1,
+            entity: 0,
+        };
+        linker
+            .idx_to_entity
+            .insert_unique(hash, slot, |slot| slot.hash);
+
+        assert!(linker.resolve_by_import_name(&name).is_none());
+        assert!(linker.resolve_by_func_idx(entity.sys_func_idx).is_none());
+        let own = ImportLinkerEntity {
+            syscall_fuel_param: SyscallFuelParams::Const(99),
+            ..entity
+        };
+        linker.insert_entity(name.clone(), own.clone());
+        assert_eq!(
+            shown(linker.resolve_by_import_name(&name)),
+            shown(Some(&own))
+        );
+        assert_eq!(
+            shown(linker.resolve_by_func_idx(own.sys_func_idx)),
+            shown(Some(&own))
+        );
     }
 }
