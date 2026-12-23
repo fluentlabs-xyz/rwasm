@@ -4,13 +4,14 @@ mod tests;
 
 use crate::{
     v2::{
-        CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction, Metering,
-        ValueType, MAX_CHARGE,
+        Access, CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction,
+        Metering, Reg, ValueType, MAX_CHARGE,
     },
     ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
+use core::ops::Range;
 
 /// The most instructions a function holds: a `u16` target reaches every one of them.
 pub const MAX_INSTRUCTIONS: usize = 1 << 16;
@@ -319,6 +320,63 @@ impl Module {
     pub fn table(&self) -> &[Option<u32>] {
         &self.table
     }
+
+    /// What `instruction`, one of this module's, does to the registers of its function: its
+    /// operands, for a call the params, the results and the registers it leaves unspecified, for a
+    /// `Return` what it yields. It neither reads nor changes any other register. One in two ranges
+    /// is read before it is written or lost.
+    pub fn accesses(&self, instruction: Instruction) -> impl Iterator<Item = (Range<Reg>, Access)> {
+        let call = |signature: u16, base: Reg| {
+            let signature = &self.signatures[signature as usize];
+            // The module check bounds the window by the frame.
+            let params_end = base + signature.param_words() as Reg;
+            let results_end = base + signature.result_words() as Reg;
+            [
+                Some((base..params_end, Access::Read)),
+                Some((base..results_end, Access::Write)),
+                Some((results_end..Reg::MAX, Access::Lost)),
+            ]
+        };
+        let window = match instruction.family() {
+            Family::Call { func, base } => call(self.functions[func as usize].signature, base),
+            Family::CallIndirect { sig, base, .. } => call(sig, base),
+            Family::CallHost { import, base } => {
+                call(self.imports[import as usize].signature, base)
+            }
+            Family::Return { base, count } => {
+                [Some((base..base + count, Access::Read)), None, None]
+            }
+            Family::Const { .. }
+            | Family::Move { .. }
+            | Family::Move64 { .. }
+            | Family::Unary { .. }
+            | Family::Unary64 { .. }
+            | Family::Binary { .. }
+            | Family::Binary64 { .. }
+            | Family::Select { .. }
+            | Family::Select64 { .. }
+            | Family::Load { .. }
+            | Family::Store { .. }
+            | Family::Offset { .. }
+            | Family::MemorySize { .. }
+            | Family::MemoryGrow { .. }
+            | Family::MemoryCopy { .. }
+            | Family::MemoryFill { .. }
+            | Family::GlobalGet { .. }
+            | Family::GlobalSet { .. }
+            | Family::Br { .. }
+            | Family::BrEqz { .. }
+            | Family::BrNez { .. }
+            | Family::BrCmp { .. }
+            | Family::BrTable { .. }
+            | Family::Fuel { .. }
+            | Family::Trap { .. } => [None, None, None],
+        };
+        instruction
+            .operands()
+            .map(|(reg, ty, access)| (reg..reg + ty.words() as Reg, access))
+            .chain(window.into_iter().flatten())
+    }
 }
 
 fn check_memory(memory: &Memory) -> Result<(), CheckError> {
@@ -430,7 +488,7 @@ impl Context<'_> {
         } = function;
         let instruction = code[pc];
         let in_frame = |base: u16, words: usize| base as usize + words <= *registers as usize;
-        for (reg, ty) in instruction.operands() {
+        for (reg, ty, _) in instruction.operands() {
             if !in_frame(reg, ty.words()) {
                 return Err(FunctionRule::RegisterOutOfRange { pc, reg });
             }
