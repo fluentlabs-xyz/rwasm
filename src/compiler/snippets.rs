@@ -1,6 +1,5 @@
 use crate::InstructionSet;
-use alloc::vec::Vec;
-use wasmparser::{FuncType, ValType};
+use wasmparser::ValType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Snippet {
@@ -220,31 +219,15 @@ impl Snippet {
         self.definition().max_stack_height
     }
 
-    pub fn orig_func_type(&self) -> FuncType {
-        let params = self.definition().orig_params.to_vec();
-        let result = self.definition().orig_results.to_vec();
-        FuncType::new(params, result)
+    /// The operator's Wasm parameter types.
+    pub fn orig_params(&self) -> &'static [ValType] {
+        self.definition().orig_params
     }
 
-    pub fn func_type(&self) -> FuncType {
-        let params = expand_i64_to_i32(self.definition().orig_params);
-        let result = expand_i64_to_i32(self.definition().orig_results);
-        FuncType::new(params, result)
+    /// The operator's Wasm result types.
+    pub fn orig_results(&self) -> &'static [ValType] {
+        self.definition().orig_results
     }
-}
-
-fn expand_i64_to_i32(params: &[ValType]) -> Vec<ValType> {
-    let mut expanded = Vec::new();
-    for &t in params {
-        match t {
-            ValType::I64 | ValType::F64 => {
-                expanded.push(ValType::I32);
-                expanded.push(ValType::I32);
-            }
-            _ => expanded.push(t),
-        }
-    }
-    expanded
 }
 
 #[derive(Debug, Clone)]

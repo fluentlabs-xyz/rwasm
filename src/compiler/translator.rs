@@ -2934,12 +2934,11 @@ impl InstructionTranslator {
     fn translate_inline_snippet(&mut self, snippet: Snippet) -> Result<(), CompilationError> {
         self.translate_if_reachable(|builder| {
             builder.bump_fuel_consumption(|| FuelCosts::BASE)?;
-            let func_type = snippet.orig_func_type();
-            for param in func_type.params().iter().rev() {
+            for param in snippet.orig_params().iter().rev() {
                 let popped_type = builder.alloc.stack_types.pop().unwrap();
                 debug_assert_eq!(*param, popped_type);
             }
-            for result in func_type.results() {
+            for result in snippet.orig_results() {
                 builder.alloc.stack_types.push(*result);
             }
             // the inline body needs scratch space on top of its operands
@@ -2947,10 +2946,10 @@ impl InstructionTranslator {
             if max_stack_height > 0 {
                 builder.stack_height.push_n(max_stack_height);
             }
-            for param in func_type.params() {
+            for param in snippet.orig_params() {
                 builder.stack_height.pop_type(*param);
             }
-            for result in func_type.results() {
+            for result in snippet.orig_results() {
                 builder.stack_height.push_type(*result);
             }
             if max_stack_height > 0 {
@@ -2968,18 +2967,16 @@ impl InstructionTranslator {
 
         self.translate_if_reachable(|builder| {
             builder.bump_fuel_consumption(|| FuelCosts::BASE)?;
-            builder
-                .stack_height
-                .pop_n(snippet.func_type().params().len() as u32);
-            builder
-                .stack_height
-                .push_n(snippet.func_type().results().len() as u32);
-            for func_type in snippet.orig_func_type().params().iter().rev() {
+            // This runs for every 64-bit operator of a contract, and the prover pays for each
+            // instruction of the compiler: read the constant tables, allocate nothing.
+            for param in snippet.orig_params().iter().rev() {
                 let popped_type = builder.alloc.stack_types.pop().unwrap();
-                assert_eq!(*func_type, popped_type)
+                assert_eq!(*param, popped_type);
+                builder.stack_height.pop_type(*param);
             }
-            for result in snippet.orig_func_type().results() {
+            for result in snippet.orig_results() {
                 builder.alloc.stack_types.push(*result);
+                builder.stack_height.push_type(*result);
             }
             let loc = builder.alloc.instruction_set.loc();
             builder
