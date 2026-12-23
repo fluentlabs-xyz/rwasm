@@ -8,6 +8,10 @@ use bitvec::{order::Lsb0, vec::BitVec};
 use core::mem::{replace, take};
 use hashbrown::HashMap;
 
+/// Global words a contract usually has: the stack pointer and the two marks of its data and heap
+/// that `rustc` exports, each an `i32`.
+const N_USUAL_GLOBAL_WORDS: usize = 3;
+
 /// Host-side store that holds memory, tables, globals, and host context for a rwasm instance.
 /// It also tracks fuel for metering and provides access to imported functions and syscalls.
 /// The store is passed to host callbacks and persists across invocations of the same module.
@@ -237,6 +241,15 @@ impl<T: 'static> RwasmStore<T> {
             elem_segments: take(&mut self.empty_elem_segments),
             last_signature: self.last_signature.take(),
         });
+        // Dangerous to remove: no test fails without it, only the instruction count of a proven
+        // block shows it. This is the second caller of the map's growth code; the first is
+        // `global.set` in the interpreter's loop. When the VM is compiled to Wasm to be proven,
+        // `wasm-opt` inlines every function that has one caller, whatever its size and in spite
+        // of `#[inline(never)]`. The growth code, which has loops of its own, then sits in the
+        // interpreter's loop and takes registers from its busiest values: up to 2 % more
+        // instructions for a block full of contract calls. `HashMap::with_capacity` is no
+        // substitute, it allocates through other code.
+        self.global_variables.reserve(N_USUAL_GLOBAL_WORDS);
         Ok(())
     }
 

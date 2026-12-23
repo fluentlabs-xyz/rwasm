@@ -185,6 +185,77 @@ fn rollback_restores_all_instance_state_after_traps_and_cancellation() {
     }
 }
 
+/// The first eight global words of the store's instance, `None` for one that was never set.
+fn global_words<T>(store: &RwasmStore<T>) -> [Option<u32>; 8] {
+    std::array::from_fn(|word| {
+        let word = word as u32;
+        store
+            .has_global_word(word)
+            .then(|| store.global_word_bits(word))
+    })
+}
+
+/// A replacement starts with no global word set, holds only its own while it is parked, and its
+/// cancellation brings back the old instance's words as they last were.
+#[test]
+fn global_words_belong_to_one_instance() {
+    let linker = linker();
+    let old = r#"(module (global $g (mut i32) (i32.const 7)) (global i64 (i64.const 0x100000002))
+        (func (export "main") (global.set $g (i32.const 17))))"#;
+    let replacement = r#"(module (import "env" "stop" (func $stop))
+        (global (mut i32) (i32.const 99)) (global (mut i32) (i32.const 98))
+        (global (mut i32) (i32.const 97)) (global (mut i32) (i32.const 96))
+        (start $stop) (func (export "main")))"#;
+    let mut store = RwasmStore::new(
+        linker.clone(),
+        VecDeque::from([Err(TrapCode::InterruptionCalled)]),
+        stop,
+        Some(10000),
+        None,
+    );
+    let engine = ExecutionEngine::new();
+    let instance = linker
+        .instantiate(&mut store, engine, compile(&linker, old))
+        .unwrap();
+    instance.execute(&mut store, &[], &mut []).unwrap();
+    let old_words = [Some(17), None, Some(1), Some(2), None, None, None, None];
+    assert_eq!(global_words(&store), old_words);
+
+    let parked = linker.instantiate(&mut store, engine, compile(&linker, replacement));
+    assert_eq!(parked.err(), Some(TrapCode::InterruptionCalled));
+    assert_eq!(
+        global_words(&store),
+        [
+            Some(99),
+            None,
+            Some(98),
+            None,
+            Some(97),
+            None,
+            Some(96),
+            None
+        ]
+    );
+
+    store.reset(false);
+    assert_eq!(global_words(&store), old_words);
+}
+
+/// Code may read a global word that nothing has set: it is zero, and reading does not set it.
+#[test]
+fn an_unset_global_word_reads_zero() {
+    let code = instruction_set! { I32Const(5) GlobalSet(2) GlobalGet(1) GlobalGet(u32::MAX) GlobalGet(2) Return };
+    let mut store = RwasmStore::<()>::default();
+    let module = RwasmModuleBuilder::new(code).build();
+    let instance = RwasmInstance::new(&mut store, ExecutionEngine::new(), module).unwrap();
+    let mut results = [Value::I32(-1), Value::I32(-1), Value::I32(-1)];
+    instance.execute(&mut store, &[], &mut results).unwrap();
+    assert_eq!(results, [Value::I32(0), Value::I32(0), Value::I32(5)]);
+    let only_the_set_one = [None, None, Some(5), None, None, None, None, None];
+    assert_eq!(global_words(&store), only_the_set_one);
+    assert!(!store.has_global_word(u32::MAX));
+}
+
 /// Once resumed initialization succeeds, reset must not resurrect the previous instance.
 #[test]
 fn successful_resumed_initialization_commits_the_replacement() {

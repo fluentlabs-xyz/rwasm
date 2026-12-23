@@ -58,6 +58,8 @@ impl<'a, T> RwasmExecutor<'a, T> {
     #[inline(always)]
     pub(crate) fn visit_global_set(&mut self, global_idx: GlobalIdx) {
         let new_value = self.sp.pop();
+        // The map's growth stays out of this loop only while it has another caller:
+        // see `RwasmStore::begin_instantiation`.
         self.store.global_variables.insert(global_idx, new_value);
         self.ip.add(1);
     }
