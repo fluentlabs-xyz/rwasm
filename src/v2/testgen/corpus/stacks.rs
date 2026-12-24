@@ -5,7 +5,7 @@ use super::Case;
 use crate::v2::testgen::host::module;
 use alloc::{format, string::String, vec, vec::Vec};
 
-fn locals(count: usize) -> String {
+pub(super) fn locals(count: usize) -> String {
     " i32".repeat(count)
 }
 
@@ -37,7 +37,13 @@ pub fn at_the_end(op: &str) -> String {
 pub const NEAR_THE_END: [i32; 12] = [23, 18, 25, 14, 15, 16, 17, 19, 20, 21, 22, 24];
 
 /// `main(m, k)` with `op` as [`at_the_end`] has it: three programs, for every slot.
-fn ends(name: &str, helpers: &str, op: &str, ks: &[i32], module: fn(&str) -> String) -> Vec<Case> {
+pub(super) fn ends(
+    name: &str,
+    helpers: &str,
+    op: &str,
+    ks: &[i32],
+    module: fn(&str) -> String,
+) -> Vec<Case> {
     (0..3)
         .map(|shift| Case {
             name: format!("{name}, {shift} slots further up"),
@@ -58,7 +64,7 @@ fn ends(name: &str, helpers: &str, op: &str, ks: &[i32], module: fn(&str) -> Str
 
 /// `main(n, k)` with `op`, which reads the locals 0 and 1, zero and `k`, and leaves an i32, in a
 /// function under `n` nested calls of itself: `n` + 1 calls deep.
-fn deep(name: &str, helpers: &str, op: &str, ks: &[i32]) -> Case {
+pub(super) fn deep(name: &str, helpers: &str, op: &str, ks: &[i32]) -> Case {
     Case {
         name: format!("{name}, at the last depth"),
         wat: format!(

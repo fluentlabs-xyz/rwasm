@@ -143,6 +143,36 @@ impl FunctionTranslator<'_> {
         self.push_results(signature)
     }
 
+    pub(super) fn tail_call(&mut self, func: u16, signature: u16) -> Result<(), Error> {
+        let base = self.place_args(signature)?;
+        self.emit(Instruction::ReturnCall { func, base })?;
+        self.reachable = false;
+        Ok(())
+    }
+
+    pub(super) fn tail_call_indirect(&mut self, signature: u16) -> Result<(), Error> {
+        let entry = self.pop();
+        let index = self.operand(entry)?;
+        let base = self.place_args(signature)?;
+        self.emit(Instruction::ReturnCallIndirect {
+            sig: signature,
+            base,
+            index,
+        })?;
+        self.reachable = false;
+        Ok(())
+    }
+
+    pub(super) fn tail_call_host(&mut self, import: u16, signature: u16) -> Result<(), Error> {
+        let base = self.place_args(signature)?;
+        self.emit(Instruction::ReturnCallHost { import, base })?;
+        // the host's params and results are at the start of the frame
+        let window = self.declarations.signatures[signature as usize].window_words();
+        self.reserve(window.saturating_sub(self.local_words))?;
+        self.reachable = false;
+        Ok(())
+    }
+
     /// Puts the args of a call into their own slots, where the callee's frame starts with them,
     /// and pops them; returns the first one's register.
     ///

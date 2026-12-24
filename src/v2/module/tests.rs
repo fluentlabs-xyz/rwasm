@@ -181,6 +181,85 @@ fn the_check_rejects_a_test_for_a_helper_past_what_the_function_says() {
 }
 
 #[test]
+fn tail_calls_encode_to_the_documented_records() {
+    let module = compile(
+        r#"(module (import "host" "hash" (func $hash (param i32 i32) (result i32)))
+          (table 1 funcref)
+          (func $direct (param i32) (result i32) local.get 0 local.get 0 return_call $host)
+          (func $host (param i32 i32) (result i32) local.get 0 local.get 1 return_call $hash)
+          (func (export "main") (param i32) (result i32)
+            local.get 0 local.get 0 return_call_indirect (param i32) (result i32)))"#,
+    );
+    let tail = |function: usize| *module.functions()[function].code().last().unwrap();
+    assert_eq!(tail(0), ReturnCall { func: 1, base: 1 });
+    assert_eq!(tail(1), ReturnCallHost { import: 0, base: 2 });
+    assert_eq!(
+        tail(2),
+        ReturnCallIndirect {
+            sig: 1,
+            base: 1,
+            index: 0
+        }
+    );
+    let bytes = module.encode();
+    for record in [
+        [0x0a, 0, 1, 0, 1, 0, 0, 0],
+        [0x0c, 0, 0, 0, 2, 0, 0, 0],
+        [0x0b, 0, 1, 0, 1, 0, 0, 0],
+    ] {
+        assert!(bytes.windows(8).any(|window| window == record));
+    }
+    assert_eq!(Module::decode(&bytes).unwrap(), module);
+}
+
+/// The caller of a function gets the results of the callee its tail call names, and a host's are
+/// written over the start of the frame.
+#[test]
+fn the_check_bounds_a_tail_call() {
+    let function = |results, registers, code| Body {
+        code,
+        ..parts(0, results, registers, vec![]).functions.remove(0)
+    };
+    let check = |params: usize, results: usize, code: Instruction| {
+        let types = |count| vec![WasmType::I32; count];
+        let mut parts = parts(0, 1, 3, vec![]);
+        parts.functions = vec![function(1, 3, vec![code])];
+        parts
+            .signatures
+            .push(Signature::new(types(params), types(results)));
+        parts.imports.push(Import {
+            id: 1,
+            signature: 1,
+            params_cost: 0,
+            schedule: HostSchedule::None,
+            room: 0,
+        });
+        match Module::from_parts(parts) {
+            Err(CheckError::Function { rule, .. }) => Some(rule),
+            Ok(_) => None,
+            Err(other) => panic!("{other:?}"),
+        }
+    };
+    let indirect = |base| ReturnCallIndirect {
+        sig: 1,
+        base,
+        index: 0,
+    };
+    let host = |base| ReturnCallHost { import: 0, base };
+    for call in [indirect, host] {
+        assert_eq!(check(2, 1, call(1)), None);
+        let outside = Some(FunctionRule::CallOutOfRange { pc: 0 });
+        assert_eq!(check(2, 1, call(2)), outside);
+        let count = Some(FunctionRule::ReturnCount { pc: 0, count: 0 });
+        assert_eq!(check(2, 0, call(1)), count);
+    }
+    let own = ReturnCall { func: 0, base: 3 };
+    assert_eq!(check(0, 1, own), None);
+    let missing = Some(FunctionRule::CalleeOutOfRange { pc: 0, func: 1 });
+    assert_eq!(check(0, 1, ReturnCall { func: 1, base: 0 }), missing);
+}
+
+#[test]
 fn a_small_module_encodes_to_the_documented_bytes() {
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, // magic, version 2

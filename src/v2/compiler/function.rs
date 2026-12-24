@@ -267,6 +267,9 @@ impl<'a> FunctionTranslator<'a> {
                 | Op::Call { .. }
                 | Op::CallIndirect { .. }
                 | Op::CallHost { .. }
+                | Op::TailCall { .. }
+                | Op::TailCallIndirect { .. }
+                | Op::TailCallHost { .. }
                 | Op::Return => Ok(()),
             };
         }
@@ -316,6 +319,9 @@ impl<'a> FunctionTranslator<'a> {
             Op::Call { func, signature } => self.call(func, signature),
             Op::CallIndirect { signature } => self.call_indirect(signature),
             Op::CallHost { import, signature } => self.call_host(import, signature),
+            Op::TailCall { func, signature } => self.tail_call(func, signature),
+            Op::TailCallIndirect { signature } => self.tail_call_indirect(signature),
+            Op::TailCallHost { import, signature } => self.tail_call_host(import, signature),
             Op::Return => {
                 self.return_sequence(self.frames[0].types.results.len())?;
                 self.reachable = false;
@@ -345,7 +351,12 @@ impl<'a> FunctionTranslator<'a> {
         let height = self.height();
         self.stack.push(Entry { value, ty, height });
         self.mark = None;
-        self.max_height = self.max_height.max(height + ty.words());
+        self.reserve(height + ty.words())
+    }
+
+    /// Makes the frame hold an operand stack of `height`.
+    fn reserve(&mut self, height: usize) -> Result<(), Error> {
+        self.max_height = self.max_height.max(height);
         let registers = self.local_words + self.max_height;
         if registers > MAX_REGISTERS {
             return Err(Error::TooManyRegisters { registers });

@@ -55,6 +55,9 @@ const MEMORY_FILL: u16 = 0x008d;
 const CALL_HOST: u16 = 0x008e;
 const HELPER_ROOM: u16 = 0x0008;
 const DIV_S_ROOM: u16 = 0x0009;
+const RETURN_CALL: u16 = 0x000a;
+const RETURN_CALL_INDIRECT: u16 = 0x000b;
+const RETURN_CALL_HOST: u16 = 0x000c;
 
 const METERING_OFF: u8 = 0;
 const METERING_OPERATORS: u8 = 1;
@@ -125,6 +128,9 @@ macro_rules! define_codec {
                 Instruction::Call { func, base } => [CALL, func, base, 0],
                 Instruction::CallIndirect { sig, base, index } => [CALL_INDIRECT, sig, base, index],
                 Instruction::CallHost { import, base } => [CALL_HOST, import, base, 0],
+                Instruction::ReturnCall { func, base } => [RETURN_CALL, func, base, 0],
+                Instruction::ReturnCallIndirect { sig, base, index } => [RETURN_CALL_INDIRECT, sig, base, index],
+                Instruction::ReturnCallHost { import, base } => [RETURN_CALL_HOST, import, base, 0],
                 Instruction::HelperRoom { calls, slots } => [HELPER_ROOM, calls, slots, 0],
                 Instruction::DivSRoom { lhs, rhs, slots } => [DIV_S_ROOM, lhs, rhs, slots],
                 Instruction::Return { base, count } => [RETURN, base, count, 0],
@@ -175,6 +181,9 @@ macro_rules! define_codec {
                 CALL => (Instruction::Call { func: a, base: b }, c),
                 CALL_INDIRECT => (Instruction::CallIndirect { sig: a, base: b, index: c }, 0),
                 CALL_HOST => (Instruction::CallHost { import: a, base: b }, c),
+                RETURN_CALL => (Instruction::ReturnCall { func: a, base: b }, c),
+                RETURN_CALL_INDIRECT => (Instruction::ReturnCallIndirect { sig: a, base: b, index: c }, 0),
+                RETURN_CALL_HOST => (Instruction::ReturnCallHost { import: a, base: b }, c),
                 HELPER_ROOM => (Instruction::HelperRoom { calls: a, slots: b }, c),
                 DIV_S_ROOM => (Instruction::DivSRoom { lhs: a, rhs: b, slots: c }, 0),
                 RETURN => (Instruction::Return { base: a, count: b }, c),

@@ -318,6 +318,35 @@ fn the_helpers_of_i64_operators_overflow_as_on_v1() {
     }
 }
 
+#[test]
+fn a_million_tail_calls_grow_neither_stack() {
+    let wasm = wat::parse_str(
+        r#"(module
+          (table 1 funcref) (elem (i32.const 0) $step)
+          (func $step (param i64 i32) (result i32)
+            local.get 0 i64.eqz if local.get 1 return end
+            local.get 0 i64.const 1 i64.sub local.get 1 i32.const 3 i32.add i32.const 0
+            return_call_indirect (param i64 i32) (result i32))
+          (func (export "main") (param i32) (result i32)
+            local.get 0 i64.extend_i32_s i32.const 0 return_call $step))"#,
+    )
+    .unwrap();
+    for care in [Care::Plain, Care::Careful] {
+        let module = Module::compile(
+            &wasm,
+            "main",
+            1,
+            N_DEFAULT_MAX_CODE_LEN,
+            &ImportLinker::default(),
+            None,
+            care,
+        )
+        .unwrap();
+        let mut instance = Instance::new(&module);
+        assert_eq!(run_v2(&mut instance, &[1_000_000]), Ok(vec![3_000_000]));
+    }
+}
+
 /// Where the 16-bit target of a compare-branch does not reach, in the plain module or in the
 /// careful one alone.
 #[test]

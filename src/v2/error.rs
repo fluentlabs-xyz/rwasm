@@ -143,7 +143,8 @@ pub enum FunctionRule {
     ReturnOutOfRange {
         pc: usize,
     },
-    /// A `Return` yields another number of registers than the function's results occupy.
+    /// A `Return`, or the callee of a tail call, yields another number of registers than the
+    /// function's results occupy.
     ReturnCount {
         pc: usize,
         count: u16,
@@ -164,17 +165,17 @@ pub enum FunctionRule {
     BranchTableRecords {
         pc: usize,
     },
-    /// A `Call` names no function of the module.
+    /// A direct call names no function of the module.
     CalleeOutOfRange {
         pc: usize,
         func: u16,
     },
-    /// A `CallIndirect`, or the callee of a `Call`, names no signature of the module.
+    /// An indirect call, or the callee of a direct one, names no signature of the module.
     CallSignatureOutOfRange {
         pc: usize,
         signature: u16,
     },
-    /// A `CallHost` names no import of the module.
+    /// A call of the host names no import of the module.
     ImportOutOfRange {
         pc: usize,
         import: u16,
@@ -205,7 +206,7 @@ pub enum FunctionRule {
     FuelCharge {
         pc: usize,
     },
-    /// The last instruction is no `Br`, `Return` or `Trap`.
+    /// The last instruction is no `Br`, `Return`, tail call or `Trap`.
     NoTerminator,
 }
 

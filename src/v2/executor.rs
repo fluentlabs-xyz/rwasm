@@ -174,7 +174,7 @@ macro_rules! define_run {
             // SAFETY (for every use below): the module check bounds each register operand, pair
             // and call window by the function's frame, each target, `BrTable` record and `Offset`
             // record by its code, each callee, import and global cell by the module, and ends the
-            // code with a `Br`, `Return` or `Trap`, so the fetch never runs past it. A frame
+            // code with one that goes elsewhere, so the fetch never runs past it. A frame
             // is entered only if it starts at most at `MAX_STACK_SLOTS`, so every frame lies
             // inside `registers`.
             macro_rules! get {
@@ -241,23 +241,30 @@ macro_rules! define_run {
                         .copy_from_slice(&value.to_le_bytes());
                 }};
             }
+            macro_rules! indirect_callee {
+                ($index:expr) => {
+                    module
+                        .table()
+                        .get(get!($index) as usize)
+                        .ok_or(TrapCode::TableOutOfBounds)?
+                        .ok_or(TrapCode::IndirectCallToNull)?
+                };
+            }
+            // Enters `callee` in the frame at `start`, which its params are at the start of; `calls`
+            // has every active function but the callee.
             macro_rules! enter {
-                ($callee:expr, $base:expr) => {{
+                ($callee:expr, $start:expr, $depth:expr, $before:block) => {{
                     let callee = functions.get_unchecked($callee as usize);
-                    let start = frame + $base as usize;
+                    let start = $start;
                     // The registers behind the largest start are why this test is no less a
                     // matter of memory safety than of v1's outcome.
                     if start + usize::from(callee.room()) > MAX_STACK_SLOTS {
                         return Err(no_room(callee, fuel).into());
                     }
                     if plain {
-                        needs_care(calls.len() + 1, start, callee.helpers())?;
+                        needs_care($depth, start, callee.helpers())?;
                     }
-                    calls.push(Caller {
-                        function: function as u32,
-                        pc: pc as u32 + 1,
-                        frame: frame as u32,
-                    });
+                    $before
                     function = $callee as usize;
                     frame = start;
                     regs = stack.add(frame);
@@ -266,6 +273,56 @@ macro_rules! define_run {
                     code = callee.code().as_ptr();
                     pc = 0;
                     observer.entry(function);
+                }};
+            }
+            macro_rules! enter_nested {
+                ($callee:expr, $base:expr) => {
+                    enter!($callee, frame + $base as usize, calls.len() + 1, {
+                        calls.push(Caller {
+                            function: function as u32,
+                            pc: pc as u32 + 1,
+                            frame: frame as u32,
+                        });
+                    })
+                };
+            }
+            // The callee takes over the frame, so it is as deep as the function it follows.
+            macro_rules! enter_in_place {
+                ($callee:expr, $base:expr) => {
+                    enter!($callee, frame, calls.len(), {
+                        let params = functions.get_unchecked($callee as usize).params();
+                        core::ptr::copy(regs.add($base as usize), regs, params as usize);
+                    })
+                };
+            }
+            // Calls the host with the params and results from `base` on.
+            macro_rules! call_host {
+                ($import:expr, $base:expr) => {{
+                    let import = module.imports().get_unchecked($import as usize);
+                    let signature = module.signatures().get_unchecked(import.signature as usize);
+                    let window = core::slice::from_raw_parts_mut(
+                        regs.add($base as usize),
+                        signature.window_words(),
+                    );
+                    fuel.charge(import.params_cost.into())?;
+                    let start = frame + $base as usize;
+                    if start + usize::from(import.room) > MAX_STACK_SLOTS {
+                        return Err(TrapCode::StackOverflow.into());
+                    }
+                    fuel.charge(import.schedule.cost(window)?.into())?;
+                    host.call(memory, fuel, import.id, signature, window)?;
+                }};
+            }
+            macro_rules! leave {
+                () => {{
+                    let Some(caller) = calls.pop() else {
+                        return Ok(());
+                    };
+                    function = caller.function as usize;
+                    frame = caller.frame as usize;
+                    regs = stack.add(frame);
+                    code = functions.get_unchecked(function).code().as_ptr();
+                    pc = caller.pc as usize;
                 }};
             }
             observer.entry(function);
@@ -400,42 +457,45 @@ macro_rules! define_run {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
                             return Err(TrapCode::StackOverflow.into());
                         }
-                        enter!(func, base);
+                        enter_nested!(func, base);
                         continue;
                     }
                     Instruction::CallIndirect { sig, base, index } => {
-                        let callee = module
-                            .table()
-                            .get(get!(index) as usize)
-                            .ok_or(TrapCode::TableOutOfBounds)?
-                            .ok_or(TrapCode::IndirectCallToNull)?;
+                        let callee = indirect_callee!(index);
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
                             return Err(TrapCode::StackOverflow.into());
                         }
                         if functions.get_unchecked(callee as usize).signature() != sig {
                             return Err(TrapCode::BadSignature.into());
                         }
-                        enter!(callee, base);
+                        enter_nested!(callee, base);
+                        continue;
+                    }
+                    Instruction::ReturnCall { func, base } => {
+                        enter_in_place!(func, base);
+                        continue;
+                    }
+                    Instruction::ReturnCallIndirect { sig, base, index } => {
+                        let callee = indirect_callee!(index);
+                        if functions.get_unchecked(callee as usize).signature() != sig {
+                            return Err(TrapCode::BadSignature.into());
+                        }
+                        enter_in_place!(callee, base);
+                        continue;
+                    }
+                    Instruction::ReturnCallHost { import, base } => {
+                        let signature = module.imports().get_unchecked(import as usize).signature;
+                        let params = module.signatures().get_unchecked(signature as usize);
+                        core::ptr::copy(regs.add(base as usize), regs, params.param_words());
+                        call_host!(import, 0);
+                        leave!();
                         continue;
                     }
                     Instruction::CallHost { import, base } => {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
                             return Err(TrapCode::StackOverflow.into());
                         }
-                        let import = module.imports().get_unchecked(import as usize);
-                        let signature =
-                            module.signatures().get_unchecked(import.signature as usize);
-                        let window = core::slice::from_raw_parts_mut(
-                            regs.add(base as usize),
-                            signature.window_words(),
-                        );
-                        fuel.charge(import.params_cost.into())?;
-                        let start = frame + base as usize;
-                        if start + usize::from(import.room) > MAX_STACK_SLOTS {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                        fuel.charge(import.schedule.cost(window)?.into())?;
-                        host.call(memory, fuel, import.id, signature, window)?;
+                        call_host!(import, base);
                     }
                     Instruction::HelperRoom { calls: nested, slots } => {
                         let helper = Helpers { calls: nested, slots };
@@ -455,14 +515,7 @@ macro_rules! define_run {
                     Instruction::Fuel { cost } => fuel.charge(cost.into())?,
                     Instruction::Return { base, count } => {
                         core::ptr::copy(regs.add(base as usize), regs, count as usize);
-                        let Some(caller) = calls.pop() else {
-                            return Ok(());
-                        };
-                        function = caller.function as usize;
-                        frame = caller.frame as usize;
-                        regs = stack.add(frame);
-                        code = functions.get_unchecked(function).code().as_ptr();
-                        pc = caller.pc as usize;
+                        leave!();
                         continue;
                     }
                     Instruction::Trap { code } => return Err(code.into()),

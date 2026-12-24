@@ -59,6 +59,18 @@ pub(super) enum Op<'a, 'd> {
         import: u16,
         signature: u16,
     },
+    /// A call in the place of a `Return`.
+    TailCall {
+        func: u16,
+        signature: u16,
+    },
+    TailCallIndirect {
+        signature: u16,
+    },
+    TailCallHost {
+        import: u16,
+        signature: u16,
+    },
     Return,
 }
 
@@ -147,9 +159,22 @@ pub(super) fn classify<'a, 'd>(
         O::CallIndirect { type_index, .. } => Op::CallIndirect {
             signature: declarations.signature_of_type(type_index)?,
         },
-        O::ReturnCall { .. } | O::ReturnCallIndirect { .. } => {
-            return Err(Error::Unsupported("tail calls"));
+        O::ReturnCall { function_index } => {
+            let signature = declarations.signature_of_function(function_index)?;
+            match declarations.own_function(function_index) {
+                Some(func) => Op::TailCall {
+                    func: func as u16,
+                    signature,
+                },
+                None => Op::TailCallHost {
+                    import: function_index as u16,
+                    signature,
+                },
+            }
         }
+        O::ReturnCallIndirect { type_index, .. } => Op::TailCallIndirect {
+            signature: declarations.signature_of_type(type_index)?,
+        },
         O::I32Const { value } => Op::Const(I32, u64::from(value as u32)),
         O::I64Const { value } => Op::Const(I64, value as u64),
         O::F32Const { value } => Op::Const(I32, u64::from(value.bits())),

@@ -17,7 +17,10 @@ pub(super) fn operator_cost(operator: &Operator) -> u32 {
         | O::Else
         | O::End
         | O::Return => 0,
-        O::Call { .. } | O::CallIndirect { .. } => FuelCosts::CALL,
+        O::Call { .. }
+        | O::CallIndirect { .. }
+        | O::ReturnCall { .. }
+        | O::ReturnCallIndirect { .. } => FuelCosts::CALL,
         O::GlobalGet { .. }
         | O::GlobalSet { .. }
         | O::MemorySize { .. }

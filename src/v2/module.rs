@@ -398,8 +398,8 @@ impl Module {
 
     /// What `instruction`, one of this module's, does to the registers of its function: its
     /// operands, for a call the params, the results and the registers it leaves unspecified, for a
-    /// `Return` what it yields. It neither reads nor changes any other register. One in two ranges
-    /// is read before it is written or lost.
+    /// `Return` or a call in its place what it yields or hands over. It neither reads nor changes
+    /// any other register. One in two ranges is read before it is written or lost.
     pub fn accesses(&self, instruction: Instruction) -> impl Iterator<Item = (Range<Reg>, Access)> {
         let call = |signature: u16, base: Reg| {
             let signature = &self.signatures[signature as usize];
@@ -412,11 +412,22 @@ impl Module {
                 Some((results_end..Reg::MAX, Access::Lost)),
             ]
         };
+        let handed_over = |signature: u16, base: Reg| {
+            let words = self.signatures[signature as usize].param_words() as Reg;
+            [Some((base..base + words, Access::Read)), None, None]
+        };
         let window = match instruction.family() {
             Family::Call { func, base } => call(self.functions[func as usize].signature, base),
             Family::CallIndirect { sig, base, .. } => call(sig, base),
             Family::CallHost { import, base } => {
                 call(self.imports[import as usize].signature, base)
+            }
+            Family::ReturnCall { func, base } => {
+                handed_over(self.functions[func as usize].signature, base)
+            }
+            Family::ReturnCallIndirect { sig, base, .. } => handed_over(sig, base),
+            Family::ReturnCallHost { import, base } => {
+                handed_over(self.imports[import as usize].signature, base)
             }
             Family::Return { base, count } => {
                 [Some((base..base + count, Access::Read)), None, None]
@@ -535,7 +546,12 @@ impl Context<'_> {
             self.check_instruction(&function, pc)?;
         }
         match function.code[len - 1].family() {
-            Family::Br { .. } | Family::Return { .. } | Family::Trap { .. } => Ok(function),
+            Family::Br { .. }
+            | Family::ReturnCall { .. }
+            | Family::ReturnCallIndirect { .. }
+            | Family::ReturnCallHost { .. }
+            | Family::Return { .. }
+            | Family::Trap { .. } => Ok(function),
             Family::Const { .. }
             | Family::Move { .. }
             | Family::Move64 { .. }
@@ -623,6 +639,25 @@ impl Context<'_> {
                     .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
                 self.check_call(pc, signature, base, in_frame)?;
             }
+            Family::ReturnCall { func, base } => {
+                let signature = self
+                    .functions
+                    .get(func as usize)
+                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
+                self.check_tail_call(pc, *signature, base, *results, in_frame)?;
+            }
+            Family::ReturnCallIndirect { sig, base, .. } => {
+                self.check_tail_call(pc, sig, base, *results, in_frame)?;
+            }
+            Family::ReturnCallHost { import, base } => {
+                let &Import { signature, .. } = self
+                    .imports
+                    .get(import as usize)
+                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
+                self.check_tail_call(pc, signature, base, *results, in_frame)?;
+                // the host's window is the start of the frame
+                self.check_call(pc, signature, 0, in_frame)?;
+            }
             Family::GlobalGet { cell, .. } | Family::GlobalSet { cell, .. } => {
                 if cell as usize >= self.globals {
                     return Err(FunctionRule::GlobalOutOfRange { pc, cell });
@@ -697,6 +732,30 @@ impl Context<'_> {
             .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
         if !in_frame(base, types.window_words()) {
             return Err(FunctionRule::CallOutOfRange { pc });
+        }
+        Ok(())
+    }
+
+    /// The callee of a tail call finds its params from `base` on, and gives the function's caller
+    /// as many `results` as the function would.
+    fn check_tail_call(
+        &self,
+        pc: usize,
+        signature: u16,
+        base: u16,
+        results: u16,
+        in_frame: impl Fn(u16, usize) -> bool,
+    ) -> Result<(), FunctionRule> {
+        let types = self
+            .signatures
+            .get(signature as usize)
+            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
+        if !in_frame(base, types.param_words()) {
+            return Err(FunctionRule::CallOutOfRange { pc });
+        }
+        let count = types.result_words() as u16;
+        if count != results {
+            return Err(FunctionRule::ReturnCount { pc, count });
         }
         Ok(())
     }

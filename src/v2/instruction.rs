@@ -227,6 +227,9 @@ macro_rules! define_instructions {
         ///   params and results where `Call` has them; what it leaves of the caller's registers
         ///   from `base` on is unspecified past the results. It traps with `StackOverflow` where
         ///   a `Call` does, before the host sees it, and an error of the host ends the run.
+        /// - `ReturnCall`, `ReturnCallIndirect`, `ReturnCallHost`: calls whose results are the
+        ///   function's own. The params move to the start of the function's frame, which the callee
+        ///   takes over, so none of them is a nested call.
         /// - `HelperRoom`, `DivSRoom`: stand in a careful module before each i64 operator that v1
         ///   runs as a call of a small helper, and trap with `StackOverflow` where that call does:
         ///   where `calls` more nested ones, or a frame up to slot `slots` of the function's own,
@@ -277,6 +280,9 @@ macro_rules! define_instructions {
             Call { func: u16, base: Reg },
             CallIndirect { sig: u16, base: Reg, index: Reg },
             CallHost { import: u16, base: Reg },
+            ReturnCall { func: u16, base: Reg },
+            ReturnCallIndirect { sig: u16, base: Reg, index: Reg },
+            ReturnCallHost { import: u16, base: Reg },
             HelperRoom { calls: u16, slots: u16 },
             DivSRoom { lhs: Reg, rhs: Reg, slots: u16 },
             Fuel { cost: u32 },
@@ -530,6 +536,11 @@ macro_rules! define_instructions {
                     Self::Call { func, base } => Family::Call { func, base },
                     Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
                     Self::CallHost { import, base } => Family::CallHost { import, base },
+                    Self::ReturnCall { func, base } => Family::ReturnCall { func, base },
+                    Self::ReturnCallIndirect { sig, base, index } => {
+                        Family::ReturnCallIndirect { sig, base, index }
+                    }
+                    Self::ReturnCallHost { import, base } => Family::ReturnCallHost { import, base },
                     Self::HelperRoom { calls, slots } => Family::HelperRoom { calls, slots },
                     Self::DivSRoom { lhs, rhs, slots } => Family::DivSRoom { lhs, rhs, slots },
                     Self::Fuel { cost } => Family::Fuel { cost },
@@ -570,6 +581,9 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::ReturnCall { .. }
+                    | Self::ReturnCallIndirect { .. }
+                    | Self::ReturnCallHost { .. }
                     | Self::HelperRoom { .. }
                     | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
@@ -609,6 +623,9 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::ReturnCall { .. }
+                    | Self::ReturnCallIndirect { .. }
+                    | Self::ReturnCallHost { .. }
                     | Self::HelperRoom { .. }
                     | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
@@ -666,6 +683,9 @@ impl Instruction {
             | Family::Call { .. }
             | Family::CallIndirect { .. }
             | Family::CallHost { .. }
+            | Family::ReturnCall { .. }
+            | Family::ReturnCallIndirect { .. }
+            | Family::ReturnCallHost { .. }
             | Family::HelperRoom { .. }
             | Family::DivSRoom { .. }
             | Family::Fuel { .. }
@@ -770,13 +790,15 @@ impl Instruction {
             Family::DivSRoom { lhs, rhs, .. } => {
                 [Some((lhs, I64, Read)), Some((rhs, I64, Read)), None]
             }
-            Family::BrTable { index, .. } | Family::CallIndirect { index, .. } => {
-                [Some((index, I32, Read)), None, None]
-            }
+            Family::BrTable { index, .. }
+            | Family::CallIndirect { index, .. }
+            | Family::ReturnCallIndirect { index, .. } => [Some((index, I32, Read)), None, None],
             Family::Offset { .. }
             | Family::Br { .. }
             | Family::Call { .. }
             | Family::CallHost { .. }
+            | Family::ReturnCall { .. }
+            | Family::ReturnCallHost { .. }
             | Family::HelperRoom { .. }
             | Family::Fuel { .. }
             | Family::Return { .. }
@@ -923,6 +945,19 @@ pub enum Family {
         index: Reg,
     },
     CallHost {
+        import: u16,
+        base: Reg,
+    },
+    ReturnCall {
+        func: u16,
+        base: Reg,
+    },
+    ReturnCallIndirect {
+        sig: u16,
+        base: Reg,
+        index: Reg,
+    },
+    ReturnCallHost {
         import: u16,
         base: Reg,
     },
@@ -1173,6 +1208,26 @@ mod tests {
             (
                 Instruction::CallHost { import: 1, base: 2 },
                 Family::CallHost { import: 1, base: 2 },
+            ),
+            (
+                Instruction::ReturnCall { func: 1, base: 2 },
+                Family::ReturnCall { func: 1, base: 2 },
+            ),
+            (
+                Instruction::ReturnCallIndirect {
+                    sig: 1,
+                    base: 2,
+                    index: 3,
+                },
+                Family::ReturnCallIndirect {
+                    sig: 1,
+                    base: 2,
+                    index: 3,
+                },
+            ),
+            (
+                Instruction::ReturnCallHost { import: 1, base: 2 },
+                Family::ReturnCallHost { import: 1, base: 2 },
             ),
             (
                 Instruction::HelperRoom { calls: 1, slots: 2 },

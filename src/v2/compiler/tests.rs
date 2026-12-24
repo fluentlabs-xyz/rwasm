@@ -592,11 +592,6 @@ fn rejects_each_feature_outside_the_subset() {
         ),
         (format!("(global funcref (ref.null func)) {main}"), types),
         (format!("(func $s) (start $s) {main}"), "start functions"),
-        (r#"(func $f) (func (export "main") return_call $f)"#.into(), "tail calls"),
-        (
-            r#"(table 1 funcref) (func (export "main") i32.const 0 return_call_indirect)"#.into(),
-            "tail calls",
-        ),
         (r#"(func (export "main") (local externref))"#.into(), types),
         (
             r#"(func (export "main") block (result externref) unreachable end drop)"#.into(),
