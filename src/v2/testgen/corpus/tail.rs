@@ -120,8 +120,6 @@ pub(super) fn cases() -> Vec<Case> {
         r#"(func $large (param i32) (result i32) (local {})
              local.get 0 i32.const 1 i32.add)
            (func $calls (param i32) (result i32) local.get 0 call $large)
-           (func $divides (param i32) (result i32)
-             i64.const 100 local.get 0 i64.extend_i32_s i64.div_s i32.wrap_i64)
            (func $wrong (result i32) i32.const 1)
            (table 3 funcref) (elem (i32.const 0) $large $wrong)"#,
         locals(10)
@@ -138,11 +136,6 @@ pub(super) fn cases() -> Vec<Case> {
             &[5],
         ),
         (
-            "a tail call of a function that divides",
-            "local.get 1 return_call $divides",
-            &[5, 0, -1],
-        ),
-        (
             "an indirect tail call, of another type, of null and out of bounds",
             "local.get 1 local.get 1 return_call_indirect (param i32) (result i32)",
             &[0, 1, 2, 3],
@@ -153,6 +146,17 @@ pub(super) fn cases() -> Vec<Case> {
             format!("(module {body})")
         }));
     }
+    cases
+}
+
+/// A tail call of a function whose operator v1 runs as a call of a helper.
+pub(super) fn helper_cases() -> Vec<Case> {
+    let name = "a tail call of a function that divides";
+    let divides = "(func $divides (param i32) (result i32)
+        i64.const 100 local.get 0 i64.extend_i32_s i64.div_s i32.wrap_i64)";
+    let (op, ks) = ("local.get 1 return_call $divides", &[5, 0, -1]);
+    let mut cases = ends(name, divides, op, ks, |body| format!("(module {body})"));
+    cases.push(deep(name, divides, op, ks));
     cases
 }
 

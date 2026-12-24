@@ -1,7 +1,7 @@
 //! Where v1's two stacks end: the value stack at each of its last slots, and the depth of nested
 //! calls, for every kind of call and with each bound the first to fall.
 
-use super::Case;
+use super::{tail, Case};
 use crate::v2::testgen::host::module;
 use alloc::{format, string::String, vec, vec::Vec};
 
@@ -214,6 +214,7 @@ pub fn helper_cases() -> Vec<Case> {
     cases.extend(ends("i64.lt_u in a loop", "", looped, &[4], |body| {
         format!("(module {body})")
     }));
+    cases.extend(tail::helper_cases());
     cases
 }
 
