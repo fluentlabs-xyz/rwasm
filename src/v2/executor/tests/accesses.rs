@@ -204,6 +204,8 @@ fn body(signature: u16, code: Vec<Instruction>) -> Body {
         signature,
         locals: 0,
         registers: FRAME as u16,
+        room: 0,
+        helpers: Helpers::default(),
         code,
     }
 }
@@ -442,6 +444,8 @@ fn callee(signature: u16, types: &Signature, registers: usize) -> Body {
         signature,
         locals: 0,
         registers: registers as u16,
+        room: 0,
+        helpers: Helpers::default(),
         code: params.chain(fill).chain([results]).collect(),
     }
 }
@@ -473,6 +477,7 @@ fn calls() -> Vec<Subject> {
                     signature,
                     params_cost: 2,
                     schedule: HostSchedule::None,
+                    room: 0,
                 }];
                 subjects.push(Subject {
                     module: Module::from_parts(parts).unwrap(),

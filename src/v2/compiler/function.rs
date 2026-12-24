@@ -10,11 +10,13 @@ mod state;
 use super::{
     fuel::{locals_cost, operator_cost, params_cost, ENTRY_COST},
     operator::{classify, BlockTypes, Op},
-    register_type, Declarations,
+    register_type,
+    stacks::helper,
+    Declarations, Snippets,
 };
 use crate::v2::{
-    module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
-    ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
+    module::Body, BinaryOp, CmpOp, Error, Helpers, Instruction, Reg, Rhs, Target, UnaryOp,
+    UnaryOp64, ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
 };
 use alloc::vec::Vec;
 use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
@@ -97,6 +99,7 @@ pub(super) struct FunctionTranslator<'a> {
     local_words: usize,
     stack: Vec<Entry>,
     max_height: usize,
+    helpers: Helpers,
     code: Vec<Instruction>,
     /// The instructions the module's limit leaves this function.
     code_left: usize,
@@ -117,6 +120,7 @@ impl<'a> FunctionTranslator<'a> {
             local_words: 0,
             stack: Vec::new(),
             max_height: 0,
+            helpers: Helpers::default(),
             code: Vec::new(),
             code_left,
             frames: Vec::new(),
@@ -185,6 +189,9 @@ impl<'a> FunctionTranslator<'a> {
             // `declare_local` and `push` keep both counts at most `MAX_REGISTERS`
             locals: (self.local_words - params) as u16,
             registers: (self.local_words + self.max_height) as u16,
+            // v1's compiler gives it once the whole module is translated
+            room: 0,
+            helpers: self.helpers,
             code: self.code,
         })
     }
@@ -500,6 +507,16 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn binary(&mut self, ty: ValueType, op: BinaryOp) -> Result<(), Error> {
+        let called = self.declarations.snippets == Snippets::Called;
+        if let Some(helper) = helper(ty, op).filter(|_| called) {
+            // v1 calls the helper with both operands on its stack
+            let slots = self.local_words + self.height() + helper.max_stack_height() as usize;
+            // v1 refuses a frame past a `u16`, whatever is said of it here
+            let slots = u16::try_from(slots).unwrap_or(u16::MAX);
+            self.helpers.slots = self.helpers.slots.max(slots);
+            let calls = 1 + u16::from(!helper.dependencies().is_empty());
+            self.helpers.calls = self.helpers.calls.max(calls);
+        }
         let rhs = self.pop();
         let lhs = self.pop();
         let dst = self.slot(lhs.height);

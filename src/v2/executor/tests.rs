@@ -10,7 +10,7 @@ use crate::{
             corpus, generate, generate_with_host,
             host::{self, Host},
         },
-        FuelConfig, Function, ValueType,
+        FuelConfig, Function, Helpers, ValueType,
     },
     CompilationConfig, ImportLinker, StoreTr, StrategyDefinition, StrategyExecutor, Value,
     N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
@@ -374,6 +374,8 @@ fn every_run_starts_with_a_zeroed_entry_frame() {
             signature: 0,
             locals: 0,
             registers: 3,
+            room: 1,
+            helpers: Helpers::default(),
             code: vec![
                 Instruction::Move { dst: 2, src: 1 },
                 Instruction::Move { dst: 1, src: 0 },

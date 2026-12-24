@@ -7,7 +7,7 @@ use crate::{
         fuel::{bulk_cost, pages_cost, FuelMeter},
         i64_ops,
         instruction::for_each_instruction_family,
-        Error, Instruction, Module,
+        Error, Function, Instruction, Module, MAX_STACK_SLOTS,
     },
     GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
@@ -24,8 +24,7 @@ pub struct Instance<'m, T = ()> {
     memory: GlobalMemory,
     globals: Vec<u32>,
     fuel: FuelMeter,
-    /// Room for the largest frame of the module at every call depth. A callee's frame starts
-    /// inside its caller's, so no run reaches the end.
+    /// [`MAX_STACK_SLOTS`] and the largest frame of the module: no frame starts above them.
     registers: Vec<u32>,
     calls: Vec<Caller>,
 }
@@ -125,8 +124,8 @@ macro_rules! define_run {
         ///
         /// # Safety
         ///
-        /// `registers` holds `N_MAX_RECURSION_DEPTH + 1` times the largest frame of `module`,
-        /// `globals` as many cells as the module, and `calls` is empty.
+        /// `registers` holds [`MAX_STACK_SLOTS`] and the largest frame of `module`, `globals` as
+        /// many cells as the module, and `calls` is empty.
         #[allow(clippy::too_many_arguments)]
         unsafe fn run<T, O: Observer>(
             module: &Module,
@@ -150,8 +149,8 @@ macro_rules! define_run {
             // and call window by the function's frame, each target, `BrTable` record and `Offset`
             // record by its code, each callee, import and global cell by the module, and ends the
             // code with a `Br`, `Return` or `Trap`, so the fetch never runs past it. A frame
-            // starts inside its caller's and at most `N_MAX_RECURSION_DEPTH` calls are active, so
-            // every frame lies inside `registers`.
+            // is entered only if it starts at most at `MAX_STACK_SLOTS`, so every frame lies
+            // inside `registers`.
             macro_rules! get {
                 ($reg:expr) => {
                     *regs.add($reg as usize)
@@ -218,15 +217,21 @@ macro_rules! define_run {
             }
             macro_rules! enter {
                 ($callee:expr, $base:expr) => {{
+                    let callee = functions.get_unchecked($callee as usize);
+                    let start = frame + $base as usize;
+                    // The registers behind the largest start are why this test is no less a
+                    // matter of memory safety than of v1's outcome.
+                    if start + usize::from(callee.room()) > MAX_STACK_SLOTS {
+                        return Err(no_room(callee, fuel));
+                    }
                     calls.push(Caller {
                         function: function as u32,
                         pc: pc as u32 + 1,
                         frame: frame as u32,
                     });
                     function = $callee as usize;
-                    frame += $base as usize;
+                    frame = start;
                     regs = stack.add(frame);
-                    let callee = functions.get_unchecked(function);
                     regs.add(callee.params() as usize)
                         .write_bytes(0, callee.locals() as usize);
                     code = callee.code().as_ptr();
@@ -396,6 +401,10 @@ macro_rules! define_run {
                             signature.window_words(),
                         );
                         fuel.charge(import.params_cost.into())?;
+                        let start = frame + base as usize;
+                        if start + usize::from(import.room) > MAX_STACK_SLOTS {
+                            return Err(TrapCode::StackOverflow);
+                        }
                         fuel.charge(import.schedule.cost(window)?.into())?;
                         host.call(memory, fuel, import.id, signature, window)?;
                     }
@@ -421,6 +430,18 @@ macro_rules! define_run {
 }
 
 for_each_instruction_family!(define_run);
+
+/// How a call ends whose callee does not fit the value stack: v1 tests that behind the callee's
+/// first charge.
+#[cold]
+fn no_room(callee: &Function, fuel: &mut FuelMeter) -> TrapCode {
+    if let Some(&Instruction::Fuel { cost }) = callee.code().first() {
+        if let Err(code) = fuel.charge(cost.into()) {
+            return code;
+        }
+    }
+    TrapCode::StackOverflow
+}
 
 impl<'m> Instance<'m> {
     /// Instantiates `module` without a host and without a fuel limit: a `CallHost` traps with
@@ -480,7 +501,7 @@ impl<'m, T> Instance<'m, T> {
             memory,
             globals: module.globals().to_vec(),
             fuel,
-            registers: vec![0; (N_MAX_RECURSION_DEPTH + 1) * frame],
+            registers: vec![0; MAX_STACK_SLOTS + frame],
             calls: Vec::with_capacity(N_MAX_RECURSION_DEPTH),
         })
     }

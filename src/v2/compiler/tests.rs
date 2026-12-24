@@ -6,12 +6,12 @@ use crate::{
             corpus::{ARITH_LOOP, COLLATZ, FIB},
             host,
         },
-        CheckError, Error, FuelConfig, HostSchedule, Import,
+        CheckError, Error, FuelConfig, Helpers, HostSchedule, Import,
         Instruction::{self, *},
         Module, ValueType,
     },
-    ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams, SyscallFuelParams, TrapCode,
-    ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
+    CompilationError, ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams,
+    SyscallFuelParams, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
 };
 
 fn compile(wat: &str) -> Result<Module, Error> {
@@ -444,12 +444,14 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
                 signature: 0,
                 params_cost: 0,
                 schedule: HostSchedule::None,
+                room: 3,
             },
             Import {
                 id: 0x0708,
                 signature: 1,
                 params_cost: 0,
                 schedule: HostSchedule::None,
+                room: 5,
             },
         ]
     );
@@ -684,10 +686,7 @@ fn rejects_segments_and_memories_outside_their_bounds() {
     assert!(matches!(compile("(memory 1024)"), Ok(())));
     assert!(matches!(
         compile("(memory 1025)"),
-        Err(Error::Check(CheckError::MemoryAboveLimit {
-            initial_pages: 1025,
-            page_limit: 1024
-        }))
+        Err(Error::V1(CompilationError::MaxReadonlyDataReached))
     ));
     assert!(matches!(
         compile(r#"(memory 1) (data (i32.const 0) "") (data (i32.const 65535) "ab")"#),
@@ -775,7 +774,11 @@ fn bounds_the_instructions_of_all_functions_together() {
     };
     let module = compile(N_DEFAULT_MAX_CODE_LEN).unwrap();
     let needed: usize = module.functions().iter().map(|f| f.code().len()).sum();
-    assert!(compile(needed as u32).is_ok());
+    // the limit holds v1's code too, which is longer here
+    assert!(matches!(
+        compile(needed as u32),
+        Err(Error::V1(CompilationError::CodeSizeExceeded { .. }))
+    ));
     assert!(matches!(
         compile(needed as u32 - 1),
         Err(Error::ModuleTooLarge)
@@ -1019,16 +1022,17 @@ fn an_import_carries_the_charges_of_its_calls() {
     let import = |schedule: &SyscallFuelParams, fuel| {
         let module = compile_metered(&linker(schedule.clone()), IMPORTS_F, fuel).unwrap();
         let import = module.imports()[0];
-        (import.params_cost, import.schedule)
+        (import.params_cost, import.schedule, import.room)
     };
-    // the param's place counts words: an i64 before it takes two
+    // the param's place counts words: an i64 before it takes two; v1 computes a schedule on its
+    // value stack, above the four param words
     let linear_on = |param| HostSchedule::Linear {
         param,
         word_cost: 500,
         base: 400,
     };
-    assert_eq!(import(&linear(1), EVERY_CHARGE), (4, linear_on(3)));
-    assert_eq!(import(&linear(3), EVERY_CHARGE), (4, linear_on(0)));
+    assert_eq!(import(&linear(1), EVERY_CHARGE), (4, linear_on(3), 6));
+    assert_eq!(import(&linear(3), EVERY_CHARGE), (4, linear_on(0), 6));
     assert_eq!(
         import(&quadratic, EVERY_CHARGE),
         (
@@ -1038,16 +1042,66 @@ fn an_import_carries_the_charges_of_its_calls() {
                 word_cost: 3,
                 divisor: 512,
                 rate: 20
-            }
+            },
+            8
         )
     );
     assert_eq!(
         import(&SyscallFuelParams::Const(9), EVERY_CHARGE),
-        (4, HostSchedule::Const(9))
+        (4, HostSchedule::Const(9), 4)
     );
     assert_eq!(
         import(&linear(1), FuelConfig::default()),
-        (0, HostSchedule::None)
+        (0, HostSchedule::None, 4)
+    );
+}
+
+#[test]
+fn a_function_carries_what_it_takes_of_v1s_stacks() {
+    let of = |body: &str| {
+        let wat = format!(r#"(module (func (export "main") (param i64 i32) (local i64) {body}))"#);
+        let module = compile(&wat).unwrap();
+        let function = module.entry_function();
+        let Helpers { calls, slots } = function.helpers();
+        (function.room(), calls, slots)
+    };
+    // five words of params and locals, and the most values on the stack at once
+    assert_eq!(of("local.get 2 local.get 1 drop drop"), (8, 0, 0));
+    // operators v1 has instructions for
+    assert_eq!(
+        of("local.get 0 local.get 0 i64.and i64.eqz drop"),
+        (9, 0, 0)
+    );
+    // a helper stands above both operands: one call and 5 slots of its own for a product
+    assert_eq!(of("local.get 0 local.get 0 i64.mul drop"), (9, 1, 14));
+    // a division calls another; the most slots of any helper count, here above a third value
+    let body = "local.get 0 local.get 0 i64.div_s drop
+        local.get 1 local.get 0 local.get 0 i64.rem_s drop drop
+        local.get 0 local.get 0 i64.eq drop";
+    assert_eq!(of(body), (10, 2, 23));
+    // code that is never reached calls none
+    assert_eq!(of("return local.get 0 local.get 0 i64.mul drop").1, 0);
+}
+
+#[test]
+fn rejects_what_v1s_compiler_does_not_take() {
+    let locals = |count: usize| {
+        let locals = " i32".repeat(count);
+        compile(&format!(
+            r#"(module (func (export "main") (local{locals})))"#
+        ))
+    };
+    assert_eq!(locals(8192).unwrap().entry_function().room(), 8192);
+    let error = locals(8193).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::V1(CompilationError::StackHeightExceeded {
+                height: 8193,
+                limit: 8192
+            })
+        ),
+        "{error}"
     );
 }
 

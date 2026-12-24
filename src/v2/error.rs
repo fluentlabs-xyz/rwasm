@@ -1,4 +1,4 @@
-use crate::{ImportName, TrapCode};
+use crate::{CompilationError, ImportName, TrapCode};
 use alloc::string::String;
 use core::fmt::{self, Formatter};
 use wasmparser::BinaryReaderError;
@@ -30,6 +30,8 @@ pub enum Error {
     TooManyRegisters { registers: usize },
     /// An active element segment reaches outside the table.
     ElementSegmentOutOfRange { segment: usize },
+    /// v1's compiler, which says how much of its stacks each function takes, refuses the module.
+    V1(CompilationError),
     /// The bytes are not a v2 module encoding.
     Decode(DecodeError),
     /// A module failed the check every [`crate::v2::Module`] has passed.
@@ -85,6 +87,10 @@ pub enum CheckError {
     ImportFuel {
         import: usize,
     },
+    /// An import needs more slots than v1's value stack has.
+    ImportRoom {
+        import: usize,
+    },
     /// The page limit is above [`crate::N_MAX_ALLOWED_MEMORY_PAGES`].
     PageLimitTooLarge {
         page_limit: u32,
@@ -119,6 +125,10 @@ pub enum FunctionRule {
         params: u16,
         locals: u16,
         registers: u16,
+    },
+    /// The function or a helper of its i64 operators needs more slots than v1's value stack has.
+    Room {
+        room: u16,
     },
     /// A function has 1 to 65,536 instructions.
     CodeLength {
@@ -199,6 +209,12 @@ impl From<BinaryReaderError> for Error {
     }
 }
 
+impl From<CompilationError> for Error {
+    fn from(err: CompilationError) -> Self {
+        Self::V1(err)
+    }
+}
+
 impl From<CheckError> for Error {
     fn from(err: CheckError) -> Self {
         Self::Check(err)
@@ -240,6 +256,7 @@ impl fmt::Display for Error {
             Self::ElementSegmentOutOfRange { segment } => {
                 write!(f, "element segment {segment} reaches outside the table")
             }
+            Self::V1(err) => write!(f, "rwasm v1 refuses the module: {err}"),
             Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),
             Self::Check(err) => write!(f, "rwasm v2 module fails the module check ({err:?})"),
             Self::ParamCount { expected, given } => {

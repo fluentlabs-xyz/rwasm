@@ -29,10 +29,10 @@ pub use error::{CheckError, DecodeError, Error, FunctionRule};
 pub use executor::{Counts, HostCaller, HostHandler, Instance};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{
-    Access, BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target, UnaryOp,
-    UnaryOp64, ValueType,
+    Access, BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target,
+    UnaryOp, UnaryOp64, ValueType,
 };
 pub use module::{
-    DataSegment, Function, Import, Memory, Module, Signature, MAX_INSTRUCTIONS, MAX_REGISTERS,
-    RWASM_VERSION_V2,
+    DataSegment, Function, Helpers, Import, Memory, Module, Signature, MAX_INSTRUCTIONS,
+    MAX_REGISTERS, MAX_STACK_SLOTS, RWASM_VERSION_V2,
 };

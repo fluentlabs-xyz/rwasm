@@ -5,17 +5,18 @@
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
 //!   params first: `7f` for i32, `7e` for i64;
 //! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
-//!   the `u32` charge for its params and its schedule, one byte and the fields after it: `00` for
-//!   none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost and base, `03` and
-//!   the `u16` param, `u32` word cost, divisor and rate;
-//! - `u32` function count; per function `u16` signature index, locals and registers, a `u32`
-//!   instruction count and that many 8-byte records `u16 opcode, u16 a, u16 b, u16 c`;
+//!   the `u32` charge for its params, its `u16` room and its schedule, one byte and the fields
+//!   after it: `00` for none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost
+//!   and base, `03` and the `u16` param, `u32` word cost, divisor and rate;
+//! - `u32` function count; per function `u16` signature index, locals, registers, room, and nested
+//!   calls and slots of its helpers, a `u32` instruction count and that many 8-byte records
+//!   `u16 opcode, u16 a, u16 b, u16 c`;
 //! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
 //!   `u32` length and the bytes;
 //! - `u32` global cell count and a `u32` per cell;
 //! - `u32` table entry count and a `u32` function index per entry, `ffffffff` for a null one.
 
-use super::{Body, DataSegment, Import, Memory, Module, Parts, Signature};
+use super::{Body, DataSegment, Helpers, Import, Memory, Module, Parts, Signature};
 use crate::{
     v2::{
         instruction::for_each_instruction_family, DecodeError, Error, HostSchedule, Instruction,
@@ -214,6 +215,7 @@ impl Module {
             writer.u32(import.id);
             writer.u16(import.signature);
             writer.u32(import.params_cost);
+            writer.u16(import.room);
             writer.schedule(import.schedule);
         }
         writer.count(self.functions.len());
@@ -221,6 +223,9 @@ impl Module {
             writer.u16(function.signature);
             writer.u16(function.locals);
             writer.u16(function.registers);
+            writer.u16(function.room);
+            writer.u16(function.helpers.calls);
+            writer.u16(function.helpers.slots);
             writer.count(function.code.len());
             for &instruction in &function.code {
                 for field in encode_record(instruction) {
@@ -282,19 +287,25 @@ impl Module {
                     .collect::<Result<_, _>>()?,
             ))
         })?;
-        let imports = reader.list(11, |reader| {
+        let imports = reader.list(13, |reader| {
             Ok(Import {
                 id: reader.u32()?,
                 signature: reader.u16()?,
                 params_cost: reader.u32()?,
+                room: reader.u16()?,
                 schedule: reader.schedule()?,
             })
         })?;
-        let functions = reader.list(10, |reader| {
+        let functions = reader.list(16, |reader| {
             Ok(Body {
                 signature: reader.u16()?,
                 locals: reader.u16()?,
                 registers: reader.u16()?,
+                room: reader.u16()?,
+                helpers: Helpers {
+                    calls: reader.u16()?,
+                    slots: reader.u16()?,
+                },
                 code: reader.list(8, |reader| {
                     decode_record([reader.u16()?, reader.u16()?, reader.u16()?, reader.u16()?])
                 })?,

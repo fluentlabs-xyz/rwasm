@@ -6,6 +6,7 @@ mod floats;
 mod fuel;
 mod host;
 mod memory;
+mod stacks;
 mod wide;
 
 use super::{ARITHMETIC, BINARY, UNARY};
@@ -659,6 +660,7 @@ pub fn cases() -> Vec<Case> {
     cases.extend(calls::cases());
     cases.extend(floats::cases());
     cases.extend(fuel::cases());
+    cases.extend(stacks::cases());
     cases
 }
 
@@ -666,6 +668,7 @@ pub fn cases() -> Vec<Case> {
 pub fn host_cases() -> Vec<Case> {
     let mut cases = host::cases();
     cases.extend(fuel::host_cases());
+    cases.extend(stacks::host_cases());
     cases
 }
 

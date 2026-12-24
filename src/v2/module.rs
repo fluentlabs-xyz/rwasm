@@ -4,10 +4,12 @@ mod tests;
 
 use crate::{
     v2::{
+        compiler::{compile, Snippets},
         Access, CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction,
         Metering, Reg, ValueType, MAX_CHARGE,
     },
     ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
+    N_MAX_STACK_SIZE, N_STACK_TRAMPOLINE_HEADROOM,
 };
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
@@ -18,6 +20,10 @@ pub const MAX_INSTRUCTIONS: usize = 1 << 16;
 
 /// The most registers a function's frame holds: every register is named by a `u16` operand.
 pub const MAX_REGISTERS: usize = u16::MAX as usize;
+
+/// The slots of v1's value stack. A v2 frame starts at the register v1's starts at, so a call
+/// has room if its frame's start and [`Function::room`] together are no more than this.
+pub const MAX_STACK_SLOTS: usize = N_MAX_STACK_SIZE + N_STACK_TRAMPOLINE_HEADROOM;
 
 /// The type of a function: its parameters and results in order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,6 +72,18 @@ pub struct Import {
     pub params_cost: u32,
     /// What a call pays after that, before the host runs.
     pub schedule: HostSchedule,
+    /// As [`Function::room`], of the function v1 puts around the host call.
+    pub room: u16,
+}
+
+/// What the i64 operators of a function that v1 runs as calls of small helpers need of its two
+/// stacks: the most any one of them does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Helpers {
+    /// The nested calls: 0 without such an operator, 1, or 2 for a division or a remainder.
+    pub calls: u16,
+    /// The value-stack slots from the start of the function's frame to the end of the helper's.
+    pub slots: u16,
 }
 
 /// What a module holds of a function beside its signature.
@@ -74,6 +92,8 @@ pub(crate) struct Body {
     pub(crate) signature: u16,
     pub(crate) locals: u16,
     pub(crate) registers: u16,
+    pub(crate) room: u16,
+    pub(crate) helpers: Helpers,
     pub(crate) code: Vec<Instruction>,
 }
 
@@ -86,6 +106,8 @@ pub struct Function {
     results: u16,
     locals: u16,
     registers: u16,
+    room: u16,
+    helpers: Helpers,
     code: Vec<Instruction>,
 }
 
@@ -113,6 +135,17 @@ impl Function {
     /// The size of the function's frame in registers.
     pub fn registers(&self) -> u16 {
         self.registers
+    }
+
+    /// The value-stack slots v1 demands from the start of the frame on when it enters the
+    /// function: its params and the height v1's compiler reserves. It can be less or more than
+    /// [`Function::registers`].
+    pub fn room(&self) -> u16 {
+        self.room
+    }
+
+    pub fn helpers(&self) -> Helpers {
+        self.helpers
     }
 
     pub fn code(&self) -> &[Instruction] {
@@ -208,6 +241,10 @@ impl Module {
         if let Some(import) = imports.iter().position(|import| !payable(import)) {
             return Err(CheckError::ImportFuel { import });
         }
+        let too_high = |import: &Import| usize::from(import.room) > MAX_STACK_SLOTS;
+        if let Some(import) = imports.iter().position(too_high) {
+            return Err(CheckError::ImportRoom { import });
+        }
         check_memory(&memory)?;
         let null_or_function = |entry: &Option<u32>| {
             entry.is_none_or(|function| (function as usize) < functions.len())
@@ -265,6 +302,8 @@ impl Module {
     /// [`Error::FunctionTooLarge`] or [`Error::TooManyRegisters`] for a function past the
     /// instruction or register bound; [`Error::ModuleTooLarge`] for a module past `code_limit`;
     /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
+    /// [`Error::V1`] for a module inside the subset that v1's compiler refuses: a frame of more
+    /// than [`crate::N_MAX_STACK_SIZE`] slots, or v1's own code past `code_limit`;
     /// [`Error::Check`] for a memory that starts above its page limit, a data segment outside
     /// it, or a charge that can exceed [`MAX_CHARGE`].
     pub fn compile(
@@ -275,7 +314,15 @@ impl Module {
         import_linker: &ImportLinker,
         fuel: Option<FuelConfig>,
     ) -> Result<Self, Error> {
-        crate::v2::compiler::compile(wasm, entry, page_limit, code_limit, import_linker, fuel)
+        compile(
+            wasm,
+            entry,
+            page_limit,
+            code_limit,
+            import_linker,
+            fuel,
+            Snippets::Called,
+        )
     }
 
     pub fn metering(&self) -> Metering {
@@ -419,6 +466,8 @@ impl Context<'_> {
             signature,
             locals,
             registers,
+            room,
+            helpers,
             code,
         } = body;
         let types = self
@@ -432,8 +481,14 @@ impl Context<'_> {
             results: types.result_words() as u16,
             locals,
             registers,
+            room,
+            helpers,
             code,
         };
+        let room = room.max(helpers.slots);
+        if usize::from(room) > MAX_STACK_SLOTS {
+            return Err(FunctionRule::Room { room });
+        }
         if function.params as usize + locals as usize > registers as usize {
             return Err(FunctionRule::FrameTooSmall {
                 params: function.params,

@@ -1,6 +1,7 @@
 mod fuel;
 mod function;
 mod operator;
+mod stacks;
 #[cfg(test)]
 mod tests;
 
@@ -23,13 +24,25 @@ use wasmparser::{
     TypeSectionReader, ValType, ValidPayload, Validator,
 };
 
+/// Whether v1 runs the i64 operators it has no instructions for as calls of helpers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Snippets {
+    #[default]
+    Called,
+    /// v1's test setting `code_snippets` off: a function takes no more of v1's stacks than its
+    /// own frame.
+    #[cfg(any(test, feature = "v2-testgen"))]
+    Inlined,
+}
+
 /// Every index a `u16` operand names: functions, imports, signatures and global cells.
 const MAX_INDICES: usize = 1 << 16;
 
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
 /// translates every function into at most `code_limit` instructions in all; the entry is the
 /// function exported as `entry`, and `import_linker` resolves the imported ones. With `fuel` it
-/// charges for what it runs.
+/// charges for what it runs. v1's compiler then says how much of its value stack each function
+/// takes, and refuses what it refuses.
 pub(crate) fn compile(
     wasm: &[u8],
     entry: &str,
@@ -37,6 +50,7 @@ pub(crate) fn compile(
     code_limit: u32,
     import_linker: &ImportLinker,
     fuel: Option<FuelConfig>,
+    snippets: Snippets,
 ) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
@@ -46,6 +60,7 @@ pub(crate) fn compile(
     let mut allocations = FuncValidatorAllocations::default();
     let mut declarations = Declarations {
         fuel,
+        snippets,
         ..Declarations::default()
     };
     let mut parts = Parts {
@@ -111,6 +126,9 @@ pub(crate) fn compile(
         .ok_or(Error::Unsupported("an imported function as the entry"))?;
     parts.signatures = declarations.signatures;
     parts.imports = declarations.imports;
+    let v1 = stacks::config(entry, page_limit, code_limit, import_linker, fuel)
+        .with_code_snippets(snippets == Snippets::Called);
+    stacks::set_rooms(&mut parts, wasm, v1)?;
     Ok(Module::from_parts(parts)?)
 }
 
@@ -129,6 +147,7 @@ struct Declarations {
     /// The bytes the memory can have by its declaration alone, whatever the page limit.
     memory_bytes: u64,
     fuel: Option<FuelConfig>,
+    snippets: Snippets,
 }
 
 /// How code reads a Wasm global.
@@ -205,6 +224,8 @@ impl Declarations {
                 signature,
                 params_cost,
                 schedule,
+                // v1's compiler gives it once the whole module is translated
+                room: 0,
             });
             self.functions.push(ty);
         }

@@ -71,13 +71,15 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
         2, 0, 0, 0, 0x7f, 0x7e, 2, 0, 1, 0, 0x7f, 0x7f, 0x7f, // `note`, `hash`
         3, 0, 0, 0, 0x7f, 0x7e, 0x7f, 1, 0, 1, 0, 0x7f, 0x7f, // `write`, `main`
         3, 0, 0, 0, // three imports
-        0x03, 0x02, 0, 0, 0, 0, 3, 0, 0, 0, // `note`: three param words
+        0x03, 0x02, 0, 0, 0, 0, 3, 0, 0, 0, 3, 0, // `note`: three param words, three slots
         1, 7, 0, 0, 0, // a constant
-        0x04, 0x03, 0, 0, 1, 0, 2, 0, 0, 0, // `hash`: two
+        0x04, 0x03, 0, 0, 1, 0, 2, 0, 0, 0, 4, 0, // `hash`: two, and two more slots
         2, 1, 0, 2, 0, 0, 0, 3, 0, 0, 0, // linear in word 1
-        0x05, 0x04, 0, 0, 2, 0, 4, 0, 0, 0, // `write`: four
+        0x05, 0x04, 0, 0, 2, 0, 4, 0, 0, 0, 8, 0, // `write`: four, and four more
         3, 3, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, // quadratic in word 3
-        1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 2, 0, 0, 0, // one function of two instructions
+        1, 0, 0, 0, 3, 0, 0, 0, 2, 0, // one function
+        2, 0, 0, 0, 0, 0, // two slots, no helpers
+        2, 0, 0, 0, // two instructions
         0x07, 0, 0, 0, 3, 0, 0, 0, // Fuel 3
         0x84, 0, 0, 0, 1, 0, 0, 0, // Return r0, 1
     ];
@@ -87,7 +89,7 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
     assert_eq!(decode_error(&metering), DecodeError::UnknownMetering(3));
     let mut schedule = bytes;
     // the kind of `note`'s
-    schedule[52] = 4;
+    schedule[54] = 4;
     assert_eq!(decode_error(&schedule), DecodeError::UnknownSchedule(4));
 }
 
@@ -102,6 +104,7 @@ fn a_small_module_encodes_to_the_documented_bytes() {
         0, 0, 0, 0, // no imports
         1, 0, 0, 0, // one function
         0, 0, 0, 0, 3, 0, // signature, locals, registers
+        3, 0, 0, 0, 0, 0, // room, no helpers
         2, 0, 0, 0, // two instructions
         0x40, 0, 1, 0, 0, 0, 1, 0, // I32AddImm r1, r0, 1
         0x84, 0, 1, 0, 1, 0, 0, 0, // Return r1, 1
@@ -130,9 +133,10 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
         1, 0, 0, 0, 0x7e, // an i64 param
         1, 0, 0, 0, 0x08, 0x07, 0, 0, 0,
         0, // one import: the host's 0x708 of the first signature
-        0, 0, 0, 0, 0, // free of charge
+        0, 0, 0, 0, 5, 0, 0, // free of charge, five slots
         1, 0, 0, 0, 1, 0, 1, 0, 8,
         0, // one function of the second one, one local, eight registers
+        8, 0, 0, 0, 0, 0, // eight slots, no helpers
         8, 0, 0, 0, // eight instructions
         0x33, 1, 0, 0, 2, 0, 0, 0, // I64StoreLong r0, r2
         0x06, 0, 0, 0, 0x45, 0x23, 1, 0, // Offset 0x12345
@@ -159,7 +163,7 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
 }
 
 /// Where the first record of [`small`] starts in its encoding.
-const RECORDS: usize = 36;
+const RECORDS: usize = 42;
 
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
@@ -252,6 +256,8 @@ fn parts(params: u16, results: u16, registers: u16, code: Vec<Instruction>) -> P
             signature: 0,
             locals: 0,
             registers,
+            room: 0,
+            helpers: Helpers::default(),
             code,
         }],
         ..Parts::default()
@@ -275,6 +281,7 @@ fn free_import(signature: u16) -> Import {
         signature,
         params_cost: 0,
         schedule: HostSchedule::None,
+        room: 0,
     }
 }
 
@@ -413,6 +420,8 @@ fn the_check_bounds_the_frame_window_of_a_call() {
                     signature: 1,
                     locals: 0,
                     registers: 3,
+                    room: 0,
+                    helpers: Helpers::default(),
                     code: vec![Br { target: 0 }],
                 });
                 parts

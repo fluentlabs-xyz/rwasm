@@ -2,7 +2,7 @@
 
 use crate::v2::{
     module::{Body, Parts},
-    CheckError, Instruction, Module, Signature,
+    CheckError, Helpers, Instruction, Module, Signature,
     ValueType::I32,
 };
 use alloc::{vec, vec::Vec};
@@ -36,6 +36,9 @@ pub fn assemble(functions: Vec<Assembly>) -> Result<Module, CheckError> {
                 signature,
                 locals: function.locals,
                 registers: function.registers,
+                // the least v1 takes for such a frame
+                room: function.params + function.locals,
+                helpers: Helpers::default(),
                 code: function.code,
             })
             .collect(),
