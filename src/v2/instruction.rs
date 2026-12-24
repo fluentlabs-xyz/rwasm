@@ -6,7 +6,7 @@ use core::mem::size_of;
 pub type Reg = u16;
 
 /// An instruction index inside the function, absolute.
-pub type Target = u16;
+pub type Target = u32;
 
 /// The type of a Wasm value: an i32 occupies one register, an i64 two consecutive ones, its low
 /// word in the first; an operand names the first.
@@ -209,6 +209,11 @@ macro_rules! define_instructions {
         ///   params and results where `Call` has them; what it leaves of the caller's registers
         ///   from `base` on is unspecified past the results. It traps with `StackOverflow` where
         ///   a `Call` does, before the host sees it, and an error of the host ends the run.
+        /// - `HelperRoom`, `DivSRoom`: stand in a careful module before each i64 operator that v1
+        ///   runs as a call of a small helper, and trap with `StackOverflow` where that call does:
+        ///   where `calls` more nested ones, or a frame up to slot `slots` of the function's own,
+        ///   do not fit. `DivSRoom` is the signed division's, of `lhs` by `rhs`, which makes two
+        ///   nested calls but fails between them where the quotient is no i64.
         /// - `Fuel`: takes `cost` from the fuel left, or takes nothing and traps with `OutOfFuel`
         ///   where less is left.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.
@@ -247,13 +252,15 @@ macro_rules! define_instructions {
             BrEqz { cond: Reg, target: Target },
             BrNez { cond: Reg, target: Target },
             $(
-                $c_var { lhs: Reg, rhs: Reg, target: Target },
-                $ci_var { lhs: Reg, rhs: i16, target: Target },
+                $c_var { lhs: Reg, rhs: Reg, target: u16 },
+                $ci_var { lhs: Reg, rhs: i16, target: u16 },
             )*
             BrTable { index: Reg, len: u16 },
             Call { func: u16, base: Reg },
             CallIndirect { sig: u16, base: Reg, index: Reg },
             CallHost { import: u16, base: Reg },
+            HelperRoom { calls: u16, slots: u16 },
+            DivSRoom { lhs: Reg, rhs: Reg, slots: u16 },
             Fuel { cost: u32 },
             Return { base: Reg, count: u16 },
             Trap { code: TrapCode },
@@ -365,13 +372,13 @@ macro_rules! define_instructions {
         }
 
         impl CmpOp {
-            pub fn branch(self, lhs: Reg, rhs: Reg, target: Target) -> Instruction {
+            pub fn branch(self, lhs: Reg, rhs: Reg, target: u16) -> Instruction {
                 match self {
                     $( Self::$c_op => Instruction::$c_var { lhs, rhs, target }, )*
                 }
             }
 
-            pub fn branch_imm(self, lhs: Reg, rhs: i16, target: Target) -> Instruction {
+            pub fn branch_imm(self, lhs: Reg, rhs: i16, target: u16) -> Instruction {
                 match self {
                     $( Self::$c_op => Instruction::$ci_var { lhs, rhs, target }, )*
                 }
@@ -495,16 +502,18 @@ macro_rules! define_instructions {
                     Self::BrNez { cond, target } => Family::BrNez { cond, target },
                     $(
                         Self::$c_var { lhs, rhs, target } => {
-                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Reg(rhs), target }
+                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Reg(rhs), target: target.into() }
                         }
                         Self::$ci_var { lhs, rhs, target } => {
-                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Imm(rhs), target }
+                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Imm(rhs), target: target.into() }
                         }
                     )*
                     Self::BrTable { index, len } => Family::BrTable { index, len },
                     Self::Call { func, base } => Family::Call { func, base },
                     Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
                     Self::CallHost { import, base } => Family::CallHost { import, base },
+                    Self::HelperRoom { calls, slots } => Family::HelperRoom { calls, slots },
+                    Self::DivSRoom { lhs, rhs, slots } => Family::DivSRoom { lhs, rhs, slots },
                     Self::Fuel { cost } => Family::Fuel { cost },
                     Self::Return { base, count } => Family::Return { base, count },
                     Self::Trap { code } => Family::Trap { code },
@@ -543,6 +552,8 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::HelperRoom { .. }
+                    | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
@@ -552,15 +563,17 @@ macro_rules! define_instructions {
                 true
             }
 
-            /// Redirects the branch target of this instruction; `false` for one that has none.
+            /// Redirects the branch target of this instruction; `false` for one that has none. A
+            /// compare-branch keeps the low half of `to`: it stands only in a function that has no
+            /// target above that.
             pub(crate) fn set_target(&mut self, to: Target) -> bool {
                 match self {
                     Self::Br { target }
                     | Self::BrEqz { target, .. }
                     | Self::BrNez { target, .. } => *target = to,
                     $(
-                        Self::$c_var { target, .. } => *target = to,
-                        Self::$ci_var { target, .. } => *target = to,
+                        Self::$c_var { target, .. } => *target = to as u16,
+                        Self::$ci_var { target, .. } => *target = to as u16,
                     )*
                     Self::Const { .. }
                     | Self::Move { .. }
@@ -578,6 +591,8 @@ macro_rules! define_instructions {
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
                     | Self::CallHost { .. }
+                    | Self::HelperRoom { .. }
+                    | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
@@ -633,6 +648,8 @@ impl Instruction {
             | Family::Call { .. }
             | Family::CallIndirect { .. }
             | Family::CallHost { .. }
+            | Family::HelperRoom { .. }
+            | Family::DivSRoom { .. }
             | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => None,
@@ -732,6 +749,9 @@ impl Instruction {
             Family::BrCmp {
                 lhs, rhs: right, ..
             } => [Some((lhs, I32, Read)), rhs(right, I32), None],
+            Family::DivSRoom { lhs, rhs, .. } => {
+                [Some((lhs, I64, Read)), Some((rhs, I64, Read)), None]
+            }
             Family::BrTable { index, .. } | Family::CallIndirect { index, .. } => {
                 [Some((index, I32, Read)), None, None]
             }
@@ -739,6 +759,7 @@ impl Instruction {
             | Family::Br { .. }
             | Family::Call { .. }
             | Family::CallHost { .. }
+            | Family::HelperRoom { .. }
             | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => [None; 3],
@@ -886,6 +907,15 @@ pub enum Family {
     CallHost {
         import: u16,
         base: Reg,
+    },
+    HelperRoom {
+        calls: u16,
+        slots: u16,
+    },
+    DivSRoom {
+        lhs: Reg,
+        rhs: Reg,
+        slots: u16,
     },
     Fuel {
         cost: u32,
@@ -1125,6 +1155,22 @@ mod tests {
             (
                 Instruction::CallHost { import: 1, base: 2 },
                 Family::CallHost { import: 1, base: 2 },
+            ),
+            (
+                Instruction::HelperRoom { calls: 1, slots: 2 },
+                Family::HelperRoom { calls: 1, slots: 2 },
+            ),
+            (
+                Instruction::DivSRoom {
+                    lhs: 1,
+                    rhs: 2,
+                    slots: 3,
+                },
+                Family::DivSRoom {
+                    lhs: 1,
+                    rhs: 2,
+                    slots: 3,
+                },
             ),
             (Instruction::Fuel { cost: 7 }, Family::Fuel { cost: 7 }),
             (Instruction::Br { target: 4 }, Family::Br { target: 4 }),

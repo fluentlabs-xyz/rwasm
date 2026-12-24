@@ -8,7 +8,7 @@ mod tests;
 use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
-        module::{DataSegment, Import, Memory, Parts, Signature},
+        module::{Care, DataSegment, Import, Memory, Parts, Signature},
         Error, FuelConfig, HostSchedule, Metering, Module, ValueType,
     },
     CompilationConfig, ImportLinker, ImportName, N_BYTES_PER_MEMORY_PAGE,
@@ -19,21 +19,28 @@ use function::FunctionTranslator;
 use hashbrown::HashMap;
 use wasmparser::{
     ConstExpr, DataKind, DataSectionReader, ElementItems, ElementKind, ElementSectionReader,
-    ExternalKind, FuncType, FuncValidatorAllocations, GlobalSectionReader, ImportSectionReader,
-    MemorySectionReader, Parser, Payload, RefType, TableInit, TableSectionReader, TypeRef,
-    TypeSectionReader, ValType, ValidPayload, Validator,
+    ExternalKind, FuncToValidate, FuncType, FuncValidatorAllocations, GlobalSectionReader,
+    ImportSectionReader, MemorySectionReader, Parser, Payload, RefType, TableInit,
+    TableSectionReader, TypeRef, TypeSectionReader, ValType, ValidPayload, Validator,
 };
 
-/// Whether v1 runs the i64 operators it has no instructions for as calls of helpers.
+/// What the code does about the helpers v1 calls for the i64 operators it has no instructions for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Snippets {
+pub(crate) enum HelperCalls {
+    /// As in a [`Care::Plain`] module.
     #[default]
-    Called,
+    Untested,
+    /// As in a [`Care::Careful`] one.
+    Tested,
     /// v1's test setting `code_snippets` off: a function takes no more of v1's stacks than its
     /// own frame.
     #[cfg(any(test, feature = "v2-testgen"))]
     Inlined,
 }
+
+/// The most instructions of a function with compare-branches: their `u16` target reaches every one
+/// of them.
+const MAX_JOINED: usize = 1 << 16;
 
 /// Every index a `u16` operand names: functions, imports, signatures and global cells.
 const MAX_INDICES: usize = 1 << 16;
@@ -50,7 +57,7 @@ pub(crate) fn compile(
     code_limit: u32,
     import_linker: &ImportLinker,
     fuel: Option<FuelConfig>,
-    snippets: Snippets,
+    helper_calls: HelperCalls,
 ) -> Result<Module, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
@@ -60,10 +67,16 @@ pub(crate) fn compile(
     let mut allocations = FuncValidatorAllocations::default();
     let mut declarations = Declarations {
         fuel,
-        snippets,
+        helper_calls,
         ..Declarations::default()
     };
     let mut parts = Parts {
+        care: match helper_calls {
+            HelperCalls::Untested => Care::Plain,
+            HelperCalls::Tested => Care::Careful,
+            #[cfg(any(test, feature = "v2-testgen"))]
+            HelperCalls::Inlined => Care::Plain,
+        },
         metering: match fuel {
             None => Metering::Off,
             Some(fuel) if fuel.bulk_operations => Metering::OperatorsAndBulk,
@@ -112,13 +125,24 @@ pub(crate) fn compile(
             _ => {}
         }
         if let ValidPayload::Func(to_validate, body) = valid {
-            let mut validator = to_validate.into_validator(allocations);
-            let signature = declarations.signature_of_function(validator.index())?;
-            let function = FunctionTranslator::new(&declarations, signature, code_left)
-                .translate(&mut validator, &body)?;
-            code_left -= function.code.len();
+            let signature = declarations.signature_of_function(to_validate.index)?;
+            let mut translate = |joins| {
+                let to_validate = FuncToValidate {
+                    resources: to_validate.resources.clone(),
+                    ..to_validate
+                };
+                let mut validator = to_validate.into_validator(core::mem::take(&mut allocations));
+                let function = FunctionTranslator::new(&declarations, signature, code_left, joins)
+                    .translate(&mut validator, &body);
+                allocations = validator.into_allocations();
+                function
+            };
+            let (mut function, mut counted) = translate(true)?;
+            if function.code.len() > MAX_JOINED {
+                (function, counted) = translate(false)?;
+            }
+            code_left -= counted;
             parts.functions.push(function);
-            allocations = validator.into_allocations();
         }
     }
     parts.entry = declarations
@@ -126,8 +150,13 @@ pub(crate) fn compile(
         .ok_or(Error::Unsupported("an imported function as the entry"))?;
     parts.signatures = declarations.signatures;
     parts.imports = declarations.imports;
-    let v1 = stacks::config(entry, page_limit, code_limit, import_linker, fuel)
-        .with_code_snippets(snippets == Snippets::Called);
+    let v1 = stacks::config(entry, page_limit, code_limit, import_linker, fuel).with_code_snippets(
+        match helper_calls {
+            HelperCalls::Untested | HelperCalls::Tested => true,
+            #[cfg(any(test, feature = "v2-testgen"))]
+            HelperCalls::Inlined => false,
+        },
+    );
     stacks::set_rooms(&mut parts, wasm, v1)?;
     Ok(Module::from_parts(parts)?)
 }
@@ -150,7 +179,7 @@ struct Declarations {
     /// The bytes the memory can have by its declaration alone, whatever the page limit.
     memory_bytes: u64,
     fuel: Option<FuelConfig>,
-    snippets: Snippets,
+    helper_calls: HelperCalls,
 }
 
 /// How code reads a Wasm global.

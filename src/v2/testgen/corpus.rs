@@ -675,4 +675,4 @@ pub fn host_cases() -> Vec<Case> {
 /// `main(rounds)` grows the memory by pages that pass v1's guard, are paid and do not fit: each
 /// round costs [`GROW_FUEL`] and what its operators do, and moves nothing.
 pub use fuel::{EXPENSIVE_GROWS, GROW_FUEL};
-pub use stacks::{at_the_end, NEAR_THE_END};
+pub use stacks::{at_the_end, helper_cases, long_cases, NEAR_THE_END};

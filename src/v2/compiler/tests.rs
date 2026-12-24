@@ -3,10 +3,10 @@ use crate::{
     v2::{
         module::Signature,
         testgen::{
-            corpus::{ARITH_LOOP, COLLATZ, FIB},
+            corpus::{self, ARITH_LOOP, COLLATZ, FIB},
             host,
         },
-        CheckError, Error, FuelConfig, Helpers, HostSchedule, Import,
+        Care, CheckError, Error, Family, FuelConfig, Helpers, HostSchedule, Import,
         Instruction::{self, *},
         Module, ValueType,
     },
@@ -26,6 +26,7 @@ fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error
         N_DEFAULT_MAX_CODE_LEN,
         import_linker,
         None,
+        Care::Plain,
     )
 }
 
@@ -770,6 +771,7 @@ fn bounds_the_instructions_of_all_functions_together() {
             code_limit,
             &ImportLinker::default(),
             None,
+            Care::Plain,
         )
     };
     let module = compile(N_DEFAULT_MAX_CODE_LEN).unwrap();
@@ -801,22 +803,112 @@ fn stops_at_the_limit_where_branches_carry_many_values() {
     assert!(matches!(compile(&wat), Err(Error::ModuleTooLarge)));
 }
 
+/// How `module` is compiled with `care` under `limit` instructions.
+fn compile_careful(wat: &str, care: Care, limit: u32) -> Result<Module, Error> {
+    Module::compile(
+        &wat::parse_str(wat).unwrap(),
+        "main",
+        N_DEFAULT_MAX_MEMORY_PAGES,
+        limit,
+        &host::import_linker(),
+        None,
+        care,
+    )
+}
+
+fn is_room(instruction: &Instruction) -> bool {
+    matches!(instruction, HelperRoom { .. } | DivSRoom { .. })
+}
+
+/// The careful code is the plain one with a test before each operator that v1 runs as a helper.
 #[test]
-fn rejects_a_function_past_the_instruction_bound() {
-    // each `local.get 0 local.set 1` is one `Move`
-    let body = "local.get 0 local.set 1 ".repeat(1 << 16);
-    let result = compile(&format!(
-        r#"(module (func (export "main") (param i32) (local i32) {body}))"#
-    ));
-    assert!(
-        matches!(
-            result,
-            Err(Error::FunctionTooLarge {
-                instructions: 65537
-            })
-        ),
-        "{result:?}"
+fn a_careful_module_adds_a_test_per_helper_and_nothing_else() {
+    let wat = r#"(module (func (export "main") (param i64 i64) (result i64)
+        local.get 0 local.get 1 i64.add i64.const 3 i64.mul
+        local.get 1 i64.div_s local.get 0 i64.xor local.get 1 i64.rem_u i64.const 5 i64.div_s))"#;
+    let limit = N_DEFAULT_MAX_CODE_LEN;
+    let plain = compile_careful(wat, Care::Plain, limit).unwrap();
+    let careful = compile_careful(wat, Care::Careful, limit).unwrap();
+    assert_eq!((plain.care(), careful.care()), (Care::Plain, Care::Careful));
+    let [plain, careful] = [&plain, &careful].map(|module| module.entry_function());
+    assert!(!plain.code().iter().any(is_room));
+    let (rooms, code): (Vec<_>, Vec<_>) = careful.code().iter().copied().partition(is_room);
+    assert_eq!(code, plain.code());
+    // params of four slots, both operands and what the helper reserves
+    assert_eq!(
+        rooms,
+        [
+            HelperRoom {
+                calls: 1,
+                slots: 4 + 4 + 4
+            },
+            HelperRoom {
+                calls: 1,
+                slots: 4 + 4 + 5
+            },
+            DivSRoom {
+                lhs: 4,
+                rhs: 2,
+                slots: 4 + 4 + 13
+            },
+            HelperRoom {
+                calls: 2,
+                slots: 4 + 4 + 8
+            },
+            HelperRoom {
+                calls: 2,
+                slots: 4 + 4 + 13
+            },
+        ]
     );
+    assert_eq!(careful.helpers(), plain.helpers());
+    assert_eq!(
+        careful.helpers(),
+        Helpers {
+            calls: 2,
+            slots: 21
+        }
+    );
+}
+
+/// The code limit admits a careful module exactly where it admits the plain one, also where only
+/// the careful one is too long for compare-branches.
+#[test]
+fn the_code_limit_does_not_count_what_a_careful_module_adds() {
+    let mut wats: Vec<String> = corpus::long_cases()
+        .into_iter()
+        .map(|case| case.wat)
+        .collect();
+    wats.push(format!(
+        r#"(module (func (export "main") (result i64) i64.const {} i64.const -1 i64.div_s))"#,
+        i64::MIN
+    ));
+    for wat in &wats {
+        let compile = |care, limit| compile_careful(wat, care, limit);
+        let refused = |care, limit| matches!(compile(care, limit), Err(Error::ModuleTooLarge));
+        let (mut low, mut high) = (0, N_DEFAULT_MAX_CODE_LEN);
+        while high - low > 1 {
+            let limit = (low + high) / 2;
+            if refused(Care::Plain, limit) {
+                low = limit;
+            } else {
+                high = limit;
+            }
+        }
+        assert!(refused(Care::Careful, low), "{low}");
+        assert!(!refused(Care::Careful, high), "{high}");
+    }
+    let split = |care, wat| {
+        let module = compile_careful(wat, care, N_DEFAULT_MAX_CODE_LEN).unwrap();
+        module.functions().iter().any(|function| {
+            let mut code = function.code().iter();
+            function.code().len() > 1 << 16
+                && !code.any(|instruction| matches!(instruction.family(), Family::BrCmp { .. }))
+        })
+    };
+    // 40,000 additions, and 70,000 steps
+    assert!(!split(Care::Plain, &wats[0]) && split(Care::Careful, &wats[0]));
+    assert!(split(Care::Plain, &wats[1]));
 }
 
 #[test]
@@ -852,6 +944,7 @@ fn compile_metered(
         N_DEFAULT_MAX_CODE_LEN,
         import_linker,
         Some(fuel),
+        Care::Plain,
     )
 }
 

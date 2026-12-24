@@ -15,7 +15,7 @@ pub use assembly::{assemble, Assembly};
 
 use crate::{
     v2::{
-        compiler::{compile, Snippets},
+        compiler::{compile, HelperCalls},
         Error, FuelConfig,
         ValueType::{self, I32, I64},
     },
@@ -42,7 +42,7 @@ pub fn compile_inlined(
         code_limit,
         import_linker,
         fuel,
-        Snippets::Inlined,
+        HelperCalls::Inlined,
     )
 }
 

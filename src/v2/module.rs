@@ -4,7 +4,7 @@ mod tests;
 
 use crate::{
     v2::{
-        compiler::{compile, Snippets},
+        compiler::{compile, HelperCalls},
         Access, CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction,
         Metering, Reg, ValueType, MAX_CHARGE,
     },
@@ -14,9 +14,6 @@ use crate::{
 use alloc::vec::Vec;
 pub use codec::RWASM_VERSION_V2;
 use core::ops::Range;
-
-/// The most instructions a function holds: a `u16` target reaches every one of them.
-pub const MAX_INSTRUCTIONS: usize = 1 << 16;
 
 /// The most registers a function's frame holds: every register is named by a `u16` operand.
 pub const MAX_REGISTERS: usize = u16::MAX as usize;
@@ -74,6 +71,18 @@ pub struct Import {
     pub schedule: HostSchedule,
     /// As [`Function::room`], of the function v1 puts around the host call.
     pub room: u16,
+}
+
+/// What a module does about the small helpers v1 calls for most i64 operators, which take room on
+/// v1's two stacks and overflow them near their ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Care {
+    /// Nothing: a run that comes to where a helper of an entered function might not fit ends with
+    /// [`Error::NeedsCare`], which is no outcome of the program.
+    #[default]
+    Plain,
+    /// It tests before each such operator, so every run ends as on v1.
+    Careful,
 }
 
 /// What the i64 operators of a function that v1 runs as calls of small helpers need of its two
@@ -174,6 +183,7 @@ pub struct DataSegment {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Parts {
     pub(crate) metering: Metering,
+    pub(crate) care: Care,
     pub(crate) entry: u32,
     pub(crate) signatures: Vec<Signature>,
     pub(crate) imports: Vec<Import>,
@@ -192,6 +202,7 @@ pub(crate) struct Parts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     metering: Metering,
+    care: Care,
     entry: u32,
     signatures: Vec<Signature>,
     imports: Vec<Import>,
@@ -206,6 +217,7 @@ impl Module {
     pub(crate) fn from_parts(parts: Parts) -> Result<Self, CheckError> {
         let Parts {
             metering,
+            care,
             entry,
             signatures,
             imports,
@@ -254,6 +266,7 @@ impl Module {
         }
         let context = Context {
             metering,
+            care,
             signatures: &signatures,
             imports: &imports,
             functions: functions.iter().map(|body| body.signature).collect(),
@@ -269,6 +282,7 @@ impl Module {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             metering,
+            care,
             entry,
             signatures,
             imports,
@@ -287,7 +301,8 @@ impl Module {
     /// called with, and its type, as it does for v1; a module without imports takes an empty one.
     ///
     /// Its functions hold at most `code_limit` instructions together: compilation stops at the
-    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
+    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`]. What a careful module
+    /// has beside the plain one is not counted, so the limit admits both or neither.
     ///
     /// With a `fuel` the module charges for what it runs, for its operators and for what the
     /// config names beside them; without one it charges nothing and holds no `Fuel`.
@@ -299,8 +314,8 @@ impl Module {
     /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
     /// with another type; [`Error::ImportSchedule`] for one whose schedule cannot be charged;
     /// [`Error::MissingEntry`] if no function is exported as `entry`;
-    /// [`Error::FunctionTooLarge`] or [`Error::TooManyRegisters`] for a function past the
-    /// instruction or register bound; [`Error::ModuleTooLarge`] for a module past `code_limit`;
+    /// [`Error::TooManyRegisters`] for a function past the register bound;
+    /// [`Error::ModuleTooLarge`] for a module past `code_limit`;
     /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
     /// [`Error::V1`] for a module inside the subset that v1's compiler refuses: a frame of more
     /// than [`crate::N_MAX_STACK_SIZE`] slots, or v1's own code past `code_limit`;
@@ -313,6 +328,7 @@ impl Module {
         code_limit: u32,
         import_linker: &ImportLinker,
         fuel: Option<FuelConfig>,
+        care: Care,
     ) -> Result<Self, Error> {
         compile(
             wasm,
@@ -321,12 +337,19 @@ impl Module {
             code_limit,
             import_linker,
             fuel,
-            Snippets::Called,
+            match care {
+                Care::Plain => HelperCalls::Untested,
+                Care::Careful => HelperCalls::Tested,
+            },
         )
     }
 
     pub fn metering(&self) -> Metering {
         self.metering
+    }
+
+    pub fn care(&self) -> Care {
+        self.care
     }
 
     /// The index of the function [`crate::v2::Instance`] runs.
@@ -416,6 +439,8 @@ impl Module {
             | Family::BrNez { .. }
             | Family::BrCmp { .. }
             | Family::BrTable { .. }
+            | Family::HelperRoom { .. }
+            | Family::DivSRoom { .. }
             | Family::Fuel { .. }
             | Family::Trap { .. } => [None, None, None],
         };
@@ -453,6 +478,7 @@ fn check_memory(memory: &Memory) -> Result<(), CheckError> {
 /// What the code of a function may name in its module.
 struct Context<'a> {
     metering: Metering,
+    care: Care,
     signatures: &'a [Signature],
     imports: &'a [Import],
     /// The signature of each function.
@@ -497,8 +523,8 @@ impl Context<'_> {
             });
         }
         let len = function.code.len();
-        if len == 0 || len > MAX_INSTRUCTIONS {
-            return Err(FunctionRule::CodeLength { len });
+        if len == 0 {
+            return Err(FunctionRule::NoCode);
         }
         for pc in 0..len {
             self.check_instruction(&function, pc)?;
@@ -530,6 +556,8 @@ impl Context<'_> {
             | Family::Call { .. }
             | Family::CallIndirect { .. }
             | Family::CallHost { .. }
+            | Family::HelperRoom { .. }
+            | Family::DivSRoom { .. }
             | Family::Fuel { .. } => Err(FunctionRule::NoTerminator),
         }
     }
@@ -538,6 +566,7 @@ impl Context<'_> {
         let Function {
             results,
             registers,
+            helpers,
             code,
             ..
         } = function;
@@ -600,6 +629,12 @@ impl Context<'_> {
                     return Err(FunctionRule::MissingOffset { pc });
                 }
             }
+            Family::HelperRoom { calls, slots } => {
+                self.check_helper(pc, *helpers, Helpers { calls, slots })?;
+            }
+            Family::DivSRoom { slots, .. } => {
+                self.check_helper(pc, *helpers, Helpers { calls: 2, slots })?;
+            }
             Family::Fuel { cost } => {
                 if !self.metering.is_on() || cost > MAX_CHARGE {
                     return Err(FunctionRule::FuelCharge { pc });
@@ -628,6 +663,16 @@ impl Context<'_> {
             | Family::BrNez { .. }
             | Family::BrCmp { .. }
             | Family::Trap { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// A module tests for a helper only if it is careful, and the function's `helpers`, which say
+    /// how far from the ends of the stacks no test is needed, cover the one tested for.
+    fn check_helper(&self, pc: usize, helpers: Helpers, one: Helpers) -> Result<(), FunctionRule> {
+        let covered = one.calls <= helpers.calls && one.slots <= helpers.slots;
+        if self.care != Care::Careful || !covered {
+            return Err(FunctionRule::Helper { pc });
         }
         Ok(())
     }

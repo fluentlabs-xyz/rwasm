@@ -15,6 +15,10 @@ fn compile(wat: &str) -> Module {
 }
 
 fn compile_with(wat: &str, fuel: Option<FuelConfig>) -> Module {
+    compile_as(wat, fuel, Care::Plain)
+}
+
+fn compile_as(wat: &str, fuel: Option<FuelConfig>, care: Care) -> Module {
     let wasm = wat::parse_str(wat).unwrap();
     Module::compile(
         &wasm,
@@ -23,6 +27,7 @@ fn compile_with(wat: &str, fuel: Option<FuelConfig>) -> Module {
         N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
         fuel,
+        care,
     )
     .unwrap()
 }
@@ -38,13 +43,15 @@ fn small() -> Module {
 fn every_corpus_module_round_trips() {
     for case in corpus::cases().into_iter().chain(corpus::host_cases()) {
         for fuel in [None, Some(FuelConfig::default()), Some(EVERY_CHARGE)] {
-            let module = compile_with(&case.wat, fuel);
-            assert_eq!(
-                Module::decode(&module.encode()).unwrap(),
-                module,
-                "{}",
-                case.name
-            );
+            for care in [Care::Plain, Care::Careful] {
+                let module = compile_as(&case.wat, fuel, care);
+                assert_eq!(
+                    Module::decode(&module.encode()).unwrap(),
+                    module,
+                    "{}",
+                    case.name
+                );
+            }
         }
     }
 }
@@ -66,7 +73,7 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
     );
     let bytes = module.encode();
     let expected: &[u8] = &[
-        0xef, 0x52, 0x02, 0x02, 0, 0, 0, 0, // header, metered with bulk operations, entry
+        0xef, 0x52, 0x02, 0x02, 0, 0, 0, 0, 0, // header, metered with bulk operations, entry
         4, 0, 0, 0, // four signatures
         2, 0, 0, 0, 0x7f, 0x7e, 2, 0, 1, 0, 0x7f, 0x7f, 0x7f, // `note`, `hash`
         3, 0, 0, 0, 0x7f, 0x7e, 0x7f, 1, 0, 1, 0, 0x7f, 0x7f, // `write`, `main`
@@ -89,15 +96,94 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
     assert_eq!(decode_error(&metering), DecodeError::UnknownMetering(3));
     let mut schedule = bytes;
     // the kind of `note`'s
-    schedule[54] = 4;
+    schedule[55] = 4;
     assert_eq!(decode_error(&schedule), DecodeError::UnknownSchedule(4));
+}
+
+#[test]
+fn branches_and_tests_for_helpers_encode_to_the_documented_records() {
+    let helpers = Helpers {
+        calls: 2,
+        slots: 0x103,
+    };
+    let code = vec![
+        BrEqz { cond: 1, target: 3 },
+        HelperRoom {
+            calls: 1,
+            slots: 0x102,
+        },
+        DivSRoom {
+            lhs: 1,
+            rhs: 2,
+            slots: 0x103,
+        },
+        BrNez { cond: 1, target: 4 },
+        BrLtSImm {
+            lhs: 1,
+            rhs: -1,
+            target: 5,
+        },
+        Br { target: 0 },
+    ];
+    let mut parts = parts(0, 0, 4, code);
+    parts.care = Care::Careful;
+    parts.functions[0].helpers = helpers;
+    let module = Module::from_parts(parts).unwrap();
+    let expected: &[u8] = &[
+        0x81, 0, 1, 0, 3, 0, 0, 0, // BrEqz r1, 3
+        0x08, 0, 1, 0, 2, 1, 0, 0, // HelperRoom 1, 0x102
+        0x09, 0, 1, 0, 2, 0, 3, 1, // DivSRoom r1, r2, 0x103
+        0x82, 0, 1, 0, 4, 0, 0, 0, // BrNez r1, 4
+        0x72, 0, 1, 0, 0xff, 0xff, 5, 0, // BrLtSImm r1, -1, 5
+        0x80, 0, 0, 0, 0, 0, 0, 0, // Br 0
+    ];
+    let bytes = module.encode();
+    let at = bytes
+        .windows(expected.len())
+        .position(|window| window == expected);
+    let at = at.unwrap_or_else(|| panic!("{bytes:02x?}"));
+    assert_eq!(Module::decode(&bytes).unwrap(), module);
+    // a target has 32 bits, those of the compare-branches 16
+    let mut far = bytes.clone();
+    far[at + 6] = 1;
+    let rule = |bytes: &[u8]| match Module::decode(bytes) {
+        Err(Error::Check(CheckError::Function { function: 0, rule })) => rule,
+        other => panic!("expected a broken rule, got {other:?}"),
+    };
+    let target = 0x1_0003;
+    assert_eq!(rule(&far), FunctionRule::TargetOutOfRange { pc: 0, target });
+    let mut plain = bytes;
+    plain[4] = 0;
+    assert_eq!(rule(&plain), FunctionRule::Helper { pc: 1 });
+}
+
+/// The branches on both stacks' ends rest on what a function says of its helpers.
+#[test]
+fn the_check_rejects_a_test_for_a_helper_past_what_the_function_says() {
+    let helpers = Helpers { calls: 1, slots: 9 };
+    let careful = |instruction| {
+        let mut parts = parts(0, 0, 4, vec![instruction, RETURN_NOTHING]);
+        parts.care = Care::Careful;
+        parts.functions[0].helpers = helpers;
+        parts
+    };
+    let room = |calls, slots| HelperRoom { calls, slots };
+    let div = |slots| DivSRoom {
+        lhs: 0,
+        rhs: 2,
+        slots,
+    };
+    assert!(Module::from_parts(careful(room(1, 9))).is_ok());
+    for past in [room(2, 9), room(1, 10), div(9)] {
+        assert_eq!(rule(careful(past)), FunctionRule::Helper { pc: 0 });
+    }
 }
 
 #[test]
 fn a_small_module_encodes_to_the_documented_bytes() {
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, // magic, version 2
-        0,    // not metered
+        0, 0, // not metered, plain
         0, 0, 0, 0, // entry
         1, 0, 0, 0, // one signature
         1, 0, 1, 0, 0x7f, 0x7f, // one param and one result, both i32
@@ -127,7 +213,7 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
               local.get 0 i32.const 4 local.get 0 call $mix drop))"#,
     );
     let expected: &[u8] = &[
-        0xef, 0x52, 0x02, 0, 0, 0, 0, 0, // header, not metered, entry
+        0xef, 0x52, 0x02, 0, 0, 0, 0, 0, 0, // header, not metered, plain, entry
         2, 0, 0, 0, // two signatures
         3, 0, 1, 0, 0x7e, 0x7f, 0x7e, 0x7e, // i64, i32 and i64 params, an i64 result
         1, 0, 0, 0, 0x7e, // an i64 param
@@ -163,7 +249,7 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
 }
 
 /// Where the first record of [`small`] starts in its encoding.
-const RECORDS: usize = 42;
+const RECORDS: usize = 43;
 
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
@@ -191,6 +277,9 @@ fn decoding_rejects_malformed_bytes() {
         decode_error(&bytes[..bytes.len() - 1]),
         DecodeError::UnexpectedEnd
     );
+    let mut care = bytes.clone();
+    care[4] = 2;
+    assert_eq!(decode_error(&care), DecodeError::UnknownCare(2));
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert_eq!(decode_error(&trailing), DecodeError::TrailingBytes);
@@ -209,11 +298,11 @@ fn decoding_rejects_malformed_bytes() {
     assert_eq!(decode_error(&trap), DecodeError::UnknownTrapCode(0x42));
     // the result type of the only signature
     let mut float = bytes.clone();
-    float[17] = 0x7d;
+    float[18] = 0x7d;
     assert_eq!(decode_error(&float), DecodeError::UnknownValueType(0x7d));
     // a signature count no input of this size holds
     let mut count = bytes;
-    count[8..12].fill(0xff);
+    count[9..13].fill(0xff);
     assert_eq!(decode_error(&count), DecodeError::UnexpectedEnd);
 }
 
@@ -544,17 +633,8 @@ fn the_check_rejects_a_frame_smaller_than_params_and_locals() {
 }
 
 #[test]
-fn the_check_rejects_empty_and_oversized_code() {
-    assert_eq!(
-        rule(parts(0, 0, 0, vec![])),
-        FunctionRule::CodeLength { len: 0 }
-    );
-    let mut code = vec![Br { target: 0 }; MAX_INSTRUCTIONS];
-    code.push(RETURN_NOTHING);
-    assert_eq!(
-        rule(parts(0, 0, 0, code)),
-        FunctionRule::CodeLength { len: 65537 }
-    );
+fn the_check_rejects_empty_code() {
+    assert_eq!(rule(parts(0, 0, 0, vec![])), FunctionRule::NoCode);
 }
 
 macro_rules! register_operands {
@@ -592,6 +672,8 @@ macro_rules! register_operands {
             (I32, |r| BrEqz { cond: r, target: 0 }),
             (I32, |r| BrNez { cond: r, target: 0 }),
             (I32, |r| BrTable { index: r, len: 1 }),
+            (I64, |r| DivSRoom { lhs: r, rhs: 0, slots: 0 }),
+            (I64, |r| DivSRoom { lhs: 0, rhs: r, slots: 0 }),
             (I32, |r| CallIndirect { sig: 0, base: 0, index: r }),
             $(
                 (I32, |r| $u_var { dst: r, src: 0 }),
@@ -661,10 +743,11 @@ fn the_check_bounds_every_register_operand_of_every_instruction() {
             } else {
                 Br { target: 2 }
             };
-            Parts {
-                globals: vec![0],
-                ..parts(0, 0, 4, vec![operand(reg), next, RETURN_NOTHING])
-            }
+            let mut parts = parts(0, 0, 4, vec![operand(reg), next, RETURN_NOTHING]);
+            parts.globals = vec![0];
+            parts.care = Care::Careful;
+            parts.functions[0].helpers.calls = 2;
+            parts
         };
         let last = 4 - ty.words() as u16;
         assert_eq!(check(module(last)), Ok(()), "{:?}", operand(last));

@@ -7,7 +7,7 @@ use crate::{
     v2::{
         module::{Body, Parts, Signature},
         testgen::{
-            corpus, generate, generate_with_host,
+            compile_inlined, corpus, generate, generate_with_host,
             host::{self, Host},
         },
         FuelConfig, Function, Helpers, ValueType,
@@ -25,16 +25,45 @@ use alloc::{
 /// The results of `main`, or its trap, and the memory it left.
 type Outcome = (Result<Vec<i32>, TrapCode>, Vec<u8>);
 
+/// How the two versions treat the helpers that v1 calls for i64 operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Helping {
+    /// v1 calls them, and v2 ends where one might not fit.
+    Plain,
+    /// v1 calls them, and v2 tests for each.
+    Careful,
+    /// v1 has them in its functions.
+    Inlined,
+}
+
+const HELPING: [Helping; 3] = [Helping::Plain, Helping::Careful, Helping::Inlined];
+
+/// What a [`Pair`] found.
+#[derive(Default)]
+struct Found {
+    differences: Vec<String>,
+    /// The fuel v1 consumed.
+    consumed: u64,
+    /// Whether v2 ended without an outcome.
+    needs_care: bool,
+}
+
 /// A program compiled for v1 and for v2 with the same charges.
 struct Pair {
     wasm: Vec<u8>,
     page_limit: u32,
+    helping: Helping,
     v1: StrategyDefinition,
     v2: Module,
 }
 
 impl Pair {
-    fn compile(wasm: &[u8], page_limit: u32, fuel: Option<FuelConfig>) -> Result<Self, Error> {
+    fn compile(
+        wasm: &[u8],
+        page_limit: u32,
+        fuel: Option<FuelConfig>,
+        helping: Helping,
+    ) -> Result<Self, Error> {
         let further = fuel.unwrap_or_default();
         let config = CompilationConfig::default()
             .with_entrypoint_name("main".into())
@@ -43,19 +72,21 @@ impl Pair {
             .with_consume_fuel_for_params_and_locals(further.params_and_locals)
             .with_builtins_consume_fuel(further.host_schedules)
             .with_max_allowed_memory_pages(page_limit)
+            .with_code_snippets(helping != Helping::Inlined)
             .with_import_linker(Arc::new(host::import_linker()));
+        let limit = N_DEFAULT_MAX_CODE_LEN;
+        let linker = host::import_linker();
+        let v2 = |care| Module::compile(wasm, "main", page_limit, limit, &linker, fuel, care);
         Ok(Self {
             wasm: wasm.to_vec(),
             page_limit,
+            helping,
             v1: StrategyDefinition::new_as_rwasm(config, wasm).expect("v1 compiles"),
-            v2: Module::compile(
-                wasm,
-                "main",
-                page_limit,
-                N_DEFAULT_MAX_CODE_LEN,
-                &host::import_linker(),
-                fuel,
-            )?,
+            v2: match helping {
+                Helping::Plain => v2(Care::Plain),
+                Helping::Careful => v2(Care::Careful),
+                Helping::Inlined => compile_inlined(wasm, "main", page_limit, limit, &linker, fuel),
+            }?,
         })
     }
 
@@ -71,24 +102,41 @@ impl Pair {
 
     /// Runs the program on every input in turn, on one instance of v1 and one of v2 that keep
     /// their memory, globals, fuel and log of host calls between runs, and describes each
-    /// disagreement. Returns the fuel v1 consumed too.
-    fn run(&self, inputs: &[Vec<i32>], fuel_limit: Option<u64>) -> (Vec<String>, u64) {
+    /// disagreement. A plain module's run without an outcome is the last.
+    fn run(&self, inputs: &[Vec<i32>], fuel_limit: Option<u64>) -> Found {
         let handler: HostHandler<Host> =
             |caller, id, params, results| host::handler(caller, id, params, results);
         let v2 = Instance::with_fuel_limit(&self.v2, Host::default(), handler, fuel_limit);
         let (mut v1, mut v2) = match (self.instantiate_v1(fuel_limit), v2) {
             (Ok(v1), Ok(v2)) => (v1, v2),
-            (Err(v1), Err(Error::Instantiation(v2))) if v1 == v2 => return (Vec::new(), 0),
+            (Err(v1), Err(Error::Instantiation(v2))) if v1 == v2 => return Found::default(),
             (v1, v2) => {
                 let (v1, v2) = (v1.err(), v2.err());
-                return (vec![format!("instantiation: v1 {v1:?}, v2 {v2:?}")], 0);
+                return Found {
+                    differences: vec![format!("instantiation: v1 {v1:?}, v2 {v2:?}")],
+                    ..Found::default()
+                };
             }
         };
         let results = self.v2.entry_function().results() as usize;
         let mut differences = Vec::new();
         for input in inputs {
             let (expected, memory) = run_v1(&mut v1, input, results);
-            let result = run_v2(&mut v2, input);
+            let result = match try_run_v2(&mut v2, input) {
+                Err(Error::NeedsCare { calls, slots }) if self.helping == Helping::Plain => {
+                    if calls <= N_MAX_RECURSION_DEPTH && slots <= MAX_STACK_SLOTS {
+                        differences.push(format!("on {input:?}: v2 needs no care"));
+                    }
+                    return Found {
+                        differences,
+                        consumed: fuel_consumed_v1(&v1),
+                        needs_care: true,
+                    };
+                }
+                Err(Error::Trap(code)) => Err(code),
+                Ok(results) => Ok(results),
+                Err(err) => panic!("v2 failed to run: {err}"),
+            };
             if result != expected {
                 differences.push(format!("on {input:?}: v1 {expected:?}, v2 {result:?}"));
             }
@@ -121,7 +169,11 @@ impl Pair {
                 ));
             }
         }
-        (differences, fuel_consumed_v1(&v1))
+        Found {
+            differences,
+            consumed: fuel_consumed_v1(&v1),
+            needs_care: false,
+        }
     }
 }
 
@@ -156,14 +208,18 @@ fn run_v1(executor: &mut StrategyExecutor<Host>, inputs: &[i32], results: usize)
 }
 
 fn run_v2<T>(instance: &mut Instance<'_, T>, inputs: &[i32]) -> Result<Vec<i32>, TrapCode> {
+    try_run_v2(instance, inputs).map_err(|err| match err {
+        Error::Trap(code) => code,
+        err => panic!("v2 failed to run: {err}"),
+    })
+}
+
+fn try_run_v2<T>(instance: &mut Instance<'_, T>, inputs: &[i32]) -> Result<Vec<i32>, Error> {
     let params: Vec<UntypedValue> = inputs.iter().map(|&x| UntypedValue::from(x)).collect();
     let results = instance.module.entry_function().results() as usize;
     let mut out = vec![UntypedValue::default(); results];
-    match instance.execute(&params, &mut out) {
-        Ok(()) => Ok(out.iter().map(|value| value.as_i32()).collect()),
-        Err(Error::Trap(code)) => Err(code),
-        Err(err) => panic!("v2 failed to run: {err}"),
-    }
+    instance.execute(&params, &mut out)?;
+    Ok(out.iter().map(|value| value.as_i32()).collect())
 }
 
 /// The words of the module's mutable globals in v1's store, in the order of v2's cells: v1 keeps
@@ -192,12 +248,85 @@ fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32
     words
 }
 
-/// What [`Pair::run`] finds for `wasm` without fuel.
+/// What [`Pair::run`] finds for `wasm` without fuel, however the helpers are treated.
 fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Vec<String> {
-    match Pair::compile(wasm, page_limit, None) {
-        Ok(pair) => pair.run(inputs, None).0,
-        Err(err) => vec![format!("v2 does not compile it: {err}")],
+    let mut differences = Vec::new();
+    for helping in HELPING {
+        let found = match Pair::compile(wasm, page_limit, None, helping) {
+            Ok(pair) => pair.run(inputs, None).differences,
+            Err(err) => vec![format!("v2 does not compile it: {err}")],
+        };
+        differences.extend(
+            found
+                .into_iter()
+                .map(|difference| format!("{helping:?}: {difference}")),
+        );
     }
+    differences
+}
+
+/// Runs each input alone, plain first and careful where that has no outcome, as a host does.
+/// Returns what differs from v1 and how many runs needed the careful module.
+fn retried(case: &corpus::Case, fuel: Option<FuelConfig>) -> (Vec<String>, usize) {
+    let wasm = wat::parse_str(&case.wat).unwrap();
+    let [plain, careful] = [Helping::Plain, Helping::Careful]
+        .map(|helping| Pair::compile(&wasm, N_DEFAULT_MAX_MEMORY_PAGES, fuel, helping).unwrap());
+    let (mut differences, mut again) = (Vec::new(), 0);
+    for input in &case.inputs {
+        let inputs = [input.clone()];
+        let ran = careful.run(&inputs, None);
+        differences.extend(ran.differences);
+        let mut limits = vec![None];
+        if fuel.is_some() {
+            // the last charge that is paid and the first that is not
+            limits.extend([ran.consumed, ran.consumed.saturating_sub(1)].map(Some));
+        }
+        for limit in limits {
+            differences.extend(careful.run(&inputs, limit).differences);
+            let first = plain.run(&inputs, limit);
+            differences.extend(first.differences);
+            again += usize::from(first.needs_care);
+        }
+    }
+    let name = |difference| format!("{}: {difference}", case.name);
+    (differences.into_iter().map(name).collect(), again)
+}
+
+/// Each helper at the last slots of the value stack and at the last depth: the careful module ends
+/// every run as v1, and the plain one those it ends.
+#[test]
+fn the_helpers_of_i64_operators_overflow_as_on_v1() {
+    let mut failures = Vec::new();
+    // per operator, how many runs needed the careful module for the depth and for the slots
+    let mut ends = BTreeMap::<String, [usize; 2]>::new();
+    for case in corpus::helper_cases() {
+        for fuel in [None, Some(FuelConfig::default())] {
+            let (differences, again) = retried(&case, fuel);
+            failures.extend(differences);
+            let (operator, place) = case.name.split_once(", ").unwrap();
+            let stack = usize::from(place != "at the last depth");
+            ends.entry(operator.into()).or_default()[stack] += again;
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    ends.remove("i64.lt_u in a loop");
+    assert!(ends.values().all(|[depth, _]| *depth > 0), "{ends:?}");
+    // the frame reserves as much itself as the comparisons take
+    let covered = |operator: &str| ["eq", "ne", "lt", "gt", "le", "ge"].contains(&&operator[4..6]);
+    for (operator, [_, slots]) in &ends {
+        assert_eq!(*slots == 0, covered(operator), "{ends:?}");
+    }
+}
+
+/// Where the 16-bit target of a compare-branch does not reach, in the plain module or in the
+/// careful one alone.
+#[test]
+fn functions_of_any_length_run_as_on_v1() {
+    let failures: Vec<String> = corpus::long_cases()
+        .iter()
+        .flat_map(|case| retried(case, None).0)
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -357,6 +486,7 @@ fn compile(wasm: &[u8]) -> Module {
         N_DEFAULT_MAX_CODE_LEN,
         &host::import_linker(),
         None,
+        Care::Plain,
     )
     .unwrap()
 }
@@ -434,6 +564,7 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
             N_DEFAULT_MAX_CODE_LEN,
             &ImportLinker::default(),
             None,
+            Care::Plain,
         )
         .unwrap();
         let mut instance = Instance::new(&module);
@@ -459,6 +590,7 @@ fn no_limit_lets_a_memory_pass_v1s_cap() {
         N_DEFAULT_MAX_CODE_LEN,
         &ImportLinker::default(),
         None,
+        Care::Plain,
     )
     .unwrap();
     assert_eq!(module.memory().page_limit, N_MAX_ALLOWED_MEMORY_PAGES);

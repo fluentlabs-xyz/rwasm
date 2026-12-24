@@ -56,6 +56,30 @@ fn ends(name: &str, helpers: &str, op: &str, ks: &[i32], module: fn(&str) -> Str
         .collect()
 }
 
+/// `main(n, k)` with `op`, which reads the locals 0 and 1, zero and `k`, and leaves an i32, in a
+/// function under `n` nested calls of itself: `n` + 1 calls deep.
+fn deep(name: &str, helpers: &str, op: &str, ks: &[i32]) -> Case {
+    Case {
+        name: format!("{name}, at the last depth"),
+        wat: format!(
+            r#"(module {helpers}
+              (func $down (param i32 i32) (result i32)
+                local.get 0
+                if (result i32)
+                  local.get 0 i32.const 1 i32.sub local.get 1 call $down
+                else
+                  {op}
+                end)
+              (func (export "main") (param i32 i32) (result i32)
+                local.get 0 local.get 1 call $down))"#
+        ),
+        inputs: [1023, 1022, 1021, 1024]
+            .iter()
+            .flat_map(|&n| ks.iter().map(move |&k| vec![n, k]))
+            .collect(),
+    }
+}
+
 /// `main(n)`: `n` nested calls of a function that takes `slots` slots each and holds a value of
 /// its caller's across the call.
 fn recursion(slots: usize, inputs: &[i32]) -> Case {
@@ -107,7 +131,133 @@ pub(super) fn cases() -> Vec<Case> {
             inputs: vec![vec![4], vec![0]],
         }),
     );
+    let leaf = format!(
+        r#"(func $leaf (param i32) (result i32) (local {}) local.get 0 i32.const 1 i32.add)
+           (func $wrong (result i32) i32.const 1)
+           (table 3 funcref) (elem (i32.const 0) $leaf $wrong)"#,
+        locals(10)
+    );
+    for (name, op, ks) in [
+        ("a call", "local.get 1 call $leaf", &[5][..]),
+        (
+            "an indirect call, of another type, of null and out of bounds",
+            "local.get 1 local.get 1 call_indirect (param i32) (result i32)",
+            &[0, 1, 2, 3],
+        ),
+    ] {
+        cases.push(deep(name, &leaf, op, ks));
+        cases.extend(ends(name, &leaf, op, ks, |body| format!("(module {body})")));
+    }
     cases
+}
+
+/// Every i64 operator that v1 runs as a call of a helper, where one of the stacks ends in it.
+pub fn helper_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for op in [
+        "add", "sub", "mul", "div_u", "rem_u", "rem_s", "shl", "shr_s", "shr_u", "rotl", "rotr",
+        "eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u",
+    ] {
+        let ks: &[i32] = match op {
+            "div_u" | "rem_u" => &[7, 0],
+            // the least number, whose remainder by -1 is 0
+            "rem_s" => &[-1, 0, 7],
+            _ => &[7],
+        };
+        let narrow = match op {
+            "eq" | "ne" | "lt_s" | "lt_u" | "gt_s" | "gt_u" | "le_s" | "le_u" | "ge_s" | "ge_u" => {
+                ""
+            }
+            _ => "i32.wrap_i64",
+        };
+        let body = format!(
+            "i64.const {} local.get 1 i64.extend_i32_s i64.{op} {narrow}",
+            i64::MIN
+        );
+        cases.push((format!("i64.{op}"), body, ks));
+    }
+    // a division that overflows fails between the two calls of its helpers
+    let by_param = format!(
+        "i64.const {} local.get 1 i64.extend_i32_s i64.div_s i32.wrap_i64",
+        i64::MIN
+    );
+    cases.push(("i64.div_s".into(), by_param, &[-1, 0, 7]));
+    let by_constant = |divisor: i32| {
+        format!(
+            "i64.const {} i64.const {divisor} i64.div_s i32.wrap_i64",
+            i64::MIN
+        )
+    };
+    for divisor in [-1, 7] {
+        let name = format!("i64.div_s by the constant {divisor}");
+        cases.push((name, by_constant(divisor), &[1]));
+    }
+    // the last operator of a region that also pays, in a loop, and whose result a branch reads
+    let looped = "(local.set 2 (i32.const 3)) loop
+          local.get 2 i32.const 1 i32.sub local.tee 2 br_if 0
+          i64.const 5 local.get 1 i64.extend_i32_s i64.lt_u br_if 0
+        end local.get 1";
+    let mut cases: Vec<Case> = cases
+        .into_iter()
+        .flat_map(|(name, op, ks)| {
+            let mut cases = ends(&name, "", &op, ks, |body| format!("(module {body})"));
+            cases.push(deep(&name, "", &op, ks));
+            cases
+        })
+        .collect();
+    cases.extend(ends("i64.lt_u in a loop", "", looped, &[4], |body| {
+        format!("(module {body})")
+    }));
+    cases
+}
+
+/// Functions of more instructions than a compare-branch reaches across: the last one in every
+/// module, the others in a [careful](crate::v2::Care::Careful) one.
+pub fn long_cases() -> Vec<Case> {
+    let chain = |step: &str, count: usize| step.repeat(count);
+    let additions = chain("i64.const 3 i64.add ", 40_000);
+    let steps = chain("local.get 1 i32.const 3 i32.add local.set 1 ", 70_000);
+    let far = |body: &str| {
+        // over the body forward, and back to its start once
+        format!(
+            "(local.set 2 (i32.const 0))
+             block local.get 1 i32.const 100 i32.gt_s br_if 0
+               loop
+                 {body}
+                 local.get 2 i32.const 1 i32.add local.tee 2 i32.const 2 i32.lt_u br_if 0
+               end
+             end"
+        )
+    };
+    let additions = far(&format!(
+        "local.get 1 i64.extend_i32_s {additions} i32.wrap_i64 local.set 1"
+    ));
+    let down = |body: &str| {
+        format!(
+            r#"(module
+              (func $down (param i32 i32) (result i32) (local i32)
+                local.get 0
+                if (result i32)
+                  local.get 0 i32.const 1 i32.sub local.get 1 call $down
+                else
+                  {body} local.get 1
+                end)
+              (func (export "main") (param i32 i32) (result i32)
+                local.get 0 local.get 1 call $down))"#
+        )
+    };
+    vec![
+        Case {
+            name: "40,000 additions of i64s".into(),
+            wat: down(&additions),
+            inputs: vec![vec![1023, 1], vec![1022, 1], vec![1023, 101]],
+        },
+        Case {
+            name: "70,000 steps".into(),
+            wat: down(&far(&steps)),
+            inputs: vec![vec![3, 1], vec![3, 101]],
+        },
+    ]
 }
 
 /// Programs that import the functions of [`host`](crate::v2::testgen::host).

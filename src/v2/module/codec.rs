@@ -1,7 +1,8 @@
 //! The v2 wire format, every integer little-endian:
 //!
 //! - `ef 52` (the rWasm magic), version `02`, one byte for the metering: `00` for none, `01`, or
-//!   `02` where bulk operations pay for their size; `u32` entry index;
+//!   `02` where bulk operations pay for their size; one byte: `00` for a plain module, `01` for a
+//!   careful one; `u32` entry index;
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
 //!   params first: `7f` for i32, `7e` for i64;
 //! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
@@ -16,7 +17,7 @@
 //! - `u32` global cell count and a `u32` per cell;
 //! - `u32` table entry count and a `u32` function index per entry, `ffffffff` for a null one.
 
-use super::{Body, DataSegment, Helpers, Import, Memory, Module, Parts, Signature};
+use super::{Body, Care, DataSegment, Helpers, Import, Memory, Module, Parts, Signature};
 use crate::{
     v2::{
         instruction::for_each_instruction_family, DecodeError, Error, HostSchedule, Instruction,
@@ -52,10 +53,15 @@ const GLOBAL_GET: u16 = 0x008b;
 const GLOBAL_SET: u16 = 0x008c;
 const MEMORY_FILL: u16 = 0x008d;
 const CALL_HOST: u16 = 0x008e;
+const HELPER_ROOM: u16 = 0x0008;
+const DIV_S_ROOM: u16 = 0x0009;
 
 const METERING_OFF: u8 = 0;
 const METERING_OPERATORS: u8 = 1;
 const METERING_BULK: u8 = 2;
+
+const CARE_PLAIN: u8 = 0;
+const CARE_CAREFUL: u8 = 1;
 
 const SCHEDULE_NONE: u8 = 0;
 const SCHEDULE_CONST: u8 = 1;
@@ -106,9 +112,9 @@ macro_rules! define_codec {
                 Instruction::MemoryFill { dst, value, len } => [MEMORY_FILL, dst, value, len],
                 Instruction::GlobalGet { dst, cell } => [GLOBAL_GET, dst, cell, 0],
                 Instruction::GlobalSet { src, cell } => [GLOBAL_SET, src, cell, 0],
-                Instruction::Br { target } => [BR, target, 0, 0],
-                Instruction::BrEqz { cond, target } => [BR_EQZ, cond, target, 0],
-                Instruction::BrNez { cond, target } => [BR_NEZ, cond, target, 0],
+                Instruction::Br { target } => [BR, 0, target as u16, (target >> 16) as u16],
+                Instruction::BrEqz { cond, target } => [BR_EQZ, cond, target as u16, (target >> 16) as u16],
+                Instruction::BrNez { cond, target } => [BR_NEZ, cond, target as u16, (target >> 16) as u16],
                 $(
                     Instruction::$c_var { lhs, rhs, target } => [$c_code, lhs, rhs, target],
                     Instruction::$ci_var { lhs, rhs, target } => [$ci_code, lhs, rhs as u16, target],
@@ -117,6 +123,8 @@ macro_rules! define_codec {
                 Instruction::Call { func, base } => [CALL, func, base, 0],
                 Instruction::CallIndirect { sig, base, index } => [CALL_INDIRECT, sig, base, index],
                 Instruction::CallHost { import, base } => [CALL_HOST, import, base, 0],
+                Instruction::HelperRoom { calls, slots } => [HELPER_ROOM, calls, slots, 0],
+                Instruction::DivSRoom { lhs, rhs, slots } => [DIV_S_ROOM, lhs, rhs, slots],
                 Instruction::Return { base, count } => [RETURN, base, count, 0],
                 Instruction::Trap { code } => [TRAP, code as u16, 0, 0],
             }
@@ -154,9 +162,9 @@ macro_rules! define_codec {
                 MEMORY_FILL => (Instruction::MemoryFill { dst: a, value: b, len: c }, 0),
                 GLOBAL_GET => (Instruction::GlobalGet { dst: a, cell: b }, c),
                 GLOBAL_SET => (Instruction::GlobalSet { src: a, cell: b }, c),
-                BR => (Instruction::Br { target: a }, b | c),
-                BR_EQZ => (Instruction::BrEqz { cond: a, target: b }, c),
-                BR_NEZ => (Instruction::BrNez { cond: a, target: b }, c),
+                BR => (Instruction::Br { target: b as u32 | (c as u32) << 16 }, a),
+                BR_EQZ => (Instruction::BrEqz { cond: a, target: b as u32 | (c as u32) << 16 }, 0),
+                BR_NEZ => (Instruction::BrNez { cond: a, target: b as u32 | (c as u32) << 16 }, 0),
                 $(
                     $c_code => (Instruction::$c_var { lhs: a, rhs: b, target: c }, 0),
                     $ci_code => (Instruction::$ci_var { lhs: a, rhs: b as i16, target: c }, 0),
@@ -165,6 +173,8 @@ macro_rules! define_codec {
                 CALL => (Instruction::Call { func: a, base: b }, c),
                 CALL_INDIRECT => (Instruction::CallIndirect { sig: a, base: b, index: c }, 0),
                 CALL_HOST => (Instruction::CallHost { import: a, base: b }, c),
+                HELPER_ROOM => (Instruction::HelperRoom { calls: a, slots: b }, c),
+                DIV_S_ROOM => (Instruction::DivSRoom { lhs: a, rhs: b, slots: c }, 0),
                 RETURN => (Instruction::Return { base: a, count: b }, c),
                 TRAP => {
                     let code = u8::try_from(a)
@@ -196,6 +206,10 @@ impl Module {
             Metering::Off => METERING_OFF,
             Metering::Operators => METERING_OPERATORS,
             Metering::OperatorsAndBulk => METERING_BULK,
+        });
+        writer.bytes.push(match self.care {
+            Care::Plain => CARE_PLAIN,
+            Care::Careful => CARE_CAREFUL,
         });
         writer.u32(self.entry);
         writer.count(self.signatures.len());
@@ -257,7 +271,7 @@ impl Module {
     /// # Errors
     ///
     /// [`Error::Decode`] for a wrong magic or version, missing or trailing bytes, an unknown
-    /// opcode, trap code, value type, metering or schedule, or a nonzero unused field; [`Error::Check`] for a module
+    /// opcode, trap code, value type, metering, care or schedule, or a nonzero unused field; [`Error::Check`] for a module
     /// that decodes but fails the module check.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader { bytes };
@@ -273,6 +287,11 @@ impl Module {
             [METERING_OPERATORS] => Metering::Operators,
             [METERING_BULK] => Metering::OperatorsAndBulk,
             [byte] => return Err(DecodeError::UnknownMetering(byte).into()),
+        };
+        let care = match reader.take()? {
+            [CARE_PLAIN] => Care::Plain,
+            [CARE_CAREFUL] => Care::Careful,
+            [byte] => return Err(DecodeError::UnknownCare(byte).into()),
         };
         let entry = reader.u32()?;
         let signatures = reader.list(4, |reader| {
@@ -333,6 +352,7 @@ impl Module {
         }
         Ok(Self::from_parts(Parts {
             metering,
+            care,
             entry,
             signatures,
             imports,

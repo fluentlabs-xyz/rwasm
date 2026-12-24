@@ -28,29 +28,37 @@ const PROFILES: [FuelConfig; 3] = [
 /// evenly.
 fn walk(pair: &Pair, input: &[i32], most: u64) -> Vec<String> {
     let inputs = [input.to_vec()];
-    let (mut differences, total) = pair.run(&inputs, None);
+    let ran = pair.run(&inputs, None);
+    let (mut differences, total) = (ran.differences, ran.consumed);
     let stride = total / most;
     let mut limit = total;
     loop {
-        differences.extend(pair.run(&inputs, Some(limit)).0);
+        differences.extend(pair.run(&inputs, Some(limit)).differences);
         if limit == 0 || differences.len() > 3 {
             return differences;
         }
-        let (found, consumed) = pair.run(&inputs, Some(limit - 1));
-        differences.extend(found);
-        limit = consumed.min(limit.saturating_sub(stride.max(1)));
+        let found = pair.run(&inputs, Some(limit - 1));
+        differences.extend(found.differences);
+        limit = found.consumed.min(limit.saturating_sub(stride.max(1)));
     }
+}
+
+fn metered(wasm: &[u8], page_limit: u32) -> Pair {
+    Pair::compile(wasm, page_limit, Some(PROFILES[0]), Helping::Plain).unwrap()
 }
 
 fn walk_all(wasm: &[u8], inputs: &[Vec<i32>], most: u64) -> Vec<String> {
     let mut differences = Vec::new();
-    for profile in PROFILES {
-        match Pair::compile(wasm, N_DEFAULT_MAX_MEMORY_PAGES, Some(profile)) {
+    // how the helpers are treated changes no charge: one profile is enough for the other two ways
+    let careful = PROFILES.map(|profile| (profile, Helping::Careful));
+    let others = [Helping::Plain, Helping::Inlined].map(|helping| (PROFILES[0], helping));
+    for (profile, helping) in careful.into_iter().chain(others) {
+        match Pair::compile(wasm, N_DEFAULT_MAX_MEMORY_PAGES, Some(profile), helping) {
             Ok(pair) => differences.extend(
                 inputs
                     .iter()
                     .flat_map(|input| walk(&pair, input, most))
-                    .map(|difference| format!("{profile:?}: {difference}")),
+                    .map(|difference| format!("{profile:?}, {helping:?}: {difference}")),
             ),
             Err(err) => differences.push(format!("v2 does not compile it: {err}")),
         }
@@ -83,11 +91,10 @@ fn generated_programs_end_as_on_v1_at_every_fuel_limit() {
         (first..first + count).flat_map(|seed| [generate(seed), generate_with_host(seed)])
     {
         let mut differences = walk_all(&program.wasm, &program.inputs[..2], 12);
-        let pair =
-            Pair::compile(&program.wasm, N_DEFAULT_MAX_MEMORY_PAGES, Some(PROFILES[0])).unwrap();
+        let pair = metered(&program.wasm, N_DEFAULT_MAX_MEMORY_PAGES);
         for limit in [1024, 1100, 1300, 5000] {
             // the runs share one limit, so a later one starts with what the first left
-            differences.extend(pair.run(&program.inputs, Some(limit)).0);
+            differences.extend(pair.run(&program.inputs, Some(limit)).differences);
         }
         if !differences.is_empty() {
             failures.push(format!(
@@ -110,8 +117,8 @@ fn generated_programs_end_as_on_v1_at_every_fuel_limit() {
 #[test]
 fn consumption_passes_32_bits_as_on_v1() {
     let wasm = wat::parse_str(corpus::EXPENSIVE_GROWS).unwrap();
-    let pair = Pair::compile(&wasm, N_DEFAULT_MAX_MEMORY_PAGES, Some(PROFILES[0])).unwrap();
-    let total = |rounds| pair.run(&[vec![rounds]], None).1;
+    let pair = metered(&wasm, N_DEFAULT_MAX_MEMORY_PAGES);
+    let total = |rounds| pair.run(&[vec![rounds]], None).consumed;
     // the rounds that cross 2^31 and 2^32, and those that stop just below
     assert!(total(32) < 1 << 31 && 1 << 31 < total(33));
     assert!(total(64) < 1 << 32 && 1 << 32 < total(65));
@@ -122,14 +129,14 @@ fn consumption_passes_32_bits_as_on_v1() {
     for rounds in [32, 33, 64, 65] {
         for &limit in &limits {
             assert_eq!(
-                pair.run(&[vec![rounds]], Some(limit)).0,
+                pair.run(&[vec![rounds]], Some(limit)).differences,
                 Vec::<String>::new(),
                 "{rounds} rounds"
             );
         }
         for limit in [total(rounds) - 1, total(rounds)] {
             assert_eq!(
-                pair.run(&[vec![rounds]], Some(limit)).0,
+                pair.run(&[vec![rounds]], Some(limit)).differences,
                 Vec::<String>::new(),
                 "{rounds} rounds"
             );
@@ -146,10 +153,10 @@ fn a_limit_of_the_largest_number_never_runs_out() {
             i64.const -10 call $burn i64.const 100 call $burn local.get 0))"#,
     )
     .unwrap();
-    let pair = Pair::compile(&wasm, 1, Some(PROFILES[0])).unwrap();
+    let pair = metered(&wasm, 1);
     let input = [vec![5]];
     for limit in [None, Some(u64::MAX), Some(u64::MAX - 1)] {
-        assert_eq!(pair.run(&input, limit).0, Vec::<String>::new());
+        assert_eq!(pair.run(&input, limit).differences, Vec::<String>::new());
     }
     let mut instance = Instance::with_fuel_limit(
         &pair.v2,
@@ -290,9 +297,14 @@ fn every_operator_costs_what_it_does_on_v1() {
         );
         let wasm = wat::parse_str(&wat).unwrap();
         for profile in PROFILES {
-            let pair = Pair::compile(&wasm, 1, Some(profile)).unwrap();
-            let (differences, total) = pair.run(&[vec![1]], None);
-            assert!(total > 0, "{body}");
+            // the tests of a careful module cost nothing
+            let pair = Pair::compile(&wasm, 1, Some(profile), Helping::Careful).unwrap();
+            let Found {
+                differences,
+                consumed,
+                ..
+            } = pair.run(&[vec![1]], None);
+            assert!(consumed > 0, "{body}");
             failures.extend(
                 differences
                     .into_iter()

@@ -7,7 +7,7 @@ use crate::{
         fuel::{bulk_cost, pages_cost, FuelMeter},
         i64_ops,
         instruction::for_each_instruction_family,
-        Error, Function, Instruction, Module, MAX_STACK_SLOTS,
+        Care, Error, Function, Helpers, Instruction, Module, MAX_STACK_SLOTS,
     },
     GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
@@ -52,6 +52,31 @@ struct Caller {
     function: u32,
     pc: u32,
     frame: u32,
+}
+
+/// Why a run ends before its entry function returns.
+enum Stop {
+    Trap(TrapCode),
+    /// See [`Error::NeedsCare`].
+    NeedsCare {
+        calls: usize,
+        slots: usize,
+    },
+}
+
+impl From<TrapCode> for Stop {
+    fn from(code: TrapCode) -> Self {
+        Self::Trap(code)
+    }
+}
+
+impl From<Stop> for Error {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Trap(code) => Self::Trap(code),
+            Stop::NeedsCare { calls, slots } => Self::NeedsCare { calls, slots },
+        }
+    }
 }
 
 /// Observes a run; the run loop is compiled once per implementation.
@@ -136,8 +161,9 @@ macro_rules! define_run {
             globals: &mut [u32],
             fuel: &mut FuelMeter,
             observer: &mut O,
-        ) -> Result<(), TrapCode> {
+        ) -> Result<(), Stop> {
             let functions = module.functions();
+            let plain = module.care() == Care::Plain;
             let charges_bulk = module.metering().charges_bulk();
             let stack = registers.as_mut_ptr();
             let mut function = module.entry() as usize;
@@ -222,7 +248,10 @@ macro_rules! define_run {
                     // The registers behind the largest start are why this test is no less a
                     // matter of memory safety than of v1's outcome.
                     if start + usize::from(callee.room()) > MAX_STACK_SLOTS {
-                        return Err(no_room(callee, fuel));
+                        return Err(no_room(callee, fuel).into());
+                    }
+                    if plain {
+                        needs_care(calls.len() + 1, start, callee.helpers())?;
                     }
                     calls.push(Caller {
                         function: function as u32,
@@ -369,7 +398,7 @@ macro_rules! define_run {
                     }
                     Instruction::Call { func, base } => {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow);
+                            return Err(TrapCode::StackOverflow.into());
                         }
                         enter!(func, base);
                         continue;
@@ -381,17 +410,17 @@ macro_rules! define_run {
                             .ok_or(TrapCode::TableOutOfBounds)?
                             .ok_or(TrapCode::IndirectCallToNull)?;
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow);
+                            return Err(TrapCode::StackOverflow.into());
                         }
                         if functions.get_unchecked(callee as usize).signature() != sig {
-                            return Err(TrapCode::BadSignature);
+                            return Err(TrapCode::BadSignature.into());
                         }
                         enter!(callee, base);
                         continue;
                     }
                     Instruction::CallHost { import, base } => {
                         if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow);
+                            return Err(TrapCode::StackOverflow.into());
                         }
                         let import = module.imports().get_unchecked(import as usize);
                         let signature =
@@ -403,10 +432,25 @@ macro_rules! define_run {
                         fuel.charge(import.params_cost.into())?;
                         let start = frame + base as usize;
                         if start + usize::from(import.room) > MAX_STACK_SLOTS {
-                            return Err(TrapCode::StackOverflow);
+                            return Err(TrapCode::StackOverflow.into());
                         }
                         fuel.charge(import.schedule.cost(window)?.into())?;
                         host.call(memory, fuel, import.id, signature, window)?;
+                    }
+                    Instruction::HelperRoom { calls: nested, slots } => {
+                        let helper = Helpers { calls: nested, slots };
+                        if !has_room(calls.len(), frame, helper) {
+                            return Err(TrapCode::StackOverflow.into());
+                        }
+                    }
+                    Instruction::DivSRoom { lhs, rhs, slots } => {
+                        // the operator itself traps between the two calls
+                        let overflows = get_value!(i64, lhs) == i64::MIN as u64
+                            && get_value!(i64, rhs) == u64::MAX;
+                        let helper = Helpers { calls: 2 - u16::from(overflows), slots };
+                        if !has_room(calls.len(), frame, helper) {
+                            return Err(TrapCode::StackOverflow.into());
+                        }
                     }
                     Instruction::Fuel { cost } => fuel.charge(cost.into())?,
                     Instruction::Return { base, count } => {
@@ -421,7 +465,7 @@ macro_rules! define_run {
                         pc = caller.pc as usize;
                         continue;
                     }
-                    Instruction::Trap { code } => return Err(code),
+                    Instruction::Trap { code } => return Err(code.into()),
                 }
                 pc += 1;
             }
@@ -430,6 +474,25 @@ macro_rules! define_run {
 }
 
 for_each_instruction_family!(define_run);
+
+/// Fails where v1 might not run one of the `helpers` of a function whose frame starts at `frame`,
+/// `calls` calls deep.
+fn needs_care(calls: usize, frame: usize, helpers: Helpers) -> Result<(), Stop> {
+    if has_room(calls, frame, helpers) {
+        return Ok(());
+    }
+    Err(Stop::NeedsCare {
+        calls: calls + usize::from(helpers.calls),
+        slots: frame + usize::from(helpers.slots),
+    })
+}
+
+/// Whether v1 runs `helper` as part of a function whose frame starts at `frame`, `calls` calls
+/// deep.
+fn has_room(calls: usize, frame: usize, helper: Helpers) -> bool {
+    calls + usize::from(helper.calls) <= N_MAX_RECURSION_DEPTH
+        && frame + usize::from(helper.slots) <= MAX_STACK_SLOTS
+}
 
 /// How a call ends whose callee does not fit the value stack: v1 tests that behind the callee's
 /// first charge.
@@ -516,7 +579,8 @@ impl<'m, T> Instance<'m, T> {
     ///
     /// [`Error::ParamCount`] or [`Error::ResultCount`] when the slices do not match the entry
     /// function's signature, checked before anything runs; [`Error::Trap`] when execution traps
-    /// or a host call fails, with the handler's code.
+    /// or a host call fails, with the handler's code; [`Error::NeedsCare`] when a plain module
+    /// cannot say how it ends.
     pub fn execute(
         &mut self,
         params: &[UntypedValue],
@@ -587,8 +651,7 @@ impl<'m, T> Instance<'m, T> {
                 &mut self.fuel,
                 observer,
             )
-        }
-        .map_err(Error::Trap)?;
+        }?;
         for (result, &register) in results.iter_mut().zip(&self.registers) {
             *result = UntypedValue::from_bits(register);
         }

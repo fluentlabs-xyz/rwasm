@@ -20,7 +20,7 @@ const RUNTIME: &str = r#"(module
     (i32.add (global.get $sum) (local.get $new))))"#;
 
 fn runtime() -> Pair {
-    Pair::compile(&wat::parse_str(RUNTIME).unwrap(), 1, None).unwrap()
+    Pair::compile(&wat::parse_str(RUNTIME).unwrap(), 1, None, Helping::Plain).unwrap()
 }
 
 /// What one call leaves: its end, the memory, the globals, the fuel consumed and left and the
@@ -160,7 +160,7 @@ fn growth_ends_at_the_page_limit_as_on_v1() {
             (local.get $old)))"#,
     )
     .unwrap();
-    let pair = Pair::compile(&wasm, limit, None).unwrap();
+    let pair = Pair::compile(&wasm, limit, None, Helping::Plain).unwrap();
     let deltas = [
         limit as i32,
         1022,

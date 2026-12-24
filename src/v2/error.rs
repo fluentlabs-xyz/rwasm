@@ -22,8 +22,6 @@ pub enum Error {
     ImportSchedule(ImportName),
     /// No function is exported under the requested entry name.
     MissingEntry,
-    /// A function needs more instructions than a `u16` target reaches.
-    FunctionTooLarge { instructions: usize },
     /// The functions together need more instructions than the caller's limit.
     ModuleTooLarge,
     /// A function needs more registers than a `u16` register operand names.
@@ -45,6 +43,11 @@ pub enum Error {
     Instantiation(TrapCode),
     /// Execution trapped.
     Trap(TrapCode),
+    /// A run of a [plain](crate::v2::Care::Plain) module came to where v1's stacks might end inside
+    /// an i64 operator. It has no outcome: the [careful](crate::v2::Care::Careful) module has it.
+    /// `calls` and `slots` are how deep and how high an operator of the function it entered can
+    /// come on v1.
+    NeedsCare { calls: usize, slots: usize },
 }
 
 /// Why bytes do not decode as a v2 module.
@@ -58,6 +61,7 @@ pub enum DecodeError {
     UnknownTrapCode(u16),
     UnknownValueType(u8),
     UnknownMetering(u8),
+    UnknownCare(u8),
     /// The kind of an import's fuel schedule.
     UnknownSchedule(u8),
     /// A field the instruction does not use holds a nonzero value.
@@ -130,10 +134,7 @@ pub enum FunctionRule {
     Room {
         room: u16,
     },
-    /// A function has 1 to 65,536 instructions.
-    CodeLength {
-        len: usize,
-    },
+    NoCode,
     /// The operand `reg`, or the second register of its pair, lies outside the frame.
     RegisterOutOfRange {
         pc: usize,
@@ -149,12 +150,12 @@ pub enum FunctionRule {
     },
     TargetOutOfRange {
         pc: usize,
-        target: u16,
+        target: u32,
     },
     /// A branch jumps to an `Offset` record.
     TargetIsOffset {
         pc: usize,
-        target: u16,
+        target: u32,
     },
     EmptyBranchTable {
         pc: usize,
@@ -192,6 +193,11 @@ pub enum FunctionRule {
     },
     /// An `Offset` record does not follow the long form of a load or store.
     StrayOffset {
+        pc: usize,
+    },
+    /// A test for a helper stands in a module that is not careful, or asks for more than the
+    /// function's [`crate::v2::Helpers`] say.
+    Helper {
         pc: usize,
     },
     /// A `Fuel` stands in a module that is not metered, or takes more than
@@ -246,9 +252,6 @@ impl fmt::Display for Error {
                 )
             }
             Self::MissingEntry => write!(f, "missing entrypoint"),
-            Self::FunctionTooLarge { instructions } => {
-                write!(f, "function needs {instructions} instructions, above 65536")
-            }
             Self::ModuleTooLarge => write!(f, "module needs more instructions than its limit"),
             Self::TooManyRegisters { registers } => {
                 write!(f, "function needs {registers} registers, above 65535")
@@ -267,6 +270,11 @@ impl fmt::Display for Error {
             }
             Self::Instantiation(code) => write!(f, "instantiation failed: {code}"),
             Self::Trap(code) => write!(f, "{code}"),
+            Self::NeedsCare { calls, slots } => write!(
+                f,
+                "the run needs the careful module: it can come {calls} calls deep and {slots} \
+                 value-stack slots high"
+            ),
         }
     }
 }

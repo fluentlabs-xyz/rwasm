@@ -5,7 +5,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use rwasm::{v2::Module, ImportLinker};
+use rwasm::{
+    v2::{Care, Module},
+    ImportLinker,
+};
 
 struct Counting;
 
@@ -41,7 +44,7 @@ fn held(results: usize, body: &str) -> usize {
     let before = HELD.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let linker = ImportLinker::default();
-    let compiled = Module::compile(&wasm, "main", 1, 1 << 20, &linker, None);
+    let compiled = Module::compile(&wasm, "main", 1, 1 << 20, &linker, None, Care::Plain);
     let error = compiled.unwrap_err().to_string();
     assert!(error.contains("type mismatch"), "{error}");
     PEAK.load(Ordering::Relaxed) - before

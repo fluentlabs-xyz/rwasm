@@ -12,6 +12,11 @@
 //! operators of a stretch of code without a branch target or a taken branch pay together, before
 //! the first of them has an effect.
 //!
+//! v1 runs most i64 operators as calls of small helpers, which can overflow its stacks near their
+//! ends. A [`Care::Plain`] module says of a run that comes there only that it did; the
+//! [`Care::Careful`] module of the same Wasm ends as v1 does everywhere, at the price of a test per
+//! such operator.
+//!
 //! Little-endian hosts only: the low half of an i64 is its first register, so a pair is read and
 //! written as one `u64`. The crate leaves this module out on a big-endian host.
 
@@ -33,6 +38,6 @@ pub use instruction::{
     UnaryOp, UnaryOp64, ValueType,
 };
 pub use module::{
-    DataSegment, Function, Helpers, Import, Memory, Module, Signature, MAX_INSTRUCTIONS,
-    MAX_REGISTERS, MAX_STACK_SLOTS, RWASM_VERSION_V2,
+    Care, DataSegment, Function, Helpers, Import, Memory, Module, Signature, MAX_REGISTERS,
+    MAX_STACK_SLOTS, RWASM_VERSION_V2,
 };

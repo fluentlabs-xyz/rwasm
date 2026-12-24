@@ -12,11 +12,11 @@ use super::{
     operator::{classify, BlockTypes, Op},
     register_type,
     stacks::helper,
-    Declarations, Snippets,
+    Declarations, HelperCalls,
 };
 use crate::v2::{
     module::Body, BinaryOp, CmpOp, Error, Helpers, Instruction, Reg, Rhs, Target, UnaryOp,
-    UnaryOp64, ValueType, MAX_INSTRUCTIONS, MAX_REGISTERS,
+    UnaryOp64, ValueType, MAX_REGISTERS,
 };
 use alloc::vec::Vec;
 use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
@@ -103,6 +103,12 @@ pub(super) struct FunctionTranslator<'a> {
     code: Vec<Instruction>,
     /// The instructions the module's limit leaves this function.
     code_left: usize,
+    /// How much of the code the limit does not count: what a careful module has beside the plain
+    /// one, and comparisons that a shorter function has joined to their branches. Both can put a
+    /// function past the reach of compare-branches in the careful module alone.
+    uncounted: usize,
+    /// Whether a comparison and the branch on it are one instruction.
+    joins: bool,
     frames: Vec<Frame<'a>>,
     mark: Option<Mark>,
     /// The `Fuel` that pays for the code from the last point on where paths part or meet, once an
@@ -112,7 +118,12 @@ pub(super) struct FunctionTranslator<'a> {
 }
 
 impl<'a> FunctionTranslator<'a> {
-    pub(super) fn new(declarations: &'a Declarations, signature: u16, code_left: usize) -> Self {
+    pub(super) fn new(
+        declarations: &'a Declarations,
+        signature: u16,
+        code_left: usize,
+        joins: bool,
+    ) -> Self {
         Self {
             declarations,
             signature,
@@ -123,6 +134,8 @@ impl<'a> FunctionTranslator<'a> {
             helpers: Helpers::default(),
             code: Vec::new(),
             code_left,
+            uncounted: 0,
+            joins,
             frames: Vec::new(),
             mark: None,
             charge: None,
@@ -130,11 +143,12 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
+    /// The function and how much of the module's limit it takes.
     pub(super) fn translate<R: WasmModuleResources>(
         mut self,
         validator: &mut FuncValidator<R>,
         body: &FunctionBody,
-    ) -> Result<Body, Error> {
+    ) -> Result<(Body, usize), Error> {
         let declarations = self.declarations;
         let signature = &declarations.signatures[self.signature as usize];
         for &ty in signature.params() {
@@ -185,7 +199,8 @@ impl<'a> FunctionTranslator<'a> {
             self.operator(op)?;
         }
         reader.finish()?;
-        Ok(Body {
+        let counted = self.code.len() - self.uncounted;
+        let body = Body {
             signature: self.signature,
             // `declare_local` and `push` keep both counts at most `MAX_REGISTERS`
             locals: (self.local_words - params) as u16,
@@ -194,7 +209,8 @@ impl<'a> FunctionTranslator<'a> {
             room: 0,
             helpers: self.helpers,
             code: self.code,
-        })
+        };
+        Ok((body, counted))
     }
 
     fn declare_local(&mut self, ty: ValueType) -> Result<(), Error> {
@@ -352,13 +368,8 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn emit(&mut self, instruction: Instruction) -> Result<usize, Error> {
-        if self.code.len() >= MAX_INSTRUCTIONS {
-            return Err(Error::FunctionTooLarge {
-                instructions: self.code.len() + 1,
-            });
-        }
         // Checked before each push: a few bytes of Wasm can carry a thousand values over a branch.
-        if self.code.len() >= self.code_left {
+        if self.code.len() >= self.code_left + self.uncounted {
             return Err(Error::ModuleTooLarge);
         }
         self.code.push(instruction);
@@ -405,11 +416,10 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     /// The target of the next instruction emitted.
-    fn pin(&mut self) -> Result<Target, Error> {
+    fn pin(&mut self) -> Target {
         self.mark = None;
-        Target::try_from(self.code.len()).map_err(|_| Error::FunctionTooLarge {
-            instructions: self.code.len() + 1,
-        })
+        // the module's limit is a `u32`, and at most half of the code is not counted
+        self.code.len() as Target
     }
 
     fn patch(&mut self, branch: usize, target: Target) {
@@ -508,20 +518,17 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn binary(&mut self, ty: ValueType, op: BinaryOp) -> Result<(), Error> {
-        let called = self.declarations.snippets == Snippets::Called;
-        if let Some(helper) = helper(ty, op).filter(|_| called) {
-            // v1 calls the helper with both operands on its stack
-            let slots = self.local_words + self.height() + helper.max_stack_height() as usize;
-            // v1 refuses a frame past a `u16`, whatever is said of it here
-            let slots = u16::try_from(slots).unwrap_or(u16::MAX);
-            self.helpers.slots = self.helpers.slots.max(slots);
-            let calls = 1 + u16::from(!helper.dependencies().is_empty());
-            self.helpers.calls = self.helpers.calls.max(calls);
-        }
+        let tested = self.note_helper(ty, op);
         let rhs = self.pop();
         let lhs = self.pop();
         let dst = self.slot(lhs.height);
-        let (instruction, lhs, rhs) = if let Some((form, imm)) = immediate(op, rhs) {
+        let mut right = immediate(op, rhs);
+        // `DivSRoom` compares the operands of a division that can overflow
+        if tested.is_some() && op == BinaryOp::DivS && right == Some((op, -1)) {
+            right = None;
+            self.uncounted += rhs.ty.words();
+        }
+        let (instruction, lhs, rhs) = if let Some((form, imm)) = right {
             let lhs = self.operand(lhs)?;
             (form.instruction_imm(ty, dst, lhs, imm), lhs, Rhs::Imm(imm))
         } else if let Some((form, imm)) = immediate(op, lhs).filter(|_| op.is_commutative()) {
@@ -532,12 +539,40 @@ impl<'a> FunctionTranslator<'a> {
             let rhs = self.operand(rhs)?;
             (op.instruction(ty, dst, lhs, rhs), lhs, Rhs::Reg(rhs))
         };
+        if let Some(Helpers { calls, slots }) = tested {
+            self.uncounted += 1;
+            self.emit(match (op, rhs) {
+                (BinaryOp::DivS, Rhs::Reg(rhs)) => Instruction::DivSRoom { lhs, rhs, slots },
+                (_, Rhs::Reg(_) | Rhs::Imm(_)) => Instruction::HelperRoom { calls, slots },
+            })?;
+        }
         let at = self.emit(instruction)?;
         let kind = match (op.comparison(), ty) {
             (Some(cmp), ValueType::I32) => MarkKind::Compare { cmp, lhs, rhs },
             (Some(_), ValueType::I64) | (None, _) => MarkKind::Other,
         };
         self.push_result(op.result(ty), at, kind)
+    }
+
+    /// Records what the helper v1 calls for `op` takes of its stacks, both operands being on ours,
+    /// and gives it where the code has to test for it.
+    fn note_helper(&mut self, ty: ValueType, op: BinaryOp) -> Option<Helpers> {
+        let tested = match self.declarations.helper_calls {
+            HelperCalls::Untested => false,
+            HelperCalls::Tested => true,
+            #[cfg(any(test, feature = "v2-testgen"))]
+            HelperCalls::Inlined => return None,
+        };
+        let helper = helper(ty, op)?;
+        let slots = self.local_words + self.height() + helper.max_stack_height() as usize;
+        let needs = Helpers {
+            calls: 1 + u16::from(!helper.dependencies().is_empty()),
+            // v1 refuses a frame past a `u16`, whatever is said of it here
+            slots: u16::try_from(slots).unwrap_or(u16::MAX),
+        };
+        self.helpers.calls = self.helpers.calls.max(needs.calls);
+        self.helpers.slots = self.helpers.slots.max(needs.slots);
+        tested.then_some(needs)
     }
 
     /// Wasm `select`: the first value is put into the result slot, then `Select` overwrites
@@ -647,7 +682,7 @@ impl<'a> FunctionTranslator<'a> {
 
     fn visit_loop(&mut self, types: BlockTypes<'a>) -> Result<(), Error> {
         self.enter_frame(types.params.len())?;
-        let head = self.pin()?;
+        let head = self.pin();
         self.charge = None;
         self.push_frame(FrameKind::Loop { head }, types);
         Ok(())
@@ -659,6 +694,10 @@ impl<'a> FunctionTranslator<'a> {
         let mark = self.mark.take();
         let cond = self.pop();
         let fused = match mark.map(|mark| mark.kind) {
+            Some(MarkKind::Compare { .. }) if !self.joins => {
+                self.uncounted += 1;
+                None
+            }
             Some(kind @ (MarkKind::Compare { .. } | MarkKind::Eqz { .. })) => {
                 self.code.pop();
                 Some(kind)
@@ -728,7 +767,7 @@ impl<'a> FunctionTranslator<'a> {
             let branch = self.emit(Instruction::Br { target: 0 })?;
             self.frame_mut().end_branches.push(branch);
         }
-        let target = self.pin()?;
+        let target = self.pin();
         let frame = self.frame_mut();
         let else_branch = match &mut frame.kind {
             FrameKind::If { else_branch } => else_branch.take(),
@@ -773,7 +812,7 @@ impl<'a> FunctionTranslator<'a> {
                 if self.reachable {
                     self.carry(frame.height, frame.types.results.len())?;
                 }
-                let target = self.pin()?;
+                let target = self.pin();
                 for &branch in &frame.end_branches {
                     self.patch(branch, target);
                 }
@@ -867,7 +906,7 @@ impl<'a> FunctionTranslator<'a> {
         let branch = self.conditional_branch(cond, fused, true)?;
         let over = self.emit(branch)?;
         self.branch_to(index)?;
-        let target = self.pin()?;
+        let target = self.pin();
         self.patch(over, target);
         self.charge = None;
         Ok(())
@@ -878,9 +917,8 @@ impl<'a> FunctionTranslator<'a> {
         let index = self.operand(entry)?;
         let mut depths = table.targets().collect::<Result<Vec<u32>, _>>()?;
         depths.push(table.default());
-        let len = u16::try_from(depths.len()).map_err(|_| Error::FunctionTooLarge {
-            instructions: self.code.len() + depths.len(),
-        })?;
+        let len = u16::try_from(depths.len())
+            .map_err(|_| Error::Unsupported("a br_table of more than 65535 targets"))?;
         self.emit(Instruction::BrTable { index, len })?;
         // frames reached through a stub after the table, each with the records jumping there
         let mut stubs: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -897,7 +935,7 @@ impl<'a> FunctionTranslator<'a> {
             }
         }
         for (frame, records) in stubs {
-            let target = self.pin()?;
+            let target = self.pin();
             for record in records {
                 self.patch(record, target);
             }
