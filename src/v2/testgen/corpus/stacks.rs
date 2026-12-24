@@ -9,35 +9,46 @@ fn locals(count: usize) -> String {
     " i32".repeat(count)
 }
 
-/// `main(m, k)` with `op`, which reads the locals 0 and 1, `m` and `k`, and leaves an i32, in a
-/// function that is entered 8192 + `shift` - 61 + 3 `m` slots up the value stack, with nothing on
-/// its own but two params and a local. Three shifts put the function at every slot.
-pub(super) fn at_the_end(name: &str, helpers: &str, op: &str, ks: &[i32]) -> Vec<Case> {
+/// Functions that lead to `op`, which reads the locals 0 and 1, `m` and `k`, and leaves an i32, in
+/// a frame at the end of v1's value stack: `$coarse(126, m, k)` called at the slot `s` of its
+/// frame calls through to a function that starts 8128 + `s` + 3 `m` slots up, with nothing on the
+/// stack but two params and a local. Its nested calls are 128 + `m`.
+pub fn at_the_end(op: &str) -> String {
+    format!(
+        r#"(func $fine (param i32 i32) (result i32) (local i32)
+             local.get 0
+             if (result i32)
+               local.get 0 i32.const 1 i32.sub local.get 1 call $fine
+             else
+               {op}
+             end)
+           (func $coarse (param i32 i32 i32) (result i32) (local {coarse})
+             local.get 0
+             if (result i32)
+               local.get 0 i32.const 1 i32.sub local.get 1 local.get 2 call $coarse
+             else
+               local.get 1 local.get 2 call $fine
+             end)"#,
+        coarse = locals(61),
+    )
+}
+
+/// The `m` of [`at_the_end`] around its end, the first ones on both sides of it.
+pub const NEAR_THE_END: [i32; 12] = [23, 18, 25, 14, 15, 16, 17, 19, 20, 21, 22, 24];
+
+/// `main(m, k)` with `op` as [`at_the_end`] has it: three programs, for every slot.
+fn ends(name: &str, helpers: &str, op: &str, ks: &[i32], module: fn(&str) -> String) -> Vec<Case> {
     (0..3)
         .map(|shift| Case {
             name: format!("{name}, {shift} slots further up"),
             wat: module(&format!(
-                r#"(memory 1) {helpers}
-                (func $fine (param i32 i32) (result i32) (local i32)
-                  local.get 0
-                  if (result i32)
-                    local.get 0 i32.const 1 i32.sub local.get 1 call $fine
-                  else
-                    {op}
-                  end)
-                (func $coarse (param i32 i32 i32) (result i32) (local {coarse})
-                  local.get 0
-                  if (result i32)
-                    local.get 0 i32.const 1 i32.sub local.get 1 local.get 2 call $coarse
-                  else
-                    local.get 1 local.get 2 call $fine
-                  end)
-                (func (export "main") (param i32 i32) (result i32) (local {main})
+                r#"(memory 1) {helpers} {}
+                (func (export "main") (param i32 i32) (result i32) (local {})
                   i32.const 126 local.get 0 local.get 1 call $coarse)"#,
-                coarse = locals(61),
-                main = locals(1 + shift),
+                at_the_end(op),
+                locals(1 + shift),
             )),
-            inputs: [0, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+            inputs: NEAR_THE_END
                 .iter()
                 .flat_map(|&m| ks.iter().map(move |&k| vec![m, k]))
                 .collect(),
@@ -65,11 +76,11 @@ fn recursion(slots: usize, inputs: &[i32]) -> Case {
 /// Programs without imports.
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = vec![
-        // the last call that fits is number 1,024 for the first two and 80 for the last
-        recursion(7, &[1022, 1023, 1024, 3000]),
-        recursion(8, &[1020, 1022, 1023, 1024]),
-        recursion(9, &[900, 908, 909, 910, 911, 912, 1024]),
-        recursion(100, &[78, 79, 80, 81, 82, 83, 5000]),
+        // the depth ends the first two, the value stack the others
+        recursion(7, &[1024, 1023, 3000, 1022]),
+        recursion(8, &[1024, 1022, 1023, 1020]),
+        recursion(9, &[912, 910, 1024, 911, 909, 908, 900]),
+        recursion(100, &[82, 80, 5000, 81, 79, 78]),
         Case {
             name: "an entry function that calls itself".into(),
             wat: format!(
@@ -78,7 +89,7 @@ pub(super) fn cases() -> Vec<Case> {
                   local.get 0 i32.const 1 i32.sub call 0 i32.const 1 i32.add))"#,
                 locals(1000)
             ),
-            inputs: [6, 7, 8, 9].map(|n| vec![n]).into(),
+            inputs: [9, 7, 8, 6].map(|n| vec![n]).into(),
         },
     ];
     // the frame of the entry function, which nothing tests, up to the 8,192 slots v1 compiles
@@ -93,7 +104,7 @@ pub(super) fn cases() -> Vec<Case> {
                 locals(20),
                 locals(count)
             ),
-            inputs: vec![vec![0], vec![4]],
+            inputs: vec![vec![4], vec![0]],
         }),
     );
     cases
@@ -101,37 +112,27 @@ pub(super) fn cases() -> Vec<Case> {
 
 /// Programs that import the functions of [`host`](crate::v2::testgen::host).
 pub(super) fn host_cases() -> Vec<Case> {
-    let leaf = format!(
-        r#"(func $leaf (param i32) (result i32) (local {}) local.get 0 i32.const 1 i32.add)
-           (func $wrong (result i32) i32.const 1)
-           (table 3 funcref) (elem (i32.const 0) $leaf $wrong)"#,
-        locals(10)
-    );
-    let mut cases = at_the_end("a call", &leaf, "local.get 1 call $leaf", &[5]);
-    cases.extend(at_the_end(
-        "an indirect call, of another type, of null and out of bounds",
-        &leaf,
-        "local.get 1 local.get 1 call_indirect (param i32) (result i32)",
-        &[0, 1, 2, 3],
-    ));
     // a length past the most a schedule takes fails behind the test of the stack
-    cases.extend(at_the_end(
+    let mut cases = ends(
         "a host call with a linear charge",
         "",
         "i32.const 0 local.get 1 call $host_hash",
         &[32, -1],
-    ));
-    cases.extend(at_the_end(
+        module,
+    );
+    cases.extend(ends(
         "a host call with a quadratic charge",
         "",
         "i32.const 0 i64.const 5 local.get 1 call $host_write i32.const 0 i32.load",
         &[32, -1],
+        module,
     ));
-    cases.extend(at_the_end(
+    cases.extend(ends(
         "a host call with a constant charge",
         "",
         "local.get 1 i64.const 5 call $host_note local.get 1",
         &[3],
+        module,
     ));
     cases
 }
