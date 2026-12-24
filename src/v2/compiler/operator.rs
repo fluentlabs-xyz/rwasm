@@ -1,8 +1,8 @@
 //! The Wasm operators of the subset, with their indices resolved against the module.
 
-use super::{register_type, unsupported_operator, Declarations, Global, UNSUPPORTED_TYPE};
+use super::{unsupported_operator, wasm_type, Declarations, Global};
 use crate::{
-    v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType},
+    v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType, WasmType},
     TrapCode,
 };
 use wasmparser::{BlockType, MemArg, Operator};
@@ -11,8 +11,8 @@ use wasmparser::{BlockType, MemArg, Operator};
 /// bytes of Wasm each and can all have one type of a thousand values.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct BlockTypes<'a> {
-    pub(super) params: &'a [ValueType],
-    pub(super) results: &'a [ValueType],
+    pub(super) params: &'a [WasmType],
+    pub(super) results: &'a [WasmType],
 }
 
 /// The subset's operators; everything else is rejected before reachability is looked at, so dead
@@ -67,14 +67,16 @@ fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes<
         BlockType::Empty => Ok(BlockTypes::default()),
         BlockType::Type(ty) => Ok(BlockTypes {
             params: &[],
-            results: match register_type(ty)? {
-                ValueType::I32 => &[ValueType::I32],
-                ValueType::I64 => &[ValueType::I64],
+            results: match wasm_type(ty)? {
+                WasmType::I32 => &[WasmType::I32],
+                WasmType::I64 => &[WasmType::I64],
+                WasmType::F32 => &[WasmType::F32],
+                WasmType::F64 => &[WasmType::F64],
             },
         }),
         BlockType::FuncType(index) => {
-            let types = declarations.type_registers[index as usize].as_ref();
-            let types = types.ok_or(UNSUPPORTED_TYPE)?;
+            let signature = declarations.signature_of_type(index)?;
+            let types = &declarations.signatures[usize::from(signature)];
             Ok(BlockTypes {
                 params: types.params(),
                 results: types.results(),
@@ -120,7 +122,7 @@ pub(super) fn classify<'a, 'd>(
         O::Drop => Op::Drop,
         O::Select => Op::Select,
         O::TypedSelect { ty } => {
-            register_type(ty)?;
+            wasm_type(ty)?;
             Op::Select
         }
         O::LocalGet { local_index } => Op::LocalGet(local_index),

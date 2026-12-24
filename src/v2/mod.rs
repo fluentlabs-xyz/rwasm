@@ -5,8 +5,7 @@
 //! `memory.copy` and `memory.fill`, globals, direct calls, calls through one table and calls of
 //! imported functions; no table instructions or tail calls) compiles into a [`Module`] of
 //! frame-relative register code, which an [`Instance`] runs. Float values are moved as bits, and
-//! every other float operator traps, as on v1 without its `fpu` feature; signatures and globals
-//! have no floats. The binary form carries v1's magic with version byte `0x02`.
+//! every other float operator traps, as on v1 without its `fpu` feature. The binary form carries v1's magic with version byte `0x02`.
 //!
 //! A module compiled with a [`FuelConfig`] charges fuel as v1 does under the same flags: the
 //! operators of a stretch of code without a branch target or a taken branch pay together, before
@@ -35,7 +34,7 @@ pub use executor::{Counts, HostCaller, HostHandler, Instance};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{
     Access, BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target,
-    UnaryOp, UnaryOp64, ValueType,
+    UnaryOp, UnaryOp64, ValueType, WasmType,
 };
 pub use module::{
     Care, DataSegment, Function, Helpers, Import, Memory, Module, Signature, MAX_REGISTERS,

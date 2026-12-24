@@ -3,7 +3,7 @@
 use crate::v2::{
     module::{Body, Parts},
     CheckError, Helpers, Instruction, Module, Signature,
-    ValueType::I32,
+    WasmType::I32,
 };
 use alloc::{vec, vec::Vec};
 

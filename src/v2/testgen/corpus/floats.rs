@@ -65,6 +65,69 @@ fn moves() -> Vec<Case> {
             &[&[0, 0], &[77, 1], &[-5, 2], &[i32::MIN, 0]],
         ),
         case(
+            "floats as params and results of functions, called directly and through the table",
+            r#"(module
+              (type $mix (func (param f64 i32 f32 i64 f64) (result f32 f64)))
+              (table 1 funcref) (elem (i32.const 0) $mix)
+              (func $mix (type $mix) (local f64)
+                local.get 2 local.get 1 if (result f64) local.get 4 else local.get 0 end
+                local.set 5 local.get 5)
+              (func $code (param i64 i64) (result i64)
+                local.get 0 i64.const 3 i64.mul local.get 1 i64.xor)
+              (func (export "main") (param i32 i32) (result i32) (local f32 f64)
+                f64.const 1.5 local.get 1 local.get 0 f32.reinterpret_i32 i64.const 7
+                f64.const -nan:0x4000000000123 call $mix
+                local.set 3 local.set 2
+                local.get 3 i64.reinterpret_f64
+                local.get 3 local.get 0 local.get 2 i64.const -7 f64.const -0 i32.const 0
+                call_indirect (type $mix)
+                local.set 3 i32.reinterpret_f32 local.set 0
+                local.get 3 i64.reinterpret_f64 call $code i32.wrap_i64
+                local.get 0 i32.add))"#,
+            &[&[0, 0], &[0x7fc0_0001, 1], &[-5, 0]],
+        ),
+        case(
+            "an indirect call tells floats from integers of their width",
+            r#"(module
+              (table 4 funcref) (elem (i32.const 0) $single $int $double $long)
+              (func $single (param f32) (result i32) i32.const 1)
+              (func $int (param i32) (result i32) i32.const 2)
+              (func $double (param f64) (result i32) i32.const 3)
+              (func $long (param i64) (result i32) i32.const 4)
+              (func (export "main") (param i32 i32) (result i32)
+                block block block block local.get 1 br_table 0 1 2 3 end
+                f32.const 1 local.get 0 call_indirect (param f32) (result i32) return end
+                i32.const 1 local.get 0 call_indirect (param i32) (result i32) return end
+                f64.const 1 local.get 0 call_indirect (param f64) (result i32) return end
+                i64.const 1 local.get 0 call_indirect (param i64) (result i32)))"#,
+            &[
+                &[0, 0],
+                &[0, 1],
+                &[1, 0],
+                &[1, 1],
+                &[2, 2],
+                &[2, 3],
+                &[3, 2],
+                &[3, 3],
+            ],
+        ),
+        case(
+            "float globals, fixed and mutable, keep their bits",
+            r#"(module
+              (global $a f32 (f32.const -nan:0x200001)) (global $b f64 (f64.const -2.5))
+              (global $c (mut f32) (f32.const -0)) (global $d (mut f64) (f64.const nan:0x4000000000123))
+              (global $e (mut i32) (i32.const 9))
+              (func (export "main") (param i32) (result i32)
+                global.get $c i32.reinterpret_f32 global.get $d i64.reinterpret_f64
+                i64.const 32 i64.shr_u i32.wrap_i64 i32.xor
+                global.get $a global.set $c
+                local.get 0 i64.extend_i32_s f64.reinterpret_i64 global.set $d
+                global.get $b i64.reinterpret_f64 i64.const 40 i64.shr_u i32.wrap_i64 i32.add
+                global.get $a i32.reinterpret_f32 i32.xor
+                global.get $e i32.add))"#,
+            &[&[0], &[-7], &[5]],
+        ),
+        case(
             "a comparison reinterpreted twice still decides a branch",
             r#"(module (func (export "main") (param i32) (result i32)
                 block

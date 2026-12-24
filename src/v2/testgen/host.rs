@@ -8,12 +8,13 @@ use crate::{
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use num_traits::FromPrimitive;
-use ValType::{I32, I64};
+use ValType::{F32, F64, I32, I64};
 
 /// What the host keeps from call to call.
 #[derive(Debug, Default)]
 pub struct Host {
-    /// Every call in order, the failing ones included.
+    /// Every call in order, the failing ones included, with floats as their bits: two equal NaNs
+    /// are two different floats.
     pub calls: Vec<(SysFuncIdx, Vec<Value>)>,
     /// Set by a call that fails with [`TrapCode::ExecutionHalted`], which v1's `execute` reports
     /// as success with zero results.
@@ -38,6 +39,7 @@ const MIX: SysFuncIdx = 0x0708;
 const FUEL: SysFuncIdx = 0x0809;
 const BURN: SysFuncIdx = 0x090a;
 const REFUEL: SysFuncIdx = 0x0a0b;
+const BLEND: SysFuncIdx = 0x0b0c;
 
 /// The host's functions.
 ///
@@ -48,7 +50,8 @@ const REFUEL: SysFuncIdx = 0x0a0b;
 /// - `fail(code)`: the trap of that code, or `code` itself if it is none that ends a run.
 /// - `fuel`: the fuel left, or -1 without a limit. `burn(amount)` consumes fuel; `refuel(limit)`
 ///   replaces the limit.
-pub const FUNCTIONS: [HostFunction; 10] = [
+/// - `blend`: a value of the bits of all its params, two of them floats.
+pub const FUNCTIONS: [HostFunction; 11] = [
     HostFunction {
         name: "tick",
         id: TICK,
@@ -108,6 +111,12 @@ pub const FUNCTIONS: [HostFunction; 10] = [
         id: REFUEL,
         params: &[I64],
         results: &[],
+    },
+    HostFunction {
+        name: "blend",
+        id: BLEND,
+        params: &[F32, I32, F64],
+        results: &[F64],
     },
 ];
 
@@ -174,7 +183,13 @@ pub fn handler<C: StoreTr<Host>>(
     params: &[Value],
     results: &mut [Value],
 ) -> Result<(), TrapCode> {
-    caller.data_mut().calls.push((id, params.to_vec()));
+    let bits = |value: &Value| match value {
+        Value::F32(value) => Value::I32(value.to_bits() as i32),
+        Value::F64(value) => Value::I64(value.to_bits() as i64),
+        value => value.clone(),
+    };
+    let logged = (id, params.iter().map(bits).collect());
+    caller.data_mut().calls.push(logged);
     match (id, params) {
         (TICK, []) => results[0] = Value::I32(caller.data().calls.len() as i32),
         (NOTE, [Value::I32(_), Value::I64(_)]) => {}
@@ -217,6 +232,10 @@ pub fn handler<C: StoreTr<Host>>(
         }
         (BURN, &[Value::I64(amount)]) => caller.try_consume_fuel(amount as u64)?,
         (REFUEL, &[Value::I64(limit)]) => caller.reset_fuel(limit as u64),
+        (BLEND, &[Value::F32(a), Value::I32(b), Value::F64(c)]) => {
+            let mixed = u64::from(a.to_bits() ^ b as u32) << 13;
+            results[0] = Value::F64((mixed ^ c.to_bits()).into());
+        }
         _ => return Err(TrapCode::UnknownExternalFunction),
     }
     Ok(())

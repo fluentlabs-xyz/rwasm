@@ -9,7 +9,7 @@ use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
         module::{Care, DataSegment, Import, Memory, Parts, Signature},
-        Error, FuelConfig, HostSchedule, Metering, Module, ValueType,
+        Error, FuelConfig, HostSchedule, Metering, Module, ValueType, WasmType,
     },
     CompilationConfig, ImportLinker, ImportName, N_BYTES_PER_MEMORY_PAGE,
     N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
@@ -169,9 +169,6 @@ struct Declarations {
     /// Per Wasm type the index of its signature, or `None` for a type that uses values outside
     /// the subset: declaring one is no error, using it is.
     type_signatures: Vec<Option<u16>>,
-    /// Per Wasm type those of the registers its values take in a function's frame, or `None` for
-    /// a type with values that have none.
-    type_registers: Vec<Option<Signature>>,
     imports: Vec<Import>,
     /// The Wasm type of each function, the imported ones first.
     functions: Vec<u32>,
@@ -197,14 +194,7 @@ impl Declarations {
         for ty in section.clone().into_iter_err_on_gc_types() {
             let ty = ty?;
             self.types.push(ty.clone());
-            let registers = |types: &[ValType]| -> Result<Vec<_>, Error> {
-                types.iter().map(|&ty| register_type(ty)).collect()
-            };
-            let registers = registers(ty.params()).and_then(|params| {
-                registers(ty.results()).map(|results| Signature::new(params, results))
-            });
-            self.type_registers.push(registers.ok());
-            let (Ok(params), Ok(results)) = (value_types(ty.params()), value_types(ty.results()))
+            let (Ok(params), Ok(results)) = (wasm_types(ty.params()), wasm_types(ty.results()))
             else {
                 self.type_signatures.push(None);
                 continue;
@@ -279,7 +269,7 @@ impl Declarations {
         let mut cells = Vec::new();
         for global in section.clone() {
             let global = global?;
-            let ty = value_type(global.ty.content_type)?;
+            let ty = register_type(global.ty.content_type)?;
             let value = evaluate(global.init_expr)?;
             self.globals.push(if global.ty.mutable {
                 let cell = u16::try_from(cells.len())
@@ -337,28 +327,25 @@ impl Declarations {
     }
 }
 
-const UNSUPPORTED_TYPE: Error = Error::Unsupported("types other than i32 and i64");
+const UNSUPPORTED_TYPE: Error = Error::Unsupported("types other than i32, i64, f32 and f64");
 
-fn value_type(ty: ValType) -> Result<ValueType, Error> {
+fn wasm_type(ty: ValType) -> Result<WasmType, Error> {
     match ty {
-        ValType::I32 => Ok(ValueType::I32),
-        ValType::I64 => Ok(ValueType::I64),
-        ValType::F32 | ValType::F64 | ValType::V128 | ValType::Ref(_) => Err(UNSUPPORTED_TYPE),
+        ValType::I32 => Ok(WasmType::I32),
+        ValType::I64 => Ok(WasmType::I64),
+        ValType::F32 => Ok(WasmType::F32),
+        ValType::F64 => Ok(WasmType::F64),
+        ValType::V128 | ValType::Ref(_) => Err(UNSUPPORTED_TYPE),
     }
 }
 
-/// The type of the registers a value outside signatures and globals occupies: a float is moved
-/// as its bits.
+fn wasm_types(types: &[ValType]) -> Result<Vec<WasmType>, Error> {
+    types.iter().map(|&ty| wasm_type(ty)).collect()
+}
+
+/// The type of the registers a value occupies.
 fn register_type(ty: ValType) -> Result<ValueType, Error> {
-    match ty {
-        ValType::F32 => Ok(ValueType::I32),
-        ValType::F64 => Ok(ValueType::I64),
-        ty => value_type(ty),
-    }
-}
-
-fn value_types(types: &[ValType]) -> Result<Vec<ValueType>, Error> {
-    types.iter().map(|&ty| value_type(ty)).collect()
+    wasm_type(ty).map(WasmType::in_registers)
 }
 
 /// The bits of a constant expression; an i32 is sign-extended.

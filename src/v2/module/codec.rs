@@ -4,7 +4,7 @@
 //!   `02` where bulk operations pay for their size; one byte: `00` for a plain module, `01` for a
 //!   careful one; `u32` entry index;
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
-//!   params first: `7f` for i32, `7e` for i64;
+//!   params first: `7f` for i32, `7e` for i64, `7d` for f32, `7c` for f64;
 //! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
 //!   the `u32` charge for its params, its `u16` room and its schedule, one byte and the fields
 //!   after it: `00` for none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost
@@ -21,7 +21,7 @@ use super::{Body, Care, DataSegment, Helpers, Import, Memory, Module, Parts, Sig
 use crate::{
     v2::{
         instruction::for_each_instruction_family, DecodeError, Error, HostSchedule, Instruction,
-        Metering, ValueType,
+        Metering, WasmType,
     },
     TrapCode, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
 };
@@ -70,6 +70,8 @@ const SCHEDULE_QUADRATIC: u8 = 3;
 
 const TYPE_I32: u8 = 0x7f;
 const TYPE_I64: u8 = 0x7e;
+const TYPE_F32: u8 = 0x7d;
+const TYPE_F64: u8 = 0x7c;
 const NULL_ENTRY: u32 = u32::MAX;
 
 macro_rules! define_codec {
@@ -219,8 +221,10 @@ impl Module {
             writer.u16(results.len() as u16);
             for ty in params.iter().chain(results) {
                 writer.bytes.push(match ty {
-                    ValueType::I32 => TYPE_I32,
-                    ValueType::I64 => TYPE_I64,
+                    WasmType::I32 => TYPE_I32,
+                    WasmType::I64 => TYPE_I64,
+                    WasmType::F32 => TYPE_F32,
+                    WasmType::F64 => TYPE_F64,
                 });
             }
         }
@@ -447,10 +451,12 @@ impl<'a> Reader<'a> {
         self.take().map(u32::from_le_bytes)
     }
 
-    fn value_type(&mut self) -> Result<ValueType, DecodeError> {
+    fn value_type(&mut self) -> Result<WasmType, DecodeError> {
         match self.take()? {
-            [TYPE_I32] => Ok(ValueType::I32),
-            [TYPE_I64] => Ok(ValueType::I64),
+            [TYPE_I32] => Ok(WasmType::I32),
+            [TYPE_I64] => Ok(WasmType::I64),
+            [TYPE_F32] => Ok(WasmType::F32),
+            [TYPE_F64] => Ok(WasmType::F64),
             [byte] => Err(DecodeError::UnknownValueType(byte)),
         }
     }

@@ -8,7 +8,7 @@ use crate::{
         },
         Care, CheckError, Error, Family, FuelConfig, Helpers, HostSchedule, Import,
         Instruction::{self, *},
-        Module, ValueType,
+        Module, WasmType,
     },
     CompilationError, ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams,
     SyscallFuelParams, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
@@ -556,7 +556,7 @@ fn globals_are_constants_or_cells() {
 #[test]
 fn rejects_each_feature_outside_the_subset() {
     let main = r#"(func (export "main"))"#;
-    let types = "types other than i32 and i64";
+    let types = "types other than i32, i64, f32 and f64";
     for (module, what) in [
         (format!(r#"(import "host" "t" (table 1 funcref)) {main}"#), "imported tables"),
         (format!(r#"(import "host" "m" (memory 1)) {main}"#), "imported memories"),
@@ -590,7 +590,6 @@ fn rejects_each_feature_outside_the_subset() {
             format!("(func $f) (elem declare func $f) {main}"),
             "declared element segments",
         ),
-        (format!("(global f32 (f32.const 0)) {main}"), types),
         (format!("(global funcref (ref.null func)) {main}"), types),
         (format!("(func $s) (start $s) {main}"), "start functions"),
         (r#"(func $f) (func (export "main") return_call $f)"#.into(), "tail calls"),
@@ -598,8 +597,6 @@ fn rejects_each_feature_outside_the_subset() {
             r#"(table 1 funcref) (func (export "main") i32.const 0 return_call_indirect)"#.into(),
             "tail calls",
         ),
-        (r#"(func (export "main") (param f64))"#.into(), types),
-        (r#"(func (export "main") (result f32) f32.const 0)"#.into(), types),
         (r#"(func (export "main") (local externref))"#.into(), types),
         (
             r#"(func (export "main") block (result externref) unreachable end drop)"#.into(),
@@ -610,7 +607,7 @@ fn rejects_each_feature_outside_the_subset() {
             types,
         ),
         (
-            r#"(table 1 funcref) (func (export "main") unreachable call_indirect (param f32))"#.into(),
+            r#"(table 1 funcref) (func (export "main") unreachable call_indirect (param externref))"#.into(),
             types,
         ),
     ] {
@@ -620,11 +617,11 @@ fn rejects_each_feature_outside_the_subset() {
 
 #[test]
 fn rejects_an_import_the_linker_does_not_serve() {
-    const F32: &[ValType] = &[ValType::F32];
+    const REFERENCE: &[ValType] = &[ValType::EXTERNREF];
     let mut linker = ImportLinker::default();
     let name = |field| ImportName::new("env", field);
     linker.insert_function(name("known"), 7, Default::default(), &[ValType::I32], &[]);
-    linker.insert_function(name("float"), 8, Default::default(), F32, &[]);
+    linker.insert_function(name("reference"), 8, Default::default(), REFERENCE, &[]);
     linker.insert_intrinsic(name("intrinsic"), 9, Intrinsic::Replace(vec![]), &[], &[]);
     let compile = |import: &str| {
         compile_with(
@@ -650,8 +647,8 @@ fn rejects_an_import_the_linker_does_not_serve() {
     }
     for (import, what) in [
         (
-            r#""env" "float" (func (param f32))"#,
-            "types other than i32 and i64",
+            r#""env" "reference" (func (param externref))"#,
+            "types other than i32, i64, f32 and f64",
         ),
         (
             r#""env" "intrinsic" (func)"#,
@@ -668,13 +665,13 @@ fn rejects_an_import_the_linker_does_not_serve() {
 #[test]
 fn a_type_outside_the_subset_that_nothing_uses_is_no_error() {
     let module = compile(
-        r#"(module (type (func (param f64))) (type (func (param i32 i64)))
+        r#"(module (type (func (param externref))) (type (func (param i32 i64)))
             (type $same (func (param i32 i64))) (func (export "main") (type $same)))"#,
     )
     .unwrap();
     assert_eq!(
         module.signatures(),
-        [Signature::new(vec![ValueType::I32, ValueType::I64], vec![])]
+        [Signature::new(vec![WasmType::I32, WasmType::I64], vec![])]
     );
     assert_eq!(module.entry_function().params(), 3);
 }

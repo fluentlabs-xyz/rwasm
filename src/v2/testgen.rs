@@ -536,10 +536,20 @@ impl<'a> Generator<'a> {
                     self.value(I32, depth);
                     self.emit("i32.const 0x100 i32.or");
                 }
-                _ => self.value(of_wasm(ty), depth),
+                _ => {
+                    self.value(of_wasm(ty), depth);
+                    match ty {
+                        ValType::F32 => self.emit("f32.reinterpret_i32"),
+                        ValType::F64 => self.emit("f64.reinterpret_i64"),
+                        _ => {}
+                    }
+                }
             }
         }
         self.emit(&format!("call $host_{}", function.name));
+        if let [ValType::F64] = function.results {
+            self.emit("i64.reinterpret_f64");
+        }
         function.results.iter().map(|&ty| of_wasm(ty)).collect()
     }
 
@@ -901,10 +911,10 @@ impl<'a> Generator<'a> {
     }
 }
 
-/// The type of a param or result of the host's functions, which use no others.
+/// What registers hold of a param or result of the host's functions, which use no references.
 fn of_wasm(ty: ValType) -> ValueType {
     match ty {
-        ValType::I64 => I64,
+        ValType::I64 | ValType::F64 => I64,
         _ => I32,
     }
 }

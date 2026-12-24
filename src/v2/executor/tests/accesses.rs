@@ -212,8 +212,8 @@ fn body(signature: u16, code: Vec<Instruction>) -> Body {
 
 const NOTHING: Instruction = Instruction::Return { base: 0, count: 0 };
 
-fn words(count: usize) -> Vec<ValueType> {
-    vec![ValueType::I32; count]
+fn words(count: usize) -> Vec<WasmType> {
+    vec![WasmType::I32; count]
 }
 
 /// A module whose entry has a param in each register, with a page of memory where `memory` says.
@@ -420,7 +420,7 @@ fn every_instruction_reads_and_writes_the_registers_it_lists() {
 
 /// Signatures of callees: more params than results, more results than params, neither.
 fn signatures() -> [Signature; 3] {
-    use ValueType::{I32, I64};
+    use WasmType::{I32, I64};
     [
         Signature::new(vec![I32, I64], vec![I64]),
         Signature::new(vec![I32], vec![I32, I64]),

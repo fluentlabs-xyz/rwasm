@@ -8,8 +8,8 @@ pub type Reg = u16;
 /// An instruction index inside the function, absolute.
 pub type Target = u32;
 
-/// The type of a Wasm value: an i32 occupies one register, an i64 two consecutive ones, its low
-/// word in the first; an operand names the first.
+/// What registers hold of a value: an i32 occupies one, an i64 two consecutive ones, its low word
+/// in the first; an operand names the first. A float is there as its bits.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum ValueType {
     I32,
@@ -22,6 +22,24 @@ impl ValueType {
         match self {
             Self::I32 => 1,
             Self::I64 => 2,
+        }
+    }
+}
+
+/// The type of a param or result as Wasm has it: an indirect call tells an f32 from an i32.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum WasmType {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl WasmType {
+    pub fn in_registers(self) -> ValueType {
+        match self {
+            Self::I32 | Self::F32 => ValueType::I32,
+            Self::I64 | Self::F64 => ValueType::I64,
         }
     }
 }

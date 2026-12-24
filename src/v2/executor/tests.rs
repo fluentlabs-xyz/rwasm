@@ -10,7 +10,7 @@ use crate::{
             compile_inlined, corpus, generate, generate_with_host,
             host::{self, Host},
         },
-        FuelConfig, Function, Helpers, ValueType,
+        FuelConfig, Function, Helpers, WasmType,
     },
     CompilationConfig, ImportLinker, StoreTr, StrategyDefinition, StrategyExecutor, Value,
     N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
@@ -238,7 +238,7 @@ fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32
             let word = i as u32 * 2;
             match ty.content_type {
                 _ if !ty.mutable => {}
-                wasmparser::ValType::I64 => {
+                wasmparser::ValType::I64 | wasmparser::ValType::F64 => {
                     words.extend([word + 1, word].map(|word| store.global_word_bits(word)))
                 }
                 _ => words.push(store.global_word_bits(word)),
@@ -499,7 +499,7 @@ fn compile_wat(wat: &str) -> Module {
 fn every_run_starts_with_a_zeroed_entry_frame() {
     // returns r1 before anything writes it, and leaves its param there
     let module = Module::from_parts(Parts {
-        signatures: vec![Signature::new(vec![ValueType::I32], vec![ValueType::I32])],
+        signatures: vec![Signature::new(vec![WasmType::I32], vec![WasmType::I32])],
         functions: vec![Body {
             signature: 0,
             locals: 0,

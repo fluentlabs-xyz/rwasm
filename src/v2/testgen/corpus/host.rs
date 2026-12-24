@@ -31,6 +31,15 @@ pub(super) fn cases() -> Vec<Case> {
             &[&[0, 0], &[5, -9], &[i32::MIN, i32::MAX]],
         ),
         case(
+            "floats to the host and back, NaN payloads and signs included",
+            r#"(func (export "main") (param i32 i32) (result i32) (local f64)
+                 local.get 0 f32.reinterpret_i32 local.get 1 f64.const -nan:0x4000000000123
+                 call $host_blend local.tee 2 i64.reinterpret_f64 i32.wrap_i64
+                 f32.const nan:0x200001 local.get 0 local.get 2 call $host_blend
+                 i64.reinterpret_f64 i64.const 32 i64.shr_u i32.wrap_i64 i32.xor)"#,
+            &[&[0, 0], &[0x7fc0_0001, 5], &[-1, i32::MIN]],
+        ),
+        case(
             "host results set into locals, the next locals read after",
             r#"(func (export "main") (param i32 i32 i32) (result i32) (local i64 i32)
                  i32.const 77 local.set 4

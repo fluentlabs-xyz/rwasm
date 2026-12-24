@@ -6,7 +6,7 @@ use crate::{
     v2::{
         compiler::{compile, HelperCalls},
         Access, CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction,
-        Metering, Reg, ValueType, MAX_CHARGE,
+        Metering, Reg, WasmType, MAX_CHARGE,
     },
     ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
     N_MAX_STACK_SIZE, N_STACK_TRAMPOLINE_HEADROOM,
@@ -25,37 +25,42 @@ pub const MAX_STACK_SLOTS: usize = N_MAX_STACK_SIZE + N_STACK_TRAMPOLINE_HEADROO
 /// The type of a function: its parameters and results in order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Signature {
-    params: Vec<ValueType>,
-    results: Vec<ValueType>,
+    params: Vec<WasmType>,
+    results: Vec<WasmType>,
 }
 
 impl Signature {
-    pub(crate) fn new(params: Vec<ValueType>, results: Vec<ValueType>) -> Self {
+    pub(crate) fn new(params: Vec<WasmType>, results: Vec<WasmType>) -> Self {
         Self { params, results }
     }
 
-    pub fn params(&self) -> &[ValueType] {
+    pub fn params(&self) -> &[WasmType] {
         &self.params
     }
 
-    pub fn results(&self) -> &[ValueType] {
+    pub fn results(&self) -> &[WasmType] {
         &self.results
     }
 
     /// The registers the parameters occupy.
     pub fn param_words(&self) -> usize {
-        self.params.iter().map(|ty| ty.words()).sum()
+        words(&self.params)
     }
 
     /// The registers the results occupy.
     pub fn result_words(&self) -> usize {
-        self.results.iter().map(|ty| ty.words()).sum()
+        words(&self.results)
     }
 
     /// The registers a call uses from its `base` on: for the params, then for the results.
     pub(crate) fn window_words(&self) -> usize {
         self.param_words().max(self.result_words())
     }
+}
+
+/// The registers that values of these types occupy.
+pub(crate) fn words(types: &[WasmType]) -> usize {
+    types.iter().map(|ty| ty.in_registers().words()).sum()
 }
 
 /// A function the module imports from the host.

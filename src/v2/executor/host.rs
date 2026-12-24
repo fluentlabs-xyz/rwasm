@@ -1,5 +1,5 @@
 use crate::{
-    v2::{fuel::FuelMeter, Signature, ValueType},
+    v2::{fuel::FuelMeter, Signature, WasmType},
     CallerTr, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
 };
 use alloc::vec::Vec;
@@ -84,17 +84,24 @@ impl<T> Host<T> {
         let mut word = || words.next().copied().unwrap_or_default();
         for ty in signature.params() {
             values.push(match ty {
-                ValueType::I32 => Value::I32(word() as i32),
-                ValueType::I64 => {
+                WasmType::I32 => Value::I32(word() as i32),
+                WasmType::F32 => Value::F32(word().into()),
+                WasmType::I64 | WasmType::F64 => {
                     let (low, high) = (word(), word());
-                    Value::I64((u64::from(high) << 32 | u64::from(low)) as i64)
+                    let bits = u64::from(high) << 32 | u64::from(low);
+                    match ty {
+                        WasmType::F64 => Value::F64(bits.into()),
+                        WasmType::I64 | WasmType::I32 | WasmType::F32 => Value::I64(bits as i64),
+                    }
                 }
             });
         }
         for ty in signature.results() {
             values.push(match ty {
-                ValueType::I32 => Value::I32(0),
-                ValueType::I64 => Value::I64(0),
+                WasmType::I32 => Value::I32(0),
+                WasmType::I64 => Value::I64(0),
+                WasmType::F32 => Value::F32(0.into()),
+                WasmType::F64 => Value::F64(0.into()),
             });
         }
         let (params, results) = values.split_at_mut(signature.params().len());
@@ -107,12 +114,16 @@ impl<T> Host<T> {
                 *register = word;
             }
         };
+        let halves = |bits: u64| [bits as u32, (bits >> 32) as u32];
         for (ty, value) in signature.results().iter().zip(results) {
             match (ty, value) {
-                (ValueType::I32, Value::I32(value)) => set(*value as u32),
-                (ValueType::I64, Value::I64(value)) => {
-                    set(*value as u32);
-                    set((*value >> 32) as u32);
+                (WasmType::I32, Value::I32(value)) => set(*value as u32),
+                (WasmType::F32, Value::F32(value)) => set(value.to_bits()),
+                (WasmType::I64, Value::I64(value)) => {
+                    halves(*value as u64).into_iter().for_each(&mut set)
+                }
+                (WasmType::F64, Value::F64(value)) => {
+                    halves(value.to_bits()).into_iter().for_each(&mut set)
                 }
                 _ => return Err(TrapCode::BadSignature),
             }

@@ -1,6 +1,6 @@
 //! What a metered module charges, in v1's amounts.
 
-use crate::v2::{HostSchedule, ValueType};
+use crate::v2::{module::words, HostSchedule, WasmType};
 use rwasm_fuel_policy::{FuelCosts, SyscallFuelParams};
 use wasmparser::Operator;
 
@@ -55,9 +55,9 @@ pub(super) fn operator_cost(operator: &Operator) -> u32 {
 pub(super) const ENTRY_COST: u32 = FuelCosts::BASE;
 
 /// The fuel of a call's params: one for each of their registers.
-pub(super) fn params_cost(params: &[ValueType]) -> u32 {
+pub(super) fn params_cost(params: &[WasmType]) -> u32 {
     // the module check bounds the params of a signature by `MAX_REGISTERS`
-    FuelCosts::fuel_for_locals(params.iter().map(|ty| ty.words() as u32).sum())
+    FuelCosts::fuel_for_locals(words(params) as u32)
 }
 
 /// The fuel of a function's declared locals: one for each, whatever its type.
@@ -68,11 +68,11 @@ pub(super) fn locals_cost(locals: usize) -> u32 {
 /// The schedule `policy` of a host function with these params, or `None` for one that cannot be
 /// charged. The policy counts the function's params from the last one, which is 1; the metered
 /// one is a length and an i32.
-pub(super) fn schedule(policy: &SyscallFuelParams, params: &[ValueType]) -> Option<HostSchedule> {
+pub(super) fn schedule(policy: &SyscallFuelParams, params: &[WasmType]) -> Option<HostSchedule> {
     let param = |from_last: u32| {
         let index = params.len().checked_sub(from_last as usize)?;
-        (*params.get(index)? == ValueType::I32).then_some(())?;
-        u16::try_from(params[..index].iter().map(|ty| ty.words()).sum::<usize>()).ok()
+        (*params.get(index)? == WasmType::I32).then_some(())?;
+        u16::try_from(words(&params[..index])).ok()
     };
     Some(match policy {
         SyscallFuelParams::None => HostSchedule::None,

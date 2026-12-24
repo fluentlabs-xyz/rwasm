@@ -16,7 +16,7 @@ use super::{
 };
 use crate::v2::{
     module::Body, BinaryOp, CmpOp, Error, Helpers, Instruction, Reg, Rhs, Target, UnaryOp,
-    UnaryOp64, ValueType, MAX_REGISTERS,
+    UnaryOp64, ValueType, WasmType, MAX_REGISTERS,
 };
 use alloc::vec::Vec;
 use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
@@ -152,7 +152,7 @@ impl<'a> FunctionTranslator<'a> {
         let declarations = self.declarations;
         let signature = &declarations.signatures[self.signature as usize];
         for &ty in signature.params() {
-            self.declare_local(ty)?;
+            self.declare_local(ty.in_registers())?;
         }
         let params = self.local_words;
         let mut locals_reader = body.get_locals_reader()?;
@@ -834,9 +834,9 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn push_temps(&mut self, types: &[ValueType]) -> Result<(), Error> {
+    fn push_temps(&mut self, types: &[WasmType]) -> Result<(), Error> {
         for &ty in types {
-            self.push(Value::Temp, ty)?;
+            self.push(Value::Temp, ty.in_registers())?;
         }
         Ok(())
     }

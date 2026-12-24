@@ -5,6 +5,7 @@ use crate::{
         testgen::{corpus, host},
         CheckError, DecodeError,
         Instruction::{self, *},
+        ValueType,
     },
     RwasmModule, TrapCode, N_DEFAULT_MAX_CODE_LEN,
 };
@@ -297,9 +298,16 @@ fn decoding_rejects_malformed_bytes() {
     trap[RECORDS + 8 + 2] = 0x42;
     assert_eq!(decode_error(&trap), DecodeError::UnknownTrapCode(0x42));
     // the result type of the only signature
-    let mut float = bytes.clone();
-    float[18] = 0x7d;
-    assert_eq!(decode_error(&float), DecodeError::UnknownValueType(0x7d));
+    for (byte, ty) in [(0x7d, WasmType::F32), (0x7f, WasmType::I32)] {
+        let mut typed = bytes.clone();
+        typed[18] = byte;
+        let module = Module::decode(&typed).unwrap();
+        assert_eq!(module.signatures()[0].results(), [ty]);
+        assert_eq!(module.encode(), typed);
+    }
+    let mut vector = bytes.clone();
+    vector[18] = 0x7b;
+    assert_eq!(decode_error(&vector), DecodeError::UnknownValueType(0x7b));
     // a signature count no input of this size holds
     let mut count = bytes;
     count[9..13].fill(0xff);
@@ -338,7 +346,7 @@ fn v1_refuses_a_v2_binary() {
 
 /// A module of one function of `params` i32 params and `results` i32 results.
 fn parts(params: u16, results: u16, registers: u16, code: Vec<Instruction>) -> Parts {
-    let words = |count| vec![ValueType::I32; count as usize];
+    let words = |count| vec![WasmType::I32; count as usize];
     Parts {
         signatures: vec![Signature::new(words(params), words(results))],
         functions: vec![Body {
@@ -409,7 +417,7 @@ fn the_check_bounds_the_signatures() {
     let mut large = parts(0, 0, 0, vec![RETURN_NOTHING]);
     large
         .signatures
-        .push(Signature::new(vec![], vec![ValueType::I64; 32768]));
+        .push(Signature::new(vec![], vec![WasmType::I64; 32768]));
     assert_eq!(
         check(large),
         Err(CheckError::SignatureTooLarge { signature: 1 })
@@ -486,8 +494,8 @@ fn the_check_bounds_the_global_cells() {
 /// The callee takes three words and returns one, or the reverse; its caller has five registers.
 #[test]
 fn the_check_bounds_the_frame_window_of_a_call() {
-    let wide = vec![ValueType::I64, ValueType::I32];
-    let narrow = vec![ValueType::I32];
+    let wide = vec![WasmType::I64, WasmType::I32];
+    let narrow = vec![WasmType::I32];
     for signature in [
         Signature::new(wide.clone(), narrow.clone()),
         Signature::new(narrow, wide),
