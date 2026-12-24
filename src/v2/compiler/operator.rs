@@ -1,23 +1,23 @@
 //! The Wasm operators of the subset, with their indices resolved against the module.
 
-use super::{register_type, unsupported_operator, Declarations, Global};
+use super::{register_type, unsupported_operator, Declarations, Global, UNSUPPORTED_TYPE};
 use crate::{
     v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType},
     TrapCode,
 };
-use alloc::vec::Vec;
-use wasmparser::{BlockType, MemArg, Operator, ValType};
+use wasmparser::{BlockType, MemArg, Operator};
 
-/// The types a block takes from the operand stack and leaves on it.
-#[derive(Debug, Clone, Default)]
-pub(super) struct BlockTypes {
-    pub(super) params: Vec<ValueType>,
-    pub(super) results: Vec<ValueType>,
+/// The types a block takes from the operand stack and leaves on it, borrowed: blocks cost a few
+/// bytes of Wasm each and can all have one type of a thousand values.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BlockTypes<'a> {
+    pub(super) params: &'a [ValueType],
+    pub(super) results: &'a [ValueType],
 }
 
 /// The subset's operators; everything else is rejected before reachability is looked at, so dead
 /// code cannot smuggle an unsupported operator through.
-pub(super) enum Op<'a> {
+pub(super) enum Op<'a, 'd> {
     /// The bits of the value; an i32 leaves the upper half zero.
     Const(ValueType, u64),
     Unary(UnaryOp),
@@ -40,9 +40,9 @@ pub(super) enum Op<'a> {
     Nop,
     /// Traps with the code and ends the path.
     Trap(TrapCode),
-    Block(BlockTypes),
-    Loop(BlockTypes),
-    If(BlockTypes),
+    Block(BlockTypes<'d>),
+    Loop(BlockTypes<'d>),
+    If(BlockTypes<'d>),
     Else,
     End,
     Br(u32),
@@ -62,31 +62,32 @@ pub(super) enum Op<'a> {
     Return,
 }
 
-fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes, Error> {
+fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes<'_>, Error> {
     match ty {
         BlockType::Empty => Ok(BlockTypes::default()),
         BlockType::Type(ty) => Ok(BlockTypes {
-            params: Vec::new(),
-            results: alloc::vec![register_type(ty)?],
+            params: &[],
+            results: match register_type(ty)? {
+                ValueType::I32 => &[ValueType::I32],
+                ValueType::I64 => &[ValueType::I64],
+            },
         }),
         BlockType::FuncType(index) => {
-            let ty = &declarations.types[index as usize];
-            let types = |types: &[ValType]| -> Result<Vec<_>, Error> {
-                types.iter().map(|&ty| register_type(ty)).collect()
-            };
+            let types = declarations.type_registers[index as usize].as_ref();
+            let types = types.ok_or(UNSUPPORTED_TYPE)?;
             Ok(BlockTypes {
-                params: types(ty.params())?,
-                results: types(ty.results())?,
+                params: types.params(),
+                results: types.results(),
             })
         }
     }
 }
 
 /// Resolves a validated `operator`: every index it carries names something.
-pub(super) fn classify<'a>(
+pub(super) fn classify<'a, 'd>(
     operator: Operator<'a>,
-    declarations: &Declarations,
-) -> Result<Op<'a>, Error> {
+    declarations: &'d Declarations,
+) -> Result<Op<'a, 'd>, Error> {
     use Operator as O;
     use ValueType::{I32, I64};
     // An access that no size the memory can have holds is v1's unconditional trap: the code after

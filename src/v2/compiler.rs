@@ -140,6 +140,9 @@ struct Declarations {
     /// Per Wasm type the index of its signature, or `None` for a type that uses values outside
     /// the subset: declaring one is no error, using it is.
     type_signatures: Vec<Option<u16>>,
+    /// Per Wasm type those of the registers its values take in a function's frame, or `None` for
+    /// a type with values that have none.
+    type_registers: Vec<Option<Signature>>,
     imports: Vec<Import>,
     /// The Wasm type of each function, the imported ones first.
     functions: Vec<u32>,
@@ -165,6 +168,13 @@ impl Declarations {
         for ty in section.clone().into_iter_err_on_gc_types() {
             let ty = ty?;
             self.types.push(ty.clone());
+            let registers = |types: &[ValType]| -> Result<Vec<_>, Error> {
+                types.iter().map(|&ty| register_type(ty)).collect()
+            };
+            let registers = registers(ty.params()).and_then(|params| {
+                registers(ty.results()).map(|results| Signature::new(params, results))
+            });
+            self.type_registers.push(registers.ok());
             let (Ok(params), Ok(results)) = (value_types(ty.params()), value_types(ty.results()))
             else {
                 self.type_signatures.push(None);

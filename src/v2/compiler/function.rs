@@ -76,13 +76,13 @@ enum FrameKind {
 }
 
 #[derive(Debug)]
-struct Frame {
+struct Frame<'a> {
     kind: FrameKind,
     /// The number of stack entries below the frame's params.
     entries: usize,
     /// The stack height below the frame's params; its params or results live from here up.
     height: usize,
-    types: BlockTypes,
+    types: BlockTypes<'a>,
     /// Whether the frame was entered from reachable code; code inside a frame that was not is
     /// validated only.
     entered: bool,
@@ -103,7 +103,7 @@ pub(super) struct FunctionTranslator<'a> {
     code: Vec<Instruction>,
     /// The instructions the module's limit leaves this function.
     code_left: usize,
-    frames: Vec<Frame>,
+    frames: Vec<Frame<'a>>,
     mark: Option<Mark>,
     /// The `Fuel` that pays for the code from the last point on where paths part or meet, once an
     /// operator there has cost anything.
@@ -135,7 +135,8 @@ impl<'a> FunctionTranslator<'a> {
         validator: &mut FuncValidator<R>,
         body: &FunctionBody,
     ) -> Result<Body, Error> {
-        let signature = &self.declarations.signatures[self.signature as usize];
+        let declarations = self.declarations;
+        let signature = &declarations.signatures[self.signature as usize];
         for &ty in signature.params() {
             self.declare_local(ty)?;
         }
@@ -155,8 +156,8 @@ impl<'a> FunctionTranslator<'a> {
             entries: 0,
             height: 0,
             types: BlockTypes {
-                params: Vec::new(),
-                results: signature.results().to_vec(),
+                params: &[],
+                results: signature.results(),
             },
             entered: true,
             end_branches: Vec::new(),
@@ -208,7 +209,7 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn operator(&mut self, op: Op) -> Result<(), Error> {
+    fn operator(&mut self, op: Op<'_, 'a>) -> Result<(), Error> {
         if !self.reachable {
             return match op {
                 Op::Block(types) | Op::Loop(types) | Op::If(types) => {
@@ -621,7 +622,7 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     /// Opens a frame around the top entries, its params, which `enter_frame` has placed.
-    fn push_frame(&mut self, kind: FrameKind, types: BlockTypes) {
+    fn push_frame(&mut self, kind: FrameKind, types: BlockTypes<'a>) {
         let entries = self.stack.len() - types.params.len();
         let height = self
             .stack
@@ -637,14 +638,14 @@ impl<'a> FunctionTranslator<'a> {
         });
     }
 
-    fn visit_block(&mut self, types: BlockTypes) -> Result<(), Error> {
+    fn visit_block(&mut self, types: BlockTypes<'a>) -> Result<(), Error> {
         self.mark = None;
         self.enter_frame(types.params.len())?;
         self.push_frame(FrameKind::Block, types);
         Ok(())
     }
 
-    fn visit_loop(&mut self, types: BlockTypes) -> Result<(), Error> {
+    fn visit_loop(&mut self, types: BlockTypes<'a>) -> Result<(), Error> {
         self.enter_frame(types.params.len())?;
         let head = self.pin()?;
         self.charge = None;
@@ -699,7 +700,7 @@ impl<'a> FunctionTranslator<'a> {
         })
     }
 
-    fn visit_if(&mut self, types: BlockTypes) -> Result<(), Error> {
+    fn visit_if(&mut self, types: BlockTypes<'a>) -> Result<(), Error> {
         let (cond, fused) = self.condition();
         // the entry moves write only slots below the condition's, which the fused comparison
         // does not read, so it is emitted after them and the else path finds every slot written
@@ -736,12 +737,12 @@ impl<'a> FunctionTranslator<'a> {
             }
         };
         frame.kind = FrameKind::Else;
-        let params = frame.types.params.clone();
+        let params = frame.types.params;
         if let Some(branch) = else_branch {
             self.patch(branch, target);
         }
         self.stack.truncate(entries);
-        self.push_temps(&params)?;
+        self.push_temps(params)?;
         self.charge = None;
         self.reachable = true;
         Ok(())
@@ -765,7 +766,7 @@ impl<'a> FunctionTranslator<'a> {
                 // nothing branches to a loop's end: its results stay where they are
                 if !self.reachable {
                     self.stack.truncate(frame.entries);
-                    self.push_temps(&frame.types.results)?;
+                    self.push_temps(frame.types.results)?;
                 }
             }
             FrameKind::Block | FrameKind::If { .. } | FrameKind::Else => {
@@ -787,7 +788,7 @@ impl<'a> FunctionTranslator<'a> {
                     reachable = true;
                 }
                 self.stack.truncate(frame.entries);
-                self.push_temps(&frame.types.results)?;
+                self.push_temps(frame.types.results)?;
                 self.reachable = reachable;
             }
         }
@@ -801,7 +802,7 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
-    fn frame_mut(&mut self) -> &mut Frame {
+    fn frame_mut(&mut self) -> &mut Frame<'a> {
         self.frames.last_mut().expect("the function frame is open")
     }
 
