@@ -33,6 +33,9 @@ pub(super) fn config(
 ///
 /// v1's height counts the temporaries of single operators and of the moves before a branch, a rule
 /// of v1's translator that nothing here repeats.
+// DANGER: a room below v1's lets a program run on where v1 overflows, and the zkVM would prove that
+// run. Compare with v1 at the last slot after any change: `testgen::corpus`, and `tests/care.rs` and
+// `tests/stacks.rs` of the zkVM's lowering.
 pub(super) fn set_rooms(
     parts: &mut Parts,
     wasm: &[u8],
@@ -62,6 +65,8 @@ pub(super) fn set_rooms(
 }
 
 /// The helper v1 calls for `op` on operands of type `ty`, if it calls one.
+// DANGER: with a helper missing here neither the plain nor the careful program knows that v1 can
+// overflow at `op`, and the zkVM would prove a run that v1 does not have.
 pub(super) fn helper(ty: ValueType, op: BinaryOp) -> Option<Snippet> {
     match ty {
         ValueType::I32 => return None,

@@ -567,6 +567,8 @@ impl<'a> FunctionTranslator<'a> {
 
     /// Records what the helper v1 calls for `op` takes of its stacks, both operands being on ours,
     /// and gives it where the code has to test for it.
+    // DANGER: calls or slots below v1's let a program run on where v1 overflows, plain and careful
+    // alike, and the zkVM would prove that run.
     fn note_helper(&mut self, ty: ValueType, op: BinaryOp) -> Option<Helpers> {
         let tested = match self.declarations.helper_calls {
             HelperCalls::Untested => false,
