@@ -1,11 +1,10 @@
 //! rWasm v2: register instructions for integer Wasm.
 //!
-//! An experiment beside v1, sharing nothing mutable with it: a Wasm module of the subset (i32 and
-//! i64 operators, locals, `select`, structured control flow, one linear memory with
-//! `memory.copy` and `memory.fill`, globals, direct calls, calls through one table, calls of
-//! imported functions and tail calls; no table instructions) compiles into a [`Module`] of
-//! frame-relative register code, which an [`Instance`] runs. Float values are moved as bits, and
-//! every other float operator traps, as on v1 without its `fpu` feature. The binary form carries v1's magic with version byte `0x02`.
+//! An experiment beside v1, sharing nothing mutable with it: a Wasm module that v1's compiler takes
+//! compiles into a [`Module`] of frame-relative register code, which an [`Instance`] runs. Left out
+//! are start functions and imports that the linker replaces with instructions of v1. Float values
+//! are moved as bits, and every other float operator traps, as on v1 without its `fpu` feature. The
+//! binary form carries v1's magic with version byte `0x02`.
 //!
 //! A module compiled with a [`FuelConfig`] charges fuel as v1 does under the same flags: the
 //! operators of a stretch of code without a branch target or a taken branch pay together, before
@@ -34,9 +33,9 @@ pub use executor::{Counts, HostCaller, HostHandler, Instance};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{
     Access, BinaryOp, CmpOp, Family, Instruction, LoadOp, MemoryOffset, Reg, Rhs, StoreOp, Target,
-    UnaryOp, UnaryOp64, ValueType, WasmType,
+    UnaryOp, UnaryOp64, ValueType, WasmType, WideOp,
 };
 pub use module::{
-    Care, DataSegment, Function, Helpers, Import, Memory, Module, Signature, MAX_REGISTERS,
-    MAX_STACK_SLOTS, RWASM_VERSION_V2,
+    Callee, Care, DataSegment, Entry, Function, Helpers, Import, Memory, Module, Segment,
+    Signature, Table, MAX_REGISTERS, MAX_STACK_SLOTS, RWASM_VERSION_V2,
 };

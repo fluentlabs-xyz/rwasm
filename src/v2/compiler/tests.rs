@@ -1,14 +1,13 @@
 use crate::{
     intrinsic::Intrinsic,
     v2::{
-        module::Signature,
         testgen::{
             corpus::{self, ARITH_LOOP, COLLATZ, FIB},
             host,
         },
-        Care, CheckError, Error, Family, FuelConfig, Helpers, HostSchedule, Import,
+        Callee, Care, CheckError, Entry, Error, Family, FuelConfig, Helpers, HostSchedule, Import,
         Instruction::{self, *},
-        Module, WasmType,
+        Module, Segment, Table,
     },
     CompilationError, ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams,
     SyscallFuelParams, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
@@ -32,7 +31,7 @@ fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error
 
 fn assert_listing(wat: &str, registers: u16, expected: &[Instruction]) {
     let module = compile(wat).unwrap();
-    let function = module.entry_function();
+    let function = module.entry_function().unwrap();
     assert_eq!(function.code(), expected);
     assert_eq!(function.registers(), registers);
 }
@@ -436,7 +435,7 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
         ],
     );
     let module = compile(wat).unwrap();
-    assert_eq!((module.entry(), module.functions().len()), (1, 2));
+    assert_eq!((module.entry(), module.functions().len()), (Some(1), 2));
     assert_eq!(
         module.imports(),
         [
@@ -556,55 +555,24 @@ fn globals_are_constants_or_cells() {
 #[test]
 fn rejects_each_feature_outside_the_subset() {
     let main = r#"(func (export "main"))"#;
-    let types = "types other than i32, i64, f32 and f64";
     for (module, what) in [
-        (format!(r#"(import "host" "t" (table 1 funcref)) {main}"#), "imported tables"),
-        (format!(r#"(import "host" "m" (memory 1)) {main}"#), "imported memories"),
-        (format!(r#"(import "host" "g" (global i32)) {main}"#), "imported globals"),
         (
-            r#"(import "host" "tick" (func $f (result i32))) (export "main" (func $f))"#.into(),
-            "an imported function as the entry",
+            format!(r#"(import "host" "t" (table 1 funcref)) {main}"#),
+            "imported tables",
         ),
         (
-            format!(
-                r#"(import "host" "tick" (func $f (result i32))) (table 1 funcref) (elem (i32.const 0) $f) {main}"#
-            ),
-            "imported functions in the table",
+            format!(r#"(import "host" "m" (memory 1)) {main}"#),
+            "imported memories",
         ),
         (
-            format!(
-                r#"(import "host" "tick" (func $f (result i32))) (table 1 funcref)
-                   (elem (i32.const 0) funcref (ref.func $f)) {main}"#
-            ),
-            "imported functions in the table",
+            format!(r#"(import "host" "g" (global i32)) {main}"#),
+            "imported globals",
         ),
-        (format!(r#"(memory 1) (data "x") {main}"#), "passive data segments"),
-        (format!("(table 1 funcref) (table 1 funcref) {main}"), "more than one table"),
         (
-            format!("(table 1 externref) {main}"),
-            "tables of references other than funcref",
+            format!("(table 1025 funcref) {main}"),
+            "tables of more than 1024 entries",
         ),
-        (format!("(table 1025 funcref) {main}"), "tables of more than 1024 entries"),
-        (format!("(func $f) (elem func $f) {main}"), "passive element segments"),
-        (
-            format!("(func $f) (elem declare func $f) {main}"),
-            "declared element segments",
-        ),
-        (format!("(global funcref (ref.null func)) {main}"), types),
         (format!("(func $s) (start $s) {main}"), "start functions"),
-        (r#"(func (export "main") (local externref))"#.into(), types),
-        (
-            r#"(func (export "main") block (result externref) unreachable end drop)"#.into(),
-            types,
-        ),
-        (
-            r#"(func (export "main") (param i32) local.get 0 block (param i32) (result externref) unreachable end drop)"#.into(),
-            types,
-        ),
-        (
-            r#"(table 1 funcref) (func (export "main") unreachable call_indirect (param externref))"#.into(),
-            types,
-        ),
     ] {
         assert_unsupported(&format!("(module {module})"), what);
     }
@@ -640,96 +608,343 @@ fn rejects_an_import_the_linker_does_not_serve() {
             other => panic!("expected the type {ty} to be refused, got {other:?}"),
         }
     }
-    for (import, what) in [
-        (
-            r#""env" "reference" (func (param externref))"#,
-            "types other than i32, i64, f32 and f64",
-        ),
-        (
-            r#""env" "intrinsic" (func)"#,
-            "imports the linker marks intrinsic",
-        ),
-    ] {
-        match compile(import) {
-            Err(Error::Unsupported(found)) => assert_eq!(found, what),
-            other => panic!("expected {import} to be rejected for {what}, got {other:?}"),
-        }
-    }
+    assert!(matches!(
+        compile(r#""env" "reference" (func (param externref))"#),
+        Err(Error::V1(_))
+    ));
+    assert!(matches!(
+        compile(r#""env" "intrinsic" (func)"#),
+        Err(Error::Unsupported("imports the linker marks intrinsic"))
+    ));
 }
 
+/// v1 refuses a memory that starts above its limit, and takes a segment that does not fit: the
+/// module then traps when it is instantiated, with the first segment that does not fit, an element
+/// segment before any data segment.
 #[test]
-fn a_type_outside_the_subset_that_nothing_uses_is_no_error() {
-    let module = compile(
-        r#"(module (type (func (param externref))) (type (func (param i32 i64)))
-            (type $same (func (param i32 i64))) (func (export "main") (type $same)))"#,
-    )
-    .unwrap();
-    assert_eq!(
-        module.signatures(),
-        [Signature::new(vec![WasmType::I32, WasmType::I64], vec![])]
-    );
-    assert_eq!(module.entry_function().params(), 3);
-}
-
-#[test]
-fn rejects_segments_and_memories_outside_their_bounds() {
-    let compile = |module: &str| {
-        compile(&format!(r#"(module {module} (func $f (export "main")))"#)).map(|_| ())
-    };
-    assert!(matches!(compile("(memory 1024)"), Ok(())));
+fn a_segment_that_does_not_fit_traps_at_the_instantiation() {
+    let compile =
+        |module: &str| compile(&format!(r#"(module {module} (func $f (export "main")))"#));
+    assert!(compile("(memory 1024)").is_ok());
     assert!(matches!(
         compile("(memory 1025)"),
         Err(Error::V1(CompilationError::MaxReadonlyDataReached))
     ));
-    assert!(matches!(
-        compile(r#"(memory 1) (data (i32.const 0) "") (data (i32.const 65535) "ab")"#),
-        Err(Error::Check(CheckError::DataSegmentOutOfRange {
-            segment: 1
-        }))
-    ));
-    assert!(matches!(
-        compile("(table 2 funcref) (elem (i32.const 1) $f)"),
-        Ok(())
-    ));
-    for offset in ["1", "3", "-1"] {
-        assert!(matches!(
-            compile(&format!(
-                "(table 2 funcref) (elem (i32.const 0) $f) (elem (i32.const {offset}) $f $f)"
-            )),
-            Err(Error::ElementSegmentOutOfRange { segment: 1 })
-        ));
+    let (memory, table) = (TrapCode::MemoryOutOfBounds, TrapCode::TableOutOfBounds);
+    let data = r#"(memory 1) (data (i32.const 65535) "ab")"#;
+    for (module, trap) in [
+        ("(memory 1) (data (i32.const 65536) \"\")", None),
+        ("(memory 1) (data (i32.const 65537) \"\")", Some(memory)),
+        ("(memory 1) (data (i32.const -1) \"\")", Some(memory)),
+        (data, Some(memory)),
+        ("(table 2 funcref) (elem (i32.const 1) $f)", None),
+        ("(table 2 funcref) (elem (i32.const 2))", None),
+        ("(table 2 funcref) (elem (i32.const 3))", Some(table)),
+        ("(table 2 funcref) (elem (i32.const 1) $f $f)", Some(table)),
+        ("(table 2 funcref) (elem (i32.const -1) $f)", Some(table)),
+        (
+            &format!("{data} (table 2 funcref) (elem (i32.const 2) $f)"),
+            Some(table),
+        ),
+    ] {
+        assert_eq!(
+            compile(module).unwrap().instantiation_trap(),
+            trap,
+            "{module}"
+        );
     }
 }
 
+/// What an instantiation leaves of tables and segments: a declared element segment is as long as
+/// none, an active one is dropped and keeps its length.
 #[test]
-fn rejects_an_operator_outside_the_subset_even_in_dead_code() {
-    for (body, name) in [
-        (
-            "i32.const 0 i32.const 0 i32.const 0 memory.init $d",
-            "MemoryInit",
-        ),
-        ("data.drop $d", "DataDrop"),
-        ("i32.const 0 table.get drop", "TableGet"),
-        ("table.size drop", "TableSize"),
-        ("ref.null func drop", "RefNull"),
-        (
-            "i64.const 0 i64.const 0 i64.mul_wide_u drop drop",
-            "I64MulWideU",
-        ),
-    ] {
-        for dead in ["", "unreachable "] {
-            let result = compile(&format!(
-                r#"(module (memory 1) (table 1 funcref) (data $d (i32.const 0) "")
-                    (func (export "main") {dead}{body}))"#
-            ));
-            match result {
-                Err(Error::UnsupportedOperator(op)) => {
-                    assert_eq!(op.split(' ').next(), Some(name), "{dead}{body}");
-                }
-                other => panic!("expected {dead}{body} to be rejected, got {other:?}"),
-            }
+fn tables_and_segments_hold_references_by_wasm_index() {
+    let module = compile_with(
+        &host::import_linker(),
+        r#"(module (import "host" "tick" (func $tick (result i32)))
+            (type $unused (func (param externref funcref)))
+            (memory 1) (data (i32.const 2) "ab") (data "cde")
+            (table $calls 3 4 funcref) (table $any 1 externref)
+            (elem (table $calls) (i32.const 1) func $main $tick)
+            (elem funcref (ref.null func) (ref.func $main))
+            (elem declare func $main)
+            (func $main (export "main") (result i32) i32.const 0))"#,
+    )
+    .unwrap();
+    let table = |entries, limit| Table { entries, limit };
+    assert_eq!(
+        module.tables(),
+        [table(vec![0, 2, 1], 4), table(vec![0], 1024)]
+    );
+    assert_eq!(
+        module.element_segments(),
+        [
+            Segment::dropped(2),
+            Segment::passive(vec![0, 2]),
+            Segment::dropped(0)
+        ]
+    );
+    assert_eq!(
+        module.data_segments(),
+        [Segment::dropped(2), Segment::passive(b"cde".to_vec())]
+    );
+    assert_eq!(module.callee(0), None);
+    assert_eq!(module.callee(1), Some(Callee::Import(0)));
+    assert_eq!(module.callee(2), Some(Callee::Function(0)));
+    assert_eq!(module.callee(3), None);
+}
+
+#[test]
+fn instructions_on_tables_and_segments_name_them_in_a_record() {
+    // r0 the param, r1 the reference
+    assert_listing(
+        r#"(module (memory 1) (data "ab") (table 1 funcref) (table $t 1 funcref)
+          (elem (i32.const 0) $f) (elem func $f)
+          (func $f (result i32) i32.const 0)
+          (func (export "main") (param i32) (result i32) (local funcref)
+            ref.func $f local.set 1
+            local.get 0 local.get 1 table.set $t
+            local.get 0 table.get $t ref.is_null drop
+            local.get 0 local.get 0 local.get 0 table.init $t 1
+            elem.drop 1
+            local.get 0 local.get 0 local.get 0 table.copy $t 0
+            local.get 0 local.get 0 local.get 0 memory.init 0
+            data.drop 0
+            local.get 0 local.get 1 local.get 0 table.fill $t
+            local.get 1 local.get 0 table.grow $t drop
+            table.size $t drop
+            local.get 0 call_indirect $t (result i32)))"#,
+        5,
+        &[
+            Const { dst: 1, value: 1 },
+            TableSet {
+                index: 0,
+                value: 1,
+                table: 1,
+            },
+            TableGet {
+                dst: 2,
+                index: 0,
+                table: 1,
+            },
+            I32Eqz { dst: 2, src: 2 },
+            TableInit {
+                dst: 0,
+                src: 0,
+                len: 0,
+            },
+            Objects {
+                table: 1,
+                source: 1,
+            },
+            ElemDrop { segment: 1 },
+            TableCopy {
+                dst: 0,
+                src: 0,
+                len: 0,
+            },
+            Objects {
+                table: 1,
+                source: 0,
+            },
+            MemoryInit {
+                dst: 0,
+                src: 0,
+                len: 0,
+            },
+            Objects {
+                table: 0,
+                source: 0,
+            },
+            DataDrop { segment: 0 },
+            TableFill {
+                dst: 0,
+                value: 1,
+                len: 0,
+            },
+            Objects {
+                table: 1,
+                source: 0,
+            },
+            TableGrow {
+                dst: 2,
+                value: 1,
+                delta: 0,
+            },
+            Objects {
+                table: 1,
+                source: 0,
+            },
+            TableSize { dst: 2, table: 1 },
+            CallTable {
+                sig: 0,
+                base: 2,
+                index: 0,
+            },
+            Objects {
+                table: 1,
+                source: 0,
+            },
+            Return { base: 2, count: 1 },
+        ],
+    );
+}
+
+/// A pair of adjacent locals that are the two halves is read in place; anything else is put
+/// together first.
+#[test]
+fn wide_arithmetic_reads_adjacent_halves_in_place() {
+    // r0 to r3 the first number, r4 to r7 the second
+    assert_listing(
+        r#"(module (func (export "main") (param i64 i64 i64 i64) (result i64 i64)
+            local.get 0 local.get 1 local.get 2 local.get 3 i64.add128
+            local.get 1 local.get 0 i64.sub128))"#,
+        16,
+        &[
+            I64Add128 {
+                dst: 8,
+                lhs: 0,
+                rhs: 4,
+            },
+            Move64 { dst: 12, src: 2 },
+            Move64 { dst: 14, src: 0 },
+            I64Sub128 {
+                dst: 8,
+                lhs: 8,
+                rhs: 12,
+            },
+            Return { base: 8, count: 4 },
+        ],
+    );
+    assert_listing(
+        r#"(module (func (export "main") (param i64 i64) (result i64 i64)
+            local.get 0 local.get 1 i64.mul_wide_u))"#,
+        8,
+        &[
+            I64MulWideU {
+                dst: 4,
+                lhs: 0,
+                rhs: 2,
+            },
+            Return { base: 4, count: 4 },
+        ],
+    );
+}
+
+/// An import has no function of its own among a module's functions, so one that is an entry gets
+/// one, behind the others.
+#[test]
+fn an_import_as_the_entry_is_called_in_place_of_a_function_around_it() {
+    let module = compile_with(
+        &host::import_linker(),
+        r#"(module (import "host" "split" (func $split (param i64) (result i32 i64)))
+            (func) (export "main" (func $split)))"#,
+    )
+    .unwrap();
+    assert_eq!((module.entry(), module.functions().len()), (Some(1), 2));
+    let around = &module.functions()[1];
+    assert_eq!(around.code(), [ReturnCallHost { import: 0, base: 0 }]);
+    assert_eq!((around.params(), around.results()), (2, 3));
+    assert_eq!(around.registers(), 3);
+    assert_eq!(around.room(), module.imports()[0].room);
+}
+
+#[test]
+fn a_module_has_the_entries_it_exports_of_those_asked_for() {
+    let entries = |exports: &str| {
+        let wat = format!("(module (func $f) (func $g) {exports})");
+        let module = Module::compile(
+            &wat::parse_str(wat).unwrap(),
+            Entry::AnyOf(&["main", "deploy"]),
+            1,
+            N_DEFAULT_MAX_CODE_LEN,
+            &ImportLinker::default(),
+            None,
+            Care::Plain,
+        )
+        .unwrap();
+        (module.entries().to_vec(), module.entry())
+    };
+    let (main, deploy) = (
+        r#"(export "main" (func $g))"#,
+        r#"(export "deploy" (func $f))"#,
+    );
+    assert_eq!(entries(""), (vec![None, None], None));
+    assert_eq!(entries(main), (vec![Some(1), None], Some(1)));
+    assert_eq!(entries(deploy), (vec![None, Some(0)], Some(0)));
+    let both = format!("{main} {deploy}");
+    assert_eq!(entries(&both), (vec![Some(1), Some(0)], Some(1)));
+}
+
+#[test]
+fn a_module_can_have_no_function_at_all() {
+    let wasm = wat::parse_str("(module)").unwrap();
+    let compile = |entry| {
+        Module::compile(
+            &wasm,
+            entry,
+            1,
+            N_DEFAULT_MAX_CODE_LEN,
+            &ImportLinker::default(),
+            None,
+            Care::Plain,
+        )
+    };
+    let module = compile(Entry::AnyOf(&["main", "deploy"])).unwrap();
+    assert_eq!(module.functions(), []);
+    assert!(matches!(
+        compile(Entry::Named("main")),
+        Err(Error::MissingEntry)
+    ));
+}
+
+/// Indices past 16 bits: of a function called, of a global cell and of an import.
+#[test]
+fn indices_have_32_bits() {
+    let functions = "(func $callee (result i32) i32.const 5)";
+    let module = compile(&format!(
+        r#"(module {} {functions} (func (export "main") (result i32) call $callee))"#,
+        "(func)".repeat(1 << 16)
+    ))
+    .unwrap();
+    let main = module.entry_function().unwrap();
+    assert_eq!(
+        main.code()[0],
+        Call {
+            func: 1 << 16,
+            base: 0
         }
-    }
+    );
+    assert_eq!(Module::decode(&module.encode()).unwrap(), module);
+    let module = compile(&format!(
+        r#"(module {} (global $last (mut i32) (i32.const 7))
+            (func (export "main") (result i32) global.get $last))"#,
+        "(global (mut i64) (i64.const 1))".repeat(1 << 15)
+    ))
+    .unwrap();
+    assert_eq!(
+        module.entry_function().unwrap().code()[0],
+        GlobalGet {
+            dst: 0,
+            cell: 1 << 16
+        }
+    );
+    let module = compile_with(
+        &host::import_linker(),
+        &format!(
+            r#"(module {} (import "host" "tick" (func $last (result i32)))
+                (func (export "main") (result i32) call $last))"#,
+            r#"(import "host" "tick" (func (result i32)))"#.repeat(1 << 16)
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        module.entry_function().unwrap().code()[0],
+        CallHost {
+            import: 1 << 16,
+            base: 0
+        }
+    );
 }
 
 #[test]
@@ -822,7 +1037,7 @@ fn a_careful_module_adds_a_test_per_helper_and_nothing_else() {
     let plain = compile_careful(wat, Care::Plain, limit).unwrap();
     let careful = compile_careful(wat, Care::Careful, limit).unwrap();
     assert_eq!((plain.care(), careful.care()), (Care::Plain, Care::Careful));
-    let [plain, careful] = [&plain, &careful].map(|module| module.entry_function());
+    let [plain, careful] = [&plain, &careful].map(|module| module.entry_function().unwrap());
     assert!(!plain.code().iter().any(is_room));
     let (rooms, code): (Vec<_>, Vec<_>) = careful.code().iter().copied().partition(is_room);
     assert_eq!(code, plain.code());
@@ -942,7 +1157,7 @@ fn compile_metered(
 
 fn assert_metered_listing(wat: &str, expected: &[Instruction]) {
     let module = compile_metered(&host::import_linker(), wat, EVERY_CHARGE).unwrap();
-    assert_eq!(module.entry_function().code(), expected);
+    assert_eq!(module.entry_function().unwrap().code(), expected);
 }
 
 #[test]
@@ -1043,7 +1258,7 @@ fn what_v1_charges_nothing_for_is_not_charged() {
         block nop end block return end))"#;
     let code = |fuel| {
         let module = compile_metered(&ImportLinker::default(), wat, fuel).unwrap();
-        module.entry_function().code().to_vec()
+        module.entry_function().unwrap().code().to_vec()
     };
     let end = Return { base: 5, count: 0 };
     assert_eq!(code(EVERY_CHARGE), [Fuel { cost: 1 + 2 + 2 }, end]);
@@ -1075,7 +1290,10 @@ fn an_access_no_memory_can_hold_is_a_trap_that_ends_its_path() {
         ("1 60000", "i32.load offset=0xe0000000"),
     ] {
         let code = compile(&module(memory, access)).unwrap();
-        assert!(!code.entry_function().code().contains(&trap), "{access}");
+        assert!(
+            !code.entry_function().unwrap().code().contains(&trap),
+            "{access}"
+        );
     }
 }
 
@@ -1146,7 +1364,7 @@ fn a_function_carries_what_it_takes_of_v1s_stacks() {
     let of = |body: &str| {
         let wat = format!(r#"(module (func (export "main") (param i64 i32) (local i64) {body}))"#);
         let module = compile(&wat).unwrap();
-        let function = module.entry_function();
+        let function = module.entry_function().unwrap();
         let Helpers { calls, slots } = function.helpers();
         (function.room(), calls, slots)
     };
@@ -1176,7 +1394,7 @@ fn rejects_what_v1s_compiler_does_not_take() {
             r#"(module (func (export "main") (local{locals})))"#
         ))
     };
-    assert_eq!(locals(8192).unwrap().entry_function().room(), 8192);
+    assert_eq!(locals(8192).unwrap().entry_function().unwrap().room(), 8192);
     let error = locals(8193).unwrap_err();
     assert!(
         matches!(

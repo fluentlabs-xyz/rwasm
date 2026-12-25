@@ -3,13 +3,15 @@ use crate::{
     v2::{
         instruction::for_each_instruction_family,
         testgen::{corpus, host},
-        CheckError, DecodeError,
+        CheckError, DecodeError, FunctionRule,
         Instruction::{self, *},
         ValueType,
     },
     RwasmModule, TrapCode, N_DEFAULT_MAX_CODE_LEN,
 };
 use alloc::vec;
+
+mod tables;
 
 fn compile(wat: &str) -> Module {
     compile_with(wat, None)
@@ -74,7 +76,8 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
     );
     let bytes = module.encode();
     let expected: &[u8] = &[
-        0xef, 0x52, 0x02, 0x02, 0, 0, 0, 0, 0, // header, metered with bulk operations, entry
+        0xef, 0x52, 0x02, 0x02, 0, 0, // header, metered with bulk operations
+        1, 0, 0, 0, 0, 0, 0, 0, // one entry
         4, 0, 0, 0, // four signatures
         2, 0, 0, 0, 0x7f, 0x7e, 2, 0, 1, 0, 0x7f, 0x7f, 0x7f, // `note`, `hash`
         3, 0, 0, 0, 0x7f, 0x7e, 0x7f, 1, 0, 1, 0, 0x7f, 0x7f, // `write`, `main`
@@ -97,7 +100,7 @@ fn the_charges_of_a_module_encode_to_the_documented_bytes() {
     assert_eq!(decode_error(&metering), DecodeError::UnknownMetering(3));
     let mut schedule = bytes;
     // the kind of `note`'s
-    schedule[55] = 4;
+    schedule[60] = 4;
     assert_eq!(decode_error(&schedule), DecodeError::UnknownSchedule(4));
 }
 
@@ -204,7 +207,7 @@ fn tail_calls_encode_to_the_documented_records() {
     let bytes = module.encode();
     for record in [
         [0x0a, 0, 1, 0, 1, 0, 0, 0],
-        [0x0c, 0, 0, 0, 2, 0, 0, 0],
+        [0x0c, 0, 2, 0, 0, 0, 0, 0],
         [0x0b, 0, 1, 0, 1, 0, 0, 0],
     ] {
         assert!(bytes.windows(8).any(|window| window == record));
@@ -224,6 +227,7 @@ fn the_check_bounds_a_tail_call() {
         let types = |count| vec![WasmType::I32; count];
         let mut parts = parts(0, 1, 3, vec![]);
         parts.functions = vec![function(1, 3, vec![code])];
+        parts.tables.push(Table::default());
         parts
             .signatures
             .push(Signature::new(types(params), types(results)));
@@ -263,8 +267,8 @@ fn the_check_bounds_a_tail_call() {
 fn a_small_module_encodes_to_the_documented_bytes() {
     let expected: &[u8] = &[
         0xef, 0x52, 0x02, // magic, version 2
-        0, 0, // not metered, plain
-        0, 0, 0, 0, // entry
+        0, 0, 0, // not metered, plain, can be instantiated
+        1, 0, 0, 0, 0, 0, 0, 0, // one entry
         1, 0, 0, 0, // one signature
         1, 0, 1, 0, 0x7f, 0x7f, // one param and one result, both i32
         0, 0, 0, 0, // no imports
@@ -276,7 +280,7 @@ fn a_small_module_encodes_to_the_documented_bytes() {
         0x84, 0, 1, 0, 1, 0, 0, 0, // Return r1, 1
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // no pages, limit 0, no data
         0, 0, 0, 0, // no global cells
-        0, 0, 0, 0, // no table entries
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // no tables, no segments of either kind
     ];
     assert_eq!(small().encode(), expected);
 }
@@ -293,7 +297,8 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
               local.get 0 i32.const 4 local.get 0 call $mix drop))"#,
     );
     let expected: &[u8] = &[
-        0xef, 0x52, 0x02, 0, 0, 0, 0, 0, 0, // header, not metered, plain, entry
+        0xef, 0x52, 0x02, 0, 0, 0, // header, not metered, plain, can be instantiated
+        1, 0, 0, 0, 0, 0, 0, 0, // one entry
         2, 0, 0, 0, // two signatures
         3, 0, 1, 0, 0x7e, 0x7f, 0x7e, 0x7e, // i64, i32 and i64 params, an i64 result
         1, 0, 0, 0, 0x7e, // an i64 param
@@ -310,12 +315,17 @@ fn every_part_of_a_module_encodes_to_the_documented_bytes() {
         0x04, 0, 3, 0, 0, 0, 0, 0, // Move64 r3, r0
         0x01, 0, 5, 0, 4, 0, 0, 0, // Const r5, 4
         0x04, 0, 6, 0, 0, 0, 0, 0, // Move64 r6, r0
-        0x8e, 0, 0, 0, 3, 0, 0, 0, // CallHost import 0, r3
+        0x8e, 0, 3, 0, 0, 0, 0, 0, // CallHost import 0, r3
         0x84, 0, 3, 0, 0, 0, 0, 0, // Return r3, 0
         1, 0, 0, 0, 2, 0, 0, 0, // one page, limit 2
         1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, b'a', b'b', // one segment at 3
         2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, // two global cells
-        2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, // a null entry and function 0
+        1, 0, 0, 0, 0, 4, 0, 0, // one table of up to 1024 entries
+        2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+        0, // null and `$f`, the second of the imports and functions
+        1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        0, // an element segment that declares one entry and is dropped
+        1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, // a data segment of two bytes, dropped too
     ];
     assert_eq!(module.encode(), expected);
     assert_eq!(Module::decode(expected).unwrap(), module);
@@ -329,7 +339,7 @@ fn decode_error(bytes: &[u8]) -> DecodeError {
 }
 
 /// Where the first record of [`small`] starts in its encoding.
-const RECORDS: usize = 43;
+const RECORDS: usize = 48;
 
 /// The bytes of [`small`] with the `field`-th `u16` of its `record`-th record replaced.
 fn patched(record: usize, field: usize, value: u16) -> Vec<u8> {
@@ -360,6 +370,12 @@ fn decoding_rejects_malformed_bytes() {
     let mut care = bytes.clone();
     care[4] = 2;
     assert_eq!(decode_error(&care), DecodeError::UnknownCare(2));
+    let mut instantiation = bytes.clone();
+    instantiation[5] = 3;
+    assert_eq!(
+        decode_error(&instantiation),
+        DecodeError::UnknownInstantiation(3)
+    );
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert_eq!(decode_error(&trailing), DecodeError::TrailingBytes);
@@ -379,17 +395,17 @@ fn decoding_rejects_malformed_bytes() {
     // the result type of the only signature
     for (byte, ty) in [(0x7d, WasmType::F32), (0x7f, WasmType::I32)] {
         let mut typed = bytes.clone();
-        typed[18] = byte;
+        typed[23] = byte;
         let module = Module::decode(&typed).unwrap();
         assert_eq!(module.signatures()[0].results(), [ty]);
         assert_eq!(module.encode(), typed);
     }
     let mut vector = bytes.clone();
-    vector[18] = 0x7b;
+    vector[23] = 0x7b;
     assert_eq!(decode_error(&vector), DecodeError::UnknownValueType(0x7b));
     // a signature count no input of this size holds
     let mut count = bytes;
-    count[9..13].fill(0xff);
+    count[14..18].fill(0xff);
     assert_eq!(decode_error(&count), DecodeError::UnexpectedEnd);
 }
 
@@ -427,6 +443,7 @@ fn v1_refuses_a_v2_binary() {
 fn parts(params: u16, results: u16, registers: u16, code: Vec<Instruction>) -> Parts {
     let words = |count| vec![WasmType::I32; count as usize];
     Parts {
+        entries: vec![Some(0)],
         signatures: vec![Signature::new(words(params), words(results))],
         functions: vec![Body {
             signature: 0,
@@ -464,11 +481,11 @@ fn free_import(signature: u16) -> Import {
 const RETURN_NOTHING: Instruction = Return { base: 0, count: 0 };
 
 #[test]
-fn the_check_rejects_a_module_without_functions_or_entry() {
-    assert_eq!(check(Parts::default()), Err(CheckError::NoFunctions));
+fn the_check_bounds_the_entries() {
+    assert_eq!(check(Parts::default()), Ok(()));
     assert_eq!(
         check(Parts {
-            entry: 1,
+            entries: vec![None, Some(0), Some(1)],
             ..parts(0, 0, 0, vec![RETURN_NOTHING])
         }),
         Err(CheckError::EntryOutOfRange {
@@ -540,19 +557,6 @@ fn the_check_bounds_the_memory_and_its_data() {
 }
 
 #[test]
-fn the_check_bounds_the_functions_of_the_table() {
-    let table = |entry| Parts {
-        table: vec![None, Some(entry)],
-        ..parts(0, 0, 0, vec![RETURN_NOTHING])
-    };
-    assert_eq!(check(table(0)), Ok(()));
-    assert_eq!(
-        check(table(1)),
-        Err(CheckError::TableEntryOutOfRange { entry: 1 })
-    );
-}
-
-#[test]
 fn the_check_bounds_the_global_cells() {
     for access in [
         |cell| GlobalGet { dst: 0, cell },
@@ -592,6 +596,7 @@ fn the_check_bounds_the_frame_window_of_a_call() {
                 let mut parts = parts(0, 0, 5, vec![call(base), RETURN_NOTHING]);
                 parts.signatures.push(signature.clone());
                 parts.imports.push(free_import(1));
+                parts.tables.push(Table::default());
                 parts.functions.push(Body {
                     signature: 1,
                     locals: 0,
@@ -653,12 +658,20 @@ fn the_check_rejects_a_call_of_nothing() {
         base: 0,
         index: 0,
     };
+    let through = |tables| Parts {
+        tables: vec![Table::default(); tables],
+        ..parts(0, 0, 1, vec![indirect, RETURN_NOTHING])
+    };
     assert_eq!(
-        rule(parts(0, 0, 1, vec![indirect, RETURN_NOTHING])),
+        rule(through(1)),
         FunctionRule::CallSignatureOutOfRange {
             pc: 0,
             signature: 1
         }
+    );
+    assert_eq!(
+        rule(through(0)),
+        FunctionRule::TableOutOfRange { pc: 0, table: 0 }
     );
 }
 
@@ -697,7 +710,7 @@ fn the_check_ties_every_offset_record_to_a_long_access() {
     );
     assert_eq!(
         rule(code(&[jump(2), long, offset])),
-        FunctionRule::TargetIsOffset { pc: 0, target: 2 }
+        FunctionRule::TargetIsRecord { pc: 0, target: 2 }
     );
     assert_eq!(
         rule(parts(0, 0, 1, vec![long, offset])),
@@ -762,6 +775,29 @@ macro_rules! register_operands {
             (I64, |r| DivSRoom { lhs: r, rhs: 0, slots: 0 }),
             (I64, |r| DivSRoom { lhs: 0, rhs: r, slots: 0 }),
             (I32, |r| CallIndirect { sig: 0, base: 0, index: r }),
+            (I32, |r| CallTable { sig: 0, base: 0, index: r }),
+            (I32, |r| ReturnCallIndirect { sig: 0, base: 0, index: r }),
+            (I32, |r| ReturnCallTable { sig: 0, base: 0, index: r }),
+            (I32, |r| TableGet { dst: r, index: 0, table: 0 }),
+            (I32, |r| TableGet { dst: 0, index: r, table: 0 }),
+            (I32, |r| TableSet { index: r, value: 0, table: 0 }),
+            (I32, |r| TableSet { index: 0, value: r, table: 0 }),
+            (I32, |r| TableSize { dst: r, table: 0 }),
+            (I32, |r| TableGrow { dst: r, value: 0, delta: 0 }),
+            (I32, |r| TableGrow { dst: 0, value: r, delta: 0 }),
+            (I32, |r| TableGrow { dst: 0, value: 0, delta: r }),
+            (I32, |r| TableFill { dst: r, value: 0, len: 0 }),
+            (I32, |r| TableFill { dst: 0, value: r, len: 0 }),
+            (I32, |r| TableFill { dst: 0, value: 0, len: r }),
+            (I32, |r| TableCopy { dst: r, src: 0, len: 0 }),
+            (I32, |r| TableCopy { dst: 0, src: r, len: 0 }),
+            (I32, |r| TableCopy { dst: 0, src: 0, len: r }),
+            (I32, |r| TableInit { dst: r, src: 0, len: 0 }),
+            (I32, |r| TableInit { dst: 0, src: r, len: 0 }),
+            (I32, |r| TableInit { dst: 0, src: 0, len: r }),
+            (I32, |r| MemoryInit { dst: r, src: 0, len: 0 }),
+            (I32, |r| MemoryInit { dst: 0, src: r, len: 0 }),
+            (I32, |r| MemoryInit { dst: 0, src: 0, len: r }),
             $(
                 (I32, |r| $u_var { dst: r, src: 0 }),
                 (I32, |r| $u_var { dst: 0, src: r }),
@@ -827,11 +863,19 @@ fn the_check_bounds_every_register_operand_of_every_instruction() {
         let module = |reg| {
             let next = if operand(reg).is_long() {
                 Offset { value: 0 }
+            } else if operand(reg).has_objects() {
+                Objects {
+                    table: 0,
+                    source: 0,
+                }
             } else {
                 Br { target: 2 }
             };
             let mut parts = parts(0, 0, 4, vec![operand(reg), next, RETURN_NOTHING]);
             parts.globals = vec![0];
+            parts.tables = vec![Table::default()];
+            parts.element_segments = vec![Segment::default()];
+            parts.data_segments = vec![Segment::default()];
             parts.care = Care::Careful;
             parts.functions[0].helpers.calls = 2;
             parts
@@ -846,6 +890,38 @@ fn the_check_bounds_every_register_operand_of_every_instruction() {
                 operand(reg)
             );
         }
+    }
+}
+
+/// Both halves of a 128-bit value lie in the frame: the low words' pair and the high words'.
+#[test]
+fn the_check_bounds_the_windows_of_wide_arithmetic() {
+    let result = |reg| I64MulWideU {
+        dst: reg,
+        lhs: 0,
+        rhs: 0,
+    };
+    let left = |reg| I64Add128 {
+        dst: 0,
+        lhs: reg,
+        rhs: 0,
+    };
+    let right = |reg| I64Sub128 {
+        dst: 0,
+        lhs: 0,
+        rhs: reg,
+    };
+    for operand in [result, left, right] {
+        let module = |reg| parts(0, 0, 6, vec![operand(reg), RETURN_NOTHING]);
+        assert_eq!(check(module(2)), Ok(()));
+        assert_eq!(
+            rule(module(3)),
+            FunctionRule::RegisterOutOfRange { pc: 0, reg: 5 }
+        );
+        assert!(matches!(
+            rule(module(u16::MAX)),
+            FunctionRule::RegisterOutOfRange { pc: 0, .. }
+        ));
     }
 }
 

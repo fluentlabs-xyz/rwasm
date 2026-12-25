@@ -7,6 +7,7 @@ mod fuel;
 mod host;
 mod memory;
 mod stacks;
+mod tables;
 mod tail;
 mod wide;
 
@@ -663,6 +664,8 @@ pub fn cases() -> Vec<Case> {
     cases.extend(fuel::cases());
     cases.extend(stacks::cases());
     cases.extend(tail::cases());
+    cases.extend(tables::cases());
+    cases.extend(tables::wide_arithmetic());
     cases
 }
 
@@ -672,6 +675,7 @@ pub fn host_cases() -> Vec<Case> {
     cases.extend(fuel::host_cases());
     cases.extend(stacks::host_cases());
     cases.extend(tail::host_cases());
+    cases.extend(tables::host_cases());
     cases
 }
 
@@ -679,3 +683,4 @@ pub fn host_cases() -> Vec<Case> {
 /// round costs [`GROW_FUEL`] and what its operators do, and moves nothing.
 pub use fuel::{EXPENSIVE_GROWS, GROW_FUEL};
 pub use stacks::{at_the_end, helper_cases, long_cases, NEAR_THE_END};
+pub use tables::that_do_not_instantiate;

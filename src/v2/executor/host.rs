@@ -1,6 +1,6 @@
 use crate::{
     v2::{fuel::FuelMeter, Signature, WasmType},
-    CallerTr, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
+    CallerTr, ExternRef, FuncRef, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
 };
 use alloc::vec::Vec;
 use smallvec::SmallVec;
@@ -65,7 +65,8 @@ pub(super) struct Host<T> {
 
 impl<T> Host<T> {
     /// Calls the host's function `id` of type `signature`: the params are the first words of
-    /// `window`, and the results replace them.
+    /// `window`, and the results replace them. The module check lets no reference into a
+    /// `signature`.
     ///
     /// # Errors
     ///
@@ -86,12 +87,14 @@ impl<T> Host<T> {
             values.push(match ty {
                 WasmType::I32 => Value::I32(word() as i32),
                 WasmType::F32 => Value::F32(word().into()),
+                WasmType::FuncRef => Value::FuncRef(FuncRef::new(word())),
+                WasmType::ExternRef => Value::ExternRef(ExternRef::new(word())),
                 WasmType::I64 | WasmType::F64 => {
                     let (low, high) = (word(), word());
                     let bits = u64::from(high) << 32 | u64::from(low);
                     match ty {
                         WasmType::F64 => Value::F64(bits.into()),
-                        WasmType::I64 | WasmType::I32 | WasmType::F32 => Value::I64(bits as i64),
+                        _ => Value::I64(bits as i64),
                     }
                 }
             });
@@ -102,6 +105,8 @@ impl<T> Host<T> {
                 WasmType::I64 => Value::I64(0),
                 WasmType::F32 => Value::F32(0.into()),
                 WasmType::F64 => Value::F64(0.into()),
+                WasmType::FuncRef => Value::FuncRef(FuncRef::null()),
+                WasmType::ExternRef => Value::ExternRef(ExternRef::null()),
             });
         }
         let (params, results) = values.split_at_mut(signature.params().len());

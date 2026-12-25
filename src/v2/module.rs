@@ -1,19 +1,24 @@
+mod check;
 mod codec;
+mod tables;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     v2::{
         compiler::{compile, HelperCalls},
-        Access, CheckError, Error, Family, FuelConfig, FunctionRule, HostSchedule, Instruction,
-        Metering, Reg, WasmType, MAX_CHARGE,
+        Access, CheckError, Error, Family, FuelConfig, HostSchedule, Instruction, Metering, Reg,
+        WasmType, MAX_CHARGE,
     },
-    ImportLinker, SysFuncIdx, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
+    ImportLinker, SysFuncIdx, TrapCode, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
     N_MAX_STACK_SIZE, N_STACK_TRAMPOLINE_HEADROOM,
 };
 use alloc::vec::Vec;
+use check::Context;
 pub use codec::RWASM_VERSION_V2;
 use core::ops::Range;
+pub(crate) use tables::reference;
+pub use tables::{Callee, Segment, Table};
 
 /// The most registers a function's frame holds: every register is named by a `u16` operand.
 pub const MAX_REGISTERS: usize = u16::MAX as usize;
@@ -184,18 +189,38 @@ pub struct DataSegment {
     pub bytes: Vec<u8>,
 }
 
+/// The functions a module is entered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// The one exported under this name, which a module has to have.
+    Named(&'a str),
+    /// Those exported under these names, of which a module can lack any, as v1's
+    /// [`StateRouterConfig`](crate::StateRouterConfig) has it: each takes and returns nothing, and a
+    /// state without a function ends once the module is instantiated.
+    AnyOf(&'a [&'a str]),
+}
+
+impl<'a> From<&'a str> for Entry<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Named(name)
+    }
+}
+
 /// The parts of a module before the module check.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Parts {
     pub(crate) metering: Metering,
     pub(crate) care: Care,
-    pub(crate) entry: u32,
+    pub(crate) entries: Vec<Option<u32>>,
     pub(crate) signatures: Vec<Signature>,
     pub(crate) imports: Vec<Import>,
     pub(crate) functions: Vec<Body>,
     pub(crate) memory: Memory,
     pub(crate) globals: Vec<u32>,
-    pub(crate) table: Vec<Option<u32>>,
+    pub(crate) tables: Vec<Table>,
+    pub(crate) element_segments: Vec<Segment<u32>>,
+    pub(crate) data_segments: Vec<Segment<u8>>,
+    pub(crate) instantiation_trap: Option<TrapCode>,
 }
 
 /// A v2 module that has passed the module check.
@@ -208,13 +233,16 @@ pub(crate) struct Parts {
 pub struct Module {
     metering: Metering,
     care: Care,
-    entry: u32,
+    entries: Vec<Option<u32>>,
     signatures: Vec<Signature>,
     imports: Vec<Import>,
     functions: Vec<Function>,
     memory: Memory,
     globals: Vec<u32>,
-    table: Vec<Option<u32>>,
+    tables: Vec<Table>,
+    element_segments: Vec<Segment<u32>>,
+    data_segments: Vec<Segment<u8>>,
+    instantiation_trap: Option<TrapCode>,
 }
 
 impl Module {
@@ -223,18 +251,19 @@ impl Module {
         let Parts {
             metering,
             care,
-            entry,
+            entries,
             signatures,
             imports,
             functions,
             memory,
             globals,
-            table,
+            tables,
+            element_segments,
+            data_segments,
+            instantiation_trap,
         } = parts;
-        if functions.is_empty() {
-            return Err(CheckError::NoFunctions);
-        }
-        if entry as usize >= functions.len() {
+        let missing = |&entry: &u32| entry as usize >= functions.len();
+        if let Some(entry) = entries.iter().flatten().copied().find(missing) {
             return Err(CheckError::EntryOutOfRange {
                 entry,
                 functions: functions.len(),
@@ -247,6 +276,17 @@ impl Module {
         let in_range = |import: &Import| (import.signature as usize) < signatures.len();
         if let Some(import) = imports.iter().position(|import| !in_range(import)) {
             return Err(CheckError::ImportSignatureOutOfRange { import });
+        }
+        let reference = |ty: &WasmType| match ty {
+            WasmType::I32 | WasmType::I64 | WasmType::F32 | WasmType::F64 => false,
+            WasmType::FuncRef | WasmType::ExternRef => true,
+        };
+        let takes_references = |import: &Import| {
+            let Signature { params, results } = &signatures[import.signature as usize];
+            params.iter().chain(results).any(reference)
+        };
+        if let Some(import) = imports.iter().position(takes_references) {
+            return Err(CheckError::ImportReference { import });
         }
         let payable = |import: &Import| {
             let free = import.params_cost == 0 && import.schedule == HostSchedule::None;
@@ -263,12 +303,14 @@ impl Module {
             return Err(CheckError::ImportRoom { import });
         }
         check_memory(&memory)?;
-        let null_or_function = |entry: &Option<u32>| {
-            entry.is_none_or(|function| (function as usize) < functions.len())
+        let by_a_segment = |code: &TrapCode| {
+            [TrapCode::MemoryOutOfBounds, TrapCode::TableOutOfBounds].contains(code)
         };
-        if let Some(entry) = table.iter().position(|entry| !null_or_function(entry)) {
-            return Err(CheckError::TableEntryOutOfRange { entry });
+        if !instantiation_trap.iter().all(by_a_segment) {
+            return Err(CheckError::InstantiationTrap);
         }
+        let callees = imports.len() + functions.len();
+        tables::check(&tables, &element_segments, &data_segments, callees)?;
         let context = Context {
             metering,
             care,
@@ -276,6 +318,9 @@ impl Module {
             imports: &imports,
             functions: functions.iter().map(|body| body.signature).collect(),
             globals: globals.len(),
+            tables: tables.len(),
+            element_segments: element_segments.len(),
+            data_segments: data_segments.len(),
         };
         let functions = (0u32..)
             .zip(functions)
@@ -288,17 +333,21 @@ impl Module {
         Ok(Self {
             metering,
             care,
-            entry,
+            entries,
             signatures,
             imports,
             functions,
             memory,
             globals,
-            table,
+            tables,
+            element_segments,
+            data_segments,
+            instantiation_trap,
         })
     }
 
-    /// Compiles the Wasm module `wasm` with its function exported as `entry`.
+    /// Compiles the Wasm module `wasm`, to be run from `entry`; of several entries
+    /// [`Self::entries`] says which it has.
     ///
     /// Its memory holds at most `page_limit` pages, or its declared maximum or
     /// [`N_MAX_ALLOWED_MEMORY_PAGES`] if one of them is smaller: `memory.grow` fails above this
@@ -315,20 +364,23 @@ impl Module {
     /// # Errors
     ///
     /// [`Error::Wasm`] for an invalid binary; [`Error::Unsupported`] or
-    /// [`Error::UnsupportedOperator`] for anything outside the subset; [`Error::UnknownImport`] or
+    /// [`Error::UnsupportedOperator`] for anything outside the subset, a start function above all;
+    /// [`Error::UnknownImport`] or
     /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
     /// with another type; [`Error::ImportSchedule`] for one whose schedule cannot be charged;
     /// [`Error::MissingEntry`] if no function is exported as `entry`;
     /// [`Error::TooManyRegisters`] for a function past the register bound;
     /// [`Error::ModuleTooLarge`] for a module past `code_limit`;
-    /// [`Error::ElementSegmentOutOfRange`] for an element segment outside the table;
     /// [`Error::V1`] for a module inside the subset that v1's compiler refuses: a frame of more
     /// than [`crate::N_MAX_STACK_SIZE`] slots, or v1's own code past `code_limit`;
-    /// [`Error::Check`] for a memory that starts above its page limit, a data segment outside
-    /// it, or a charge that can exceed [`MAX_CHARGE`].
-    pub fn compile(
+    /// [`Error::Check`] for a memory that starts above its page limit, or a charge that can exceed
+    /// [`MAX_CHARGE`].
+    ///
+    /// A segment that reaches outside its table or memory is no error of these: the module traps
+    /// when it is [instantiated](Self::instantiation_trap).
+    pub fn compile<'a>(
         wasm: &[u8],
-        entry: &str,
+        entry: impl Into<Entry<'a>>,
         page_limit: u32,
         code_limit: u32,
         import_linker: &ImportLinker,
@@ -337,7 +389,7 @@ impl Module {
     ) -> Result<Self, Error> {
         compile(
             wasm,
-            entry,
+            entry.into(),
             page_limit,
             code_limit,
             import_linker,
@@ -357,13 +409,26 @@ impl Module {
         self.care
     }
 
-    /// The index of the function [`crate::v2::Instance`] runs.
-    pub fn entry(&self) -> u32 {
-        self.entry
+    /// The function for each of the names that the module was compiled with, by its index, or
+    /// `None` where it exports none.
+    pub fn entries(&self) -> &[Option<u32>] {
+        &self.entries
     }
 
-    pub fn entry_function(&self) -> &Function {
-        &self.functions[self.entry as usize]
+    /// The index of the function [`crate::v2::Instance`] runs, the first of [`Self::entries`]. A
+    /// module without one ends once it is instantiated.
+    pub fn entry(&self) -> Option<u32> {
+        self.entries.iter().copied().flatten().next()
+    }
+
+    pub fn entry_function(&self) -> Option<&Function> {
+        self.entry().map(|entry| &self.functions[entry as usize])
+    }
+
+    /// The trap that ends the instantiation of the module, behind the charge for its initial
+    /// memory: one of its active segments does not fit. No code of it ever runs.
+    pub fn instantiation_trap(&self) -> Option<TrapCode> {
+        self.instantiation_trap
     }
 
     /// The signatures `CallIndirect`, [`Function::signature`] and [`Import::signature`] name by
@@ -391,11 +456,6 @@ impl Module {
         &self.globals
     }
 
-    /// The table `CallIndirect` reads: the index of a function, or `None` for a null entry.
-    pub fn table(&self) -> &[Option<u32>] {
-        &self.table
-    }
-
     /// What `instruction`, one of this module's, does to the registers of its function: its
     /// operands, for a call the params, the results and the registers it leaves unspecified, for a
     /// `Return` or a call in its place what it yields or hands over. It neither reads nor changes
@@ -418,14 +478,17 @@ impl Module {
         };
         let window = match instruction.family() {
             Family::Call { func, base } => call(self.functions[func as usize].signature, base),
-            Family::CallIndirect { sig, base, .. } => call(sig, base),
+            Family::CallIndirect { sig, base, .. } | Family::CallTable { sig, base, .. } => {
+                call(sig, base)
+            }
             Family::CallHost { import, base } => {
                 call(self.imports[import as usize].signature, base)
             }
             Family::ReturnCall { func, base } => {
                 handed_over(self.functions[func as usize].signature, base)
             }
-            Family::ReturnCallIndirect { sig, base, .. } => handed_over(sig, base),
+            Family::ReturnCallIndirect { sig, base, .. }
+            | Family::ReturnCallTable { sig, base, .. } => handed_over(sig, base),
             Family::ReturnCallHost { import, base } => {
                 handed_over(self.imports[import as usize].signature, base)
             }
@@ -448,6 +511,18 @@ impl Module {
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
             | Family::MemoryFill { .. }
+            | Family::MemoryInit { .. }
+            | Family::TableGet { .. }
+            | Family::TableSet { .. }
+            | Family::TableSize { .. }
+            | Family::TableGrow { .. }
+            | Family::TableFill { .. }
+            | Family::TableCopy { .. }
+            | Family::TableInit { .. }
+            | Family::ElemDrop { .. }
+            | Family::DataDrop { .. }
+            | Family::Objects { .. }
+            | Family::Wide { .. }
             | Family::GlobalGet { .. }
             | Family::GlobalSet { .. }
             | Family::Br { .. }
@@ -488,275 +563,5 @@ fn check_memory(memory: &Memory) -> Result<(), CheckError> {
     match data.iter().position(|segment| !inside(segment)) {
         Some(segment) => Err(CheckError::DataSegmentOutOfRange { segment }),
         None => Ok(()),
-    }
-}
-
-/// What the code of a function may name in its module.
-struct Context<'a> {
-    metering: Metering,
-    care: Care,
-    signatures: &'a [Signature],
-    imports: &'a [Import],
-    /// The signature of each function.
-    functions: Vec<u16>,
-    globals: usize,
-}
-
-impl Context<'_> {
-    fn check(&self, body: Body) -> Result<Function, FunctionRule> {
-        let Body {
-            signature,
-            locals,
-            registers,
-            room,
-            helpers,
-            code,
-        } = body;
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::SignatureOutOfRange { signature })?;
-        // every signature's words are at most `MAX_REGISTERS`
-        let function = Function {
-            signature,
-            params: types.param_words() as u16,
-            results: types.result_words() as u16,
-            locals,
-            registers,
-            room,
-            helpers,
-            code,
-        };
-        let room = room.max(helpers.slots);
-        if usize::from(room) > MAX_STACK_SLOTS {
-            return Err(FunctionRule::Room { room });
-        }
-        if function.params as usize + locals as usize > registers as usize {
-            return Err(FunctionRule::FrameTooSmall {
-                params: function.params,
-                locals,
-                registers,
-            });
-        }
-        let len = function.code.len();
-        if len == 0 {
-            return Err(FunctionRule::NoCode);
-        }
-        for pc in 0..len {
-            self.check_instruction(&function, pc)?;
-        }
-        match function.code[len - 1].family() {
-            Family::Br { .. }
-            | Family::ReturnCall { .. }
-            | Family::ReturnCallIndirect { .. }
-            | Family::ReturnCallHost { .. }
-            | Family::Return { .. }
-            | Family::Trap { .. } => Ok(function),
-            Family::Const { .. }
-            | Family::Move { .. }
-            | Family::Move64 { .. }
-            | Family::Unary { .. }
-            | Family::Unary64 { .. }
-            | Family::Binary { .. }
-            | Family::Binary64 { .. }
-            | Family::Select { .. }
-            | Family::Select64 { .. }
-            | Family::Load { .. }
-            | Family::Store { .. }
-            | Family::Offset { .. }
-            | Family::MemorySize { .. }
-            | Family::MemoryGrow { .. }
-            | Family::MemoryCopy { .. }
-            | Family::MemoryFill { .. }
-            | Family::GlobalGet { .. }
-            | Family::GlobalSet { .. }
-            | Family::BrEqz { .. }
-            | Family::BrNez { .. }
-            | Family::BrCmp { .. }
-            | Family::BrTable { .. }
-            | Family::Call { .. }
-            | Family::CallIndirect { .. }
-            | Family::CallHost { .. }
-            | Family::HelperRoom { .. }
-            | Family::DivSRoom { .. }
-            | Family::Fuel { .. } => Err(FunctionRule::NoTerminator),
-        }
-    }
-
-    fn check_instruction(&self, function: &Function, pc: usize) -> Result<(), FunctionRule> {
-        let Function {
-            results,
-            registers,
-            helpers,
-            code,
-            ..
-        } = function;
-        let instruction = code[pc];
-        let in_frame = |base: u16, words: usize| base as usize + words <= *registers as usize;
-        for (reg, ty, _) in instruction.operands() {
-            if !in_frame(reg, ty.words()) {
-                return Err(FunctionRule::RegisterOutOfRange { pc, reg });
-            }
-        }
-        if let Some(target) = instruction.target() {
-            match code.get(target as usize) {
-                None => return Err(FunctionRule::TargetOutOfRange { pc, target }),
-                Some(Instruction::Offset { .. }) => {
-                    return Err(FunctionRule::TargetIsOffset { pc, target });
-                }
-                Some(_) => {}
-            }
-        }
-        match instruction.family() {
-            Family::Return { base, count } => {
-                if !in_frame(base, count as usize) {
-                    return Err(FunctionRule::ReturnOutOfRange { pc });
-                }
-                if count != *results {
-                    return Err(FunctionRule::ReturnCount { pc, count });
-                }
-            }
-            Family::BrTable { len: 0, .. } => return Err(FunctionRule::EmptyBranchTable { pc }),
-            Family::BrTable { len: records, .. } => {
-                let records = code.get(pc + 1..pc + 1 + records as usize);
-                let is_br = |record: &Instruction| matches!(record, Instruction::Br { .. });
-                if !records.is_some_and(|records| records.iter().all(is_br)) {
-                    return Err(FunctionRule::BranchTableRecords { pc });
-                }
-            }
-            Family::Call { func, base } => {
-                let signature = self
-                    .functions
-                    .get(func as usize)
-                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
-                self.check_call(pc, *signature, base, in_frame)?;
-            }
-            Family::CallIndirect { sig, base, .. } => self.check_call(pc, sig, base, in_frame)?,
-            Family::CallHost { import, base } => {
-                let &Import { signature, .. } = self
-                    .imports
-                    .get(import as usize)
-                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
-                self.check_call(pc, signature, base, in_frame)?;
-            }
-            Family::ReturnCall { func, base } => {
-                let signature = self
-                    .functions
-                    .get(func as usize)
-                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
-                self.check_tail_call(pc, *signature, base, *results, in_frame)?;
-            }
-            Family::ReturnCallIndirect { sig, base, .. } => {
-                self.check_tail_call(pc, sig, base, *results, in_frame)?;
-            }
-            Family::ReturnCallHost { import, base } => {
-                let &Import { signature, .. } = self
-                    .imports
-                    .get(import as usize)
-                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
-                self.check_tail_call(pc, signature, base, *results, in_frame)?;
-                // the host's window is the start of the frame
-                self.check_call(pc, signature, 0, in_frame)?;
-            }
-            Family::GlobalGet { cell, .. } | Family::GlobalSet { cell, .. } => {
-                if cell as usize >= self.globals {
-                    return Err(FunctionRule::GlobalOutOfRange { pc, cell });
-                }
-            }
-            Family::Load { .. } | Family::Store { .. } => {
-                let offset_follows = matches!(code.get(pc + 1), Some(Instruction::Offset { .. }));
-                if instruction.is_long() && !offset_follows {
-                    return Err(FunctionRule::MissingOffset { pc });
-                }
-            }
-            Family::HelperRoom { calls, slots } => {
-                self.check_helper(pc, *helpers, Helpers { calls, slots })?;
-            }
-            Family::DivSRoom { slots, .. } => {
-                self.check_helper(pc, *helpers, Helpers { calls: 2, slots })?;
-            }
-            Family::Fuel { cost } => {
-                if !self.metering.is_on() || cost > MAX_CHARGE {
-                    return Err(FunctionRule::FuelCharge { pc });
-                }
-            }
-            Family::Offset { .. } => {
-                if pc == 0 || !code[pc - 1].is_long() {
-                    return Err(FunctionRule::StrayOffset { pc });
-                }
-            }
-            Family::Const { .. }
-            | Family::Move { .. }
-            | Family::Move64 { .. }
-            | Family::Unary { .. }
-            | Family::Unary64 { .. }
-            | Family::Binary { .. }
-            | Family::Binary64 { .. }
-            | Family::Select { .. }
-            | Family::Select64 { .. }
-            | Family::MemorySize { .. }
-            | Family::MemoryGrow { .. }
-            | Family::MemoryCopy { .. }
-            | Family::MemoryFill { .. }
-            | Family::Br { .. }
-            | Family::BrEqz { .. }
-            | Family::BrNez { .. }
-            | Family::BrCmp { .. }
-            | Family::Trap { .. } => {}
-        }
-        Ok(())
-    }
-
-    /// A module tests for a helper only if it is careful, and the function's `helpers`, which say
-    /// how far from the ends of the stacks no test is needed, cover the one tested for.
-    fn check_helper(&self, pc: usize, helpers: Helpers, one: Helpers) -> Result<(), FunctionRule> {
-        let covered = one.calls <= helpers.calls && one.slots <= helpers.slots;
-        if self.care != Care::Careful || !covered {
-            return Err(FunctionRule::Helper { pc });
-        }
-        Ok(())
-    }
-
-    /// The callee finds its params, and the caller its results, from `base` on inside the
-    /// caller's frame.
-    fn check_call(
-        &self,
-        pc: usize,
-        signature: u16,
-        base: u16,
-        in_frame: impl Fn(u16, usize) -> bool,
-    ) -> Result<(), FunctionRule> {
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
-        if !in_frame(base, types.window_words()) {
-            return Err(FunctionRule::CallOutOfRange { pc });
-        }
-        Ok(())
-    }
-
-    /// The callee of a tail call finds its params from `base` on, and gives the function's caller
-    /// as many `results` as the function would.
-    fn check_tail_call(
-        &self,
-        pc: usize,
-        signature: u16,
-        base: u16,
-        results: u16,
-        in_frame: impl Fn(u16, usize) -> bool,
-    ) -> Result<(), FunctionRule> {
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
-        if !in_frame(base, types.param_words()) {
-            return Err(FunctionRule::CallOutOfRange { pc });
-        }
-        let count = types.result_words() as u16;
-        if count != results {
-            return Err(FunctionRule::ReturnCount { pc, count });
-        }
-        Ok(())
     }
 }

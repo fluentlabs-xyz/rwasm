@@ -3,22 +3,33 @@
 
 use crate::{
     compiler::snippets::Snippet,
-    v2::{module::Parts, BinaryOp, Error, FuelConfig, ValueType},
-    CompilationConfig, ImportLinker, ModuleParser,
+    v2::{
+        module::{Entry, Parts},
+        BinaryOp, Error, FuelConfig, ValueType,
+    },
+    CompilationConfig, ImportLinker, ModuleParser, StateRouterConfig,
 };
 use alloc::sync::Arc;
 
 /// v1's settings for what the caller of v2's compiler gives.
 pub(super) fn config(
-    entry: &str,
+    entry: Entry<'_>,
     page_limit: u32,
     code_limit: u32,
     import_linker: &ImportLinker,
     fuel: Option<FuelConfig>,
 ) -> CompilationConfig {
     let charges = fuel.unwrap_or_default();
-    CompilationConfig::default()
-        .with_entrypoint_name(entry.into())
+    let config = CompilationConfig::default();
+    let config = match entry {
+        Entry::Named(name) => config.with_entrypoint_name(name.into()),
+        // the states and what tells them apart are the caller's: nothing here runs v1's code
+        Entry::AnyOf(names) => config.with_state_router(StateRouterConfig {
+            states: names.iter().map(|&name| (name.into(), 0)).collect(),
+            opcode: None,
+        }),
+    };
+    config
         .with_import_linker(Arc::new(import_linker.clone()))
         .with_max_allowed_memory_pages(page_limit)
         .with_max_code_len(code_limit)

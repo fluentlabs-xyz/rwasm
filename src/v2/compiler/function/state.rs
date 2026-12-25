@@ -98,75 +98,73 @@ impl FunctionTranslator<'_> {
     }
 
     pub(super) fn memory_copy(&mut self) -> Result<(), Error> {
-        let len = self.pop();
-        let src = self.pop();
-        let dst = self.pop();
-        let dst = self.operand(dst)?;
-        let src = self.operand(src)?;
-        let len = self.operand(len)?;
+        let [dst, src, len] = self.three()?;
         self.emit(Instruction::MemoryCopy { dst, src, len })?;
         Ok(())
     }
 
     pub(super) fn memory_fill(&mut self) -> Result<(), Error> {
-        let len = self.pop();
-        let value = self.pop();
-        let dst = self.pop();
-        let dst = self.operand(dst)?;
-        let value = self.operand(value)?;
-        let len = self.operand(len)?;
+        let [dst, value, len] = self.three()?;
         self.emit(Instruction::MemoryFill { dst, value, len })?;
         Ok(())
     }
 
-    pub(super) fn call(&mut self, func: u16, signature: u16) -> Result<(), Error> {
+    pub(super) fn call(&mut self, func: u32, signature: u16) -> Result<(), Error> {
         let base = self.place_args(signature)?;
         self.emit(Instruction::Call { func, base })?;
         self.push_results(signature)
     }
 
-    pub(super) fn call_host(&mut self, import: u16, signature: u16) -> Result<(), Error> {
+    pub(super) fn call_host(&mut self, import: u32, signature: u16) -> Result<(), Error> {
         let base = self.place_args(signature)?;
         self.emit(Instruction::CallHost { import, base })?;
         self.push_results(signature)
     }
 
-    pub(super) fn call_indirect(&mut self, signature: u16) -> Result<(), Error> {
+    pub(super) fn call_indirect(&mut self, signature: u16, table: u16) -> Result<(), Error> {
         let entry = self.pop();
         let index = self.operand(entry)?;
         let base = self.place_args(signature)?;
-        self.emit(Instruction::CallIndirect {
-            sig: signature,
-            base,
-            index,
-        })?;
+        let sig = signature;
+        if table == 0 {
+            self.emit(Instruction::CallIndirect { sig, base, index })?;
+        } else {
+            self.emit(Instruction::CallTable { sig, base, index })?;
+            self.emit(Instruction::Objects { table, source: 0 })?;
+        }
         self.push_results(signature)
     }
 
-    pub(super) fn tail_call(&mut self, func: u16, signature: u16) -> Result<(), Error> {
+    pub(super) fn tail_call(&mut self, func: u32, signature: u16) -> Result<(), Error> {
         let base = self.place_args(signature)?;
         self.emit(Instruction::ReturnCall { func, base })?;
         self.reachable = false;
         Ok(())
     }
 
-    pub(super) fn tail_call_indirect(&mut self, signature: u16) -> Result<(), Error> {
+    pub(super) fn tail_call_indirect(&mut self, signature: u16, table: u16) -> Result<(), Error> {
         let entry = self.pop();
         let index = self.operand(entry)?;
         let base = self.place_args(signature)?;
-        self.emit(Instruction::ReturnCallIndirect {
-            sig: signature,
-            base,
-            index,
-        })?;
-        self.reachable = false;
-        Ok(())
+        let sig = signature;
+        if table == 0 {
+            self.emit(Instruction::ReturnCallIndirect { sig, base, index })?;
+        } else {
+            self.emit(Instruction::ReturnCallTable { sig, base, index })?;
+            self.emit(Instruction::Objects { table, source: 0 })?;
+        }
+        self.leave_to_the_host(signature)
     }
 
-    pub(super) fn tail_call_host(&mut self, import: u16, signature: u16) -> Result<(), Error> {
+    pub(super) fn tail_call_host(&mut self, import: u32, signature: u16) -> Result<(), Error> {
         let base = self.place_args(signature)?;
         self.emit(Instruction::ReturnCallHost { import, base })?;
-        // the host's params and results are at the start of the frame
+        self.leave_to_the_host(signature)
+    }
+
+    /// Ends the path behind a tail call that can be of the host, whose params and results are at the
+    /// start of the frame.
+    fn leave_to_the_host(&mut self, signature: u16) -> Result<(), Error> {
         let window = self.declarations.signatures[signature as usize].window_words();
         self.reserve(window.saturating_sub(self.local_words))?;
         self.reachable = false;

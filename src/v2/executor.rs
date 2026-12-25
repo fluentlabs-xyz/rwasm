@@ -1,4 +1,5 @@
 mod host;
+mod tables;
 #[cfg(test)]
 mod tests;
 
@@ -7,7 +8,7 @@ use crate::{
         fuel::{bulk_cost, pages_cost, FuelMeter},
         i64_ops,
         instruction::for_each_instruction_family,
-        Care, Error, Function, Helpers, Instruction, Module, MAX_STACK_SLOTS,
+        Callee, Care, Error, Function, Helpers, Instruction, Module, MAX_STACK_SLOTS,
     },
     GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
@@ -15,14 +16,16 @@ use alloc::{vec, vec::Vec};
 use core::hint::unreachable_unchecked;
 use host::Host;
 pub use host::{HostCaller, HostHandler};
+use tables::Tables;
 
-/// A module's state: its memory, its globals, its fuel and the host's data `T`, which persist
+/// A module's state: its memory, its globals, its tables, its fuel and the host's data `T`, which persist
 /// from run to run, and the buffers its runs reuse.
 pub struct Instance<'m, T = ()> {
     module: &'m Module,
     host: Host<T>,
     memory: GlobalMemory,
     globals: Vec<u32>,
+    tables: Tables<'m>,
     fuel: FuelMeter,
     /// [`MAX_STACK_SLOTS`] and the largest frame of the module: no frame starts above them.
     registers: Vec<u32>,
@@ -144,21 +147,24 @@ macro_rules! define_run {
         load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
         store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
     ) => {
-        /// Interprets the entry function of `module` until it returns or traps; its results are
+        /// Interprets the function `entry` of `module` until it returns or traps; its results are
         /// then the first registers.
         ///
         /// # Safety
         ///
-        /// `registers` holds [`MAX_STACK_SLOTS`] and the largest frame of `module`, `globals` as
-        /// many cells as the module, and `calls` is empty.
+        /// `entry` is a function of `module`, whose tables `tables` are; `registers` holds
+        /// [`MAX_STACK_SLOTS`] and its largest frame, `globals` as many cells as it has, and `calls`
+        /// is empty.
         #[allow(clippy::too_many_arguments)]
         unsafe fn run<T, O: Observer>(
             module: &Module,
+            entry: usize,
             host: &mut Host<T>,
             registers: &mut [u32],
             calls: &mut Vec<Caller>,
             memory: &mut GlobalMemory,
             globals: &mut [u32],
+            tables: &mut Tables<'_>,
             fuel: &mut FuelMeter,
             observer: &mut O,
         ) -> Result<(), Stop> {
@@ -166,13 +172,13 @@ macro_rules! define_run {
             let plain = module.care() == Care::Plain;
             let charges_bulk = module.metering().charges_bulk();
             let stack = registers.as_mut_ptr();
-            let mut function = module.entry() as usize;
+            let mut function = entry;
             let mut frame = 0usize;
             let mut regs = stack;
             let mut code = functions[function].code().as_ptr();
             let mut pc = 0usize;
             // SAFETY (for every use below): the module check bounds each register operand, pair
-            // and call window by the function's frame, each target, `BrTable` record and `Offset`
+            // and call window by the function's frame, each target, `BrTable`, `Offset` and `Objects`
             // record by its code, each callee, import and global cell by the module, and ends the
             // code with one that goes elsewhere, so the fetch never runs past it. A frame
             // is entered only if it starts at most at `MAX_STACK_SLOTS`, so every frame lies
@@ -205,6 +211,19 @@ macro_rules! define_run {
                     write_pair(regs.add($reg as usize), value);
                 }};
             }
+            macro_rules! get_i128 {
+                ($reg:expr) => {{
+                    let [low, high] = [$reg, $reg + 2].map(|reg| get_value!(i64, reg));
+                    u128::from(high) << 64 | u128::from(low)
+                }};
+            }
+            macro_rules! set_i128 {
+                ($reg:expr, $value:expr) => {{
+                    let value: u128 = $value;
+                    set_value!(i64, $reg, value);
+                    set_value!(i64, $reg + 2, value >> 64);
+                }};
+            }
             macro_rules! set_binary64 {
                 (compare, $reg:expr, $value:expr) => {
                     set_value!(i32, $reg, $value)
@@ -226,6 +245,16 @@ macro_rules! define_run {
                     }
                 };
             }
+            macro_rules! objects {
+                () => {
+                    match *code.add(pc + 1) {
+                        Instruction::Objects { table, source } => {
+                            (usize::from(table), source as usize)
+                        }
+                        _ => unreachable_unchecked(),
+                    }
+                };
+            }
             macro_rules! load {
                 ($dst:expr, $base:expr, $offset:expr, $memory:ident, $value:ident) => {{
                     let value =
@@ -240,15 +269,6 @@ macro_rules! define_run {
                         .store_window(get!($base), $offset, size_of::<$memory>())?
                         .copy_from_slice(&value.to_le_bytes());
                 }};
-            }
-            macro_rules! indirect_callee {
-                ($index:expr) => {
-                    module
-                        .table()
-                        .get(get!($index) as usize)
-                        .ok_or(TrapCode::TableOutOfBounds)?
-                        .ok_or(TrapCode::IndirectCallToNull)?
-                };
             }
             // Enters `callee` in the frame at `start`, which its params are at the start of; `calls`
             // has every active function but the callee.
@@ -311,6 +331,47 @@ macro_rules! define_run {
                     }
                     fuel.charge(import.schedule.cost(window)?.into())?;
                     host.call(memory, fuel, import.id, signature, window)?;
+                }};
+            }
+            // Hands the params from `base` on to the host, and its results to the caller.
+            macro_rules! call_host_in_place {
+                ($import:expr, $base:expr) => {{
+                    let signature = module.imports().get_unchecked($import as usize).signature;
+                    let params = module.signatures().get_unchecked(signature as usize);
+                    core::ptr::copy(regs.add($base as usize), regs, params.param_words());
+                    call_host!($import, 0);
+                    leave!();
+                }};
+            }
+            // Calls entry `index` of `table`; `pc` is at the last record of the instruction.
+            macro_rules! call_indirect {
+                ($sig:expr, $base:expr, $table:expr, $index:expr) => {{
+                    let callee = tables.callee($table, get!($index))?;
+                    if calls.len() >= N_MAX_RECURSION_DEPTH {
+                        return Err(TrapCode::StackOverflow.into());
+                    }
+                    if module.signature_of(callee) != $sig {
+                        return Err(TrapCode::BadSignature.into());
+                    }
+                    match callee {
+                        Callee::Function(func) => {
+                            enter_nested!(func, $base);
+                            continue;
+                        }
+                        Callee::Import(import) => call_host!(import, $base),
+                    }
+                }};
+            }
+            macro_rules! tail_call_indirect {
+                ($sig:expr, $base:expr, $table:expr, $index:expr) => {{
+                    let callee = tables.callee($table, get!($index))?;
+                    if module.signature_of(callee) != $sig {
+                        return Err(TrapCode::BadSignature.into());
+                    }
+                    match callee {
+                        Callee::Function(func) => enter_in_place!(func, $base),
+                        Callee::Import(import) => call_host_in_place!(import, $base),
+                    }
                 }};
             }
             macro_rules! leave {
@@ -384,7 +445,9 @@ macro_rules! define_run {
                         }
                     )*
                     // only ever read by the instruction before it, which steps over it
-                    Instruction::Offset { .. } => unreachable_unchecked(),
+                    Instruction::Offset { .. } | Instruction::Objects { .. } => {
+                        unreachable_unchecked()
+                    }
                     Instruction::MemorySize { dst } => {
                         set!(dst, u32::from(memory.current_pages()))
                     }
@@ -411,6 +474,61 @@ macro_rules! define_run {
                         memory
                             .tracked_mut(get!(dst) as usize, get!(len) as usize)?
                             .fill(get!(value) as u8)
+                    }
+                    Instruction::MemoryInit { dst, src, len } => {
+                        let (_, segment) = objects!();
+                        let (dst, src, len) = (get!(dst), get!(src), get!(len));
+                        let bytes = tables.data(segment, src, len, || {
+                            if charges_bulk {
+                                fuel.charge(bulk_cost(len).into())?;
+                            }
+                            Ok(())
+                        })?;
+                        memory.tracked_mut(dst as usize, len as usize)?.copy_from_slice(bytes);
+                        pc += 1;
+                    }
+                    Instruction::TableGet { dst, index, table } => {
+                        set!(dst, tables.get(table.into(), get!(index))?)
+                    }
+                    Instruction::TableSet { index, value, table } => {
+                        tables.set(table.into(), get!(index), get!(value))?
+                    }
+                    Instruction::TableSize { dst, table } => set!(dst, tables.size(table.into())),
+                    Instruction::TableGrow { dst, value, delta } => {
+                        let (table, _) = objects!();
+                        set!(dst, tables.grow(fuel, table, get!(value), get!(delta))?);
+                        pc += 1;
+                    }
+                    Instruction::TableFill { dst, value, len } => {
+                        let (table, _) = objects!();
+                        tables.fill(fuel, table, [get!(dst), get!(value), get!(len)])?;
+                        pc += 1;
+                    }
+                    Instruction::TableCopy { dst, src, len } => {
+                        let (to, from) = objects!();
+                        tables.copy(fuel, [to, from], [get!(dst), get!(src), get!(len)])?;
+                        pc += 1;
+                    }
+                    Instruction::TableInit { dst, src, len } => {
+                        let (table, segment) = objects!();
+                        tables.init(fuel, table, segment, [get!(dst), get!(src), get!(len)])?;
+                        pc += 1;
+                    }
+                    Instruction::ElemDrop { segment } => tables.drop_elements(segment as usize),
+                    Instruction::DataDrop { segment } => tables.drop_data(segment as usize),
+                    Instruction::I64MulWideS { dst, lhs, rhs } => {
+                        let (lhs, rhs) = (get_value!(i64, lhs) as i64, get_value!(i64, rhs) as i64);
+                        set_i128!(dst, (i128::from(lhs) * i128::from(rhs)) as u128)
+                    }
+                    Instruction::I64MulWideU { dst, lhs, rhs } => {
+                        let (lhs, rhs) = (get_value!(i64, lhs), get_value!(i64, rhs));
+                        set_i128!(dst, u128::from(lhs) * u128::from(rhs))
+                    }
+                    Instruction::I64Add128 { dst, lhs, rhs } => {
+                        set_i128!(dst, get_i128!(lhs).wrapping_add(get_i128!(rhs)))
+                    }
+                    Instruction::I64Sub128 { dst, lhs, rhs } => {
+                        set_i128!(dst, get_i128!(lhs).wrapping_sub(get_i128!(rhs)))
                     }
                     Instruction::GlobalGet { dst, cell } => {
                         set!(dst, *globals.get_unchecked(cell as usize))
@@ -461,34 +579,28 @@ macro_rules! define_run {
                         continue;
                     }
                     Instruction::CallIndirect { sig, base, index } => {
-                        let callee = indirect_callee!(index);
-                        if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                        if functions.get_unchecked(callee as usize).signature() != sig {
-                            return Err(TrapCode::BadSignature.into());
-                        }
-                        enter_nested!(callee, base);
-                        continue;
+                        call_indirect!(sig, base, 0, index)
+                    }
+                    Instruction::CallTable { sig, base, index } => {
+                        let (table, _) = objects!();
+                        pc += 1;
+                        call_indirect!(sig, base, table, index)
                     }
                     Instruction::ReturnCall { func, base } => {
                         enter_in_place!(func, base);
                         continue;
                     }
                     Instruction::ReturnCallIndirect { sig, base, index } => {
-                        let callee = indirect_callee!(index);
-                        if functions.get_unchecked(callee as usize).signature() != sig {
-                            return Err(TrapCode::BadSignature.into());
-                        }
-                        enter_in_place!(callee, base);
+                        tail_call_indirect!(sig, base, 0, index);
+                        continue;
+                    }
+                    Instruction::ReturnCallTable { sig, base, index } => {
+                        let (table, _) = objects!();
+                        tail_call_indirect!(sig, base, table, index);
                         continue;
                     }
                     Instruction::ReturnCallHost { import, base } => {
-                        let signature = module.imports().get_unchecked(import as usize).signature;
-                        let params = module.signatures().get_unchecked(signature as usize);
-                        core::ptr::copy(regs.add(base as usize), regs, params.param_words());
-                        call_host!(import, 0);
-                        leave!();
+                        call_host_in_place!(import, base);
                         continue;
                     }
                     Instruction::CallHost { import, base } => {
@@ -571,11 +683,15 @@ impl<'m> Instance<'m> {
 
 impl<'m, T> Instance<'m, T> {
     /// Instantiates `module` without a fuel limit: its memory with the data segments in it, its
-    /// globals, and room for every frame a run can reach. `handler` serves its host calls and
-    /// works on `data`.
+    /// globals and tables, and room for every frame a run can reach. `handler` serves its host
+    /// calls and works on `data`.
+    ///
+    /// # Panics
+    ///
+    /// If the module [traps](Module::instantiation_trap) when it is instantiated.
     pub fn with_host(module: &'m Module, data: T, handler: HostHandler<T>) -> Self {
         Self::with_fuel_limit(module, data, handler, None)
-            .expect("no charge fails without a fuel limit")
+            .unwrap_or_else(|error| panic!("{error}, and no charge fails without a fuel limit"))
     }
 
     /// As [`Instance::with_host`], with `fuel_limit` for everything the instance does, its
@@ -583,7 +699,8 @@ impl<'m, T> Instance<'m, T> {
     ///
     /// # Errors
     ///
-    /// [`Error::Instantiation`] when the initial memory costs more than the limit.
+    /// [`Error::Instantiation`] when the initial memory costs more than the limit, or the module
+    /// [traps](Module::instantiation_trap) then.
     pub fn with_fuel_limit(
         module: &'m Module,
         data: T,
@@ -594,7 +711,11 @@ impl<'m, T> Instance<'m, T> {
         let mut fuel = FuelMeter::new(fuel_limit);
         if module.metering().charges_bulk() {
             fuel.charge(pages_cost(init.initial_pages).into())
-                .map_err(Error::Instantiation)?;
+                .map_err(|code| Error::Instantiation { code, consumed: 0 })?;
+        }
+        if let Some(code) = module.instantiation_trap() {
+            let consumed = fuel.consumed();
+            return Err(Error::Instantiation { code, consumed });
         }
         let mut memory = GlobalMemory::new(
             Pages::new_unchecked(init.initial_pages),
@@ -616,6 +737,7 @@ impl<'m, T> Instance<'m, T> {
             host: Host { data, handler },
             memory,
             globals: module.globals().to_vec(),
+            tables: Tables::new(module),
             fuel,
             registers: vec![0; MAX_STACK_SLOTS + frame],
             calls: Vec::with_capacity(N_MAX_RECURSION_DEPTH),
@@ -625,8 +747,9 @@ impl<'m, T> Instance<'m, T> {
     /// Runs the module's entry function on `params` and writes its results into `results`, both
     /// as words: an i64 is two, the low one first.
     ///
-    /// The memory, the globals, the fuel and the host's data are as the last run left them, a
-    /// trapped one included; every register of the entry function but the params starts at zero.
+    /// The memory, the globals, the tables, the fuel and the host's data are as the last run left
+    /// them, a trapped one included; every register of the entry function but the params starts at
+    /// zero. A module without an entry function does nothing.
     ///
     /// # Errors
     ///
@@ -672,35 +795,41 @@ impl<'m, T> Instance<'m, T> {
         results: &mut [UntypedValue],
         observer: &mut impl Observer,
     ) -> Result<(), Error> {
-        let function = self.module.entry_function();
-        if params.len() != function.params() as usize {
+        let entry = self.module.entry_function();
+        let (expected, returned) = entry.map_or((0, 0), |entry| (entry.params(), entry.results()));
+        if params.len() != usize::from(expected) {
             return Err(Error::ParamCount {
-                expected: function.params(),
+                expected,
                 given: params.len(),
             });
         }
-        if results.len() != function.results() as usize {
+        if results.len() != usize::from(returned) {
             return Err(Error::ResultCount {
-                expected: function.results(),
+                expected: returned,
                 given: results.len(),
             });
         }
+        let (Some(entry), Some(function)) = (self.module.entry(), entry) else {
+            return Ok(());
+        };
         // a run that trapped left its callers behind
         self.calls.clear();
         self.registers[..function.registers() as usize].fill(0);
         for (register, param) in self.registers.iter_mut().zip(params) {
             *register = param.to_bits();
         }
-        // SAFETY: the instance's buffers were sized for this module, which has passed the module
-        // check, and never shrink; `calls` was just cleared.
+        // SAFETY: the instance's buffers and tables were made for this module, which has passed the
+        // module check, and never shrink; `calls` was just cleared.
         unsafe {
             run(
                 self.module,
+                entry as usize,
                 &mut self.host,
                 &mut self.registers,
                 &mut self.calls,
                 &mut self.memory,
                 &mut self.globals,
+                &mut self.tables,
                 &mut self.fuel,
                 observer,
             )

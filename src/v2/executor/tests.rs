@@ -1,6 +1,7 @@
 mod accesses;
 mod fuel;
 mod runtime;
+mod tables;
 
 use super::*;
 use crate::{
@@ -109,7 +110,9 @@ impl Pair {
         let v2 = Instance::with_fuel_limit(&self.v2, Host::default(), handler, fuel_limit);
         let (mut v1, mut v2) = match (self.instantiate_v1(fuel_limit), v2) {
             (Ok(v1), Ok(v2)) => (v1, v2),
-            (Err(v1), Err(Error::Instantiation(v2))) if v1 == v2 => return Found::default(),
+            (Err(v1), Err(Error::Instantiation { code, .. })) if v1 == code => {
+                return Found::default()
+            }
             (v1, v2) => {
                 let (v1, v2) = (v1.err(), v2.err());
                 return Found {
@@ -118,7 +121,7 @@ impl Pair {
                 };
             }
         };
-        let results = self.v2.entry_function().results() as usize;
+        let results = result_words(&self.v2);
         let mut differences = Vec::new();
         for input in inputs {
             let (expected, memory) = run_v1(&mut v1, input, results);
@@ -148,11 +151,11 @@ impl Pair {
                     v2.memory().len()
                 ));
             }
-            let globals = mutable_globals_v1(&v1, &self.wasm);
-            if v2.globals() != globals {
+            let expected = mutable_globals_v1(&v1, &self.wasm);
+            let globals = mutable_globals_v2(&v2, &self.wasm);
+            if globals != expected {
                 differences.push(format!(
-                    "on {input:?}: v1 left the globals {globals:?}, v2 {:?}",
-                    v2.globals()
+                    "on {input:?}: v1 left the globals {expected:?}, v2 {globals:?}"
                 ));
             }
             let expected = (fuel_consumed_v1(&v1), v1.remaining_fuel());
@@ -175,6 +178,12 @@ impl Pair {
             needs_care: false,
         }
     }
+}
+
+/// The registers that the entry's results take.
+fn result_words(module: &Module) -> usize {
+    let entry = module.entry_function();
+    entry.map_or(0, |entry| usize::from(entry.results()))
 }
 
 fn fuel_consumed_v1(executor: &StrategyExecutor<Host>) -> u64 {
@@ -216,10 +225,28 @@ fn run_v2<T>(instance: &mut Instance<'_, T>, inputs: &[i32]) -> Result<Vec<i32>,
 
 fn try_run_v2<T>(instance: &mut Instance<'_, T>, inputs: &[i32]) -> Result<Vec<i32>, Error> {
     let params: Vec<UntypedValue> = inputs.iter().map(|&x| UntypedValue::from(x)).collect();
-    let results = instance.module.entry_function().results() as usize;
+    let results = result_words(instance.module);
     let mut out = vec![UntypedValue::default(); results];
     instance.execute(&params, &mut out)?;
     Ok(out.iter().map(|value| value.as_i32()).collect())
+}
+
+/// The index and the type of each mutable global.
+fn mutable_globals(wasm: &[u8]) -> Vec<(u32, wasmparser::ValType)> {
+    let mut globals = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        if let wasmparser::Payload::GlobalSection(section) = payload.unwrap() {
+            let types = section.into_iter().map(|global| global.unwrap().ty);
+            let types = (0..).zip(types).filter(|(_, ty)| ty.mutable);
+            globals.extend(types.map(|(i, ty)| (i, ty.content_type)));
+        }
+    }
+    globals
+}
+
+/// What a program can tell of a reference: v1's is a place in its code, v2's a number.
+fn as_seen(reference: u32) -> u32 {
+    u32::from(reference != 0)
 }
 
 /// The words of the module's mutable globals in v1's store, in the order of v2's cells: v1 keeps
@@ -229,21 +256,30 @@ fn mutable_globals_v1(executor: &StrategyExecutor<Host>, wasm: &[u8]) -> Vec<u32
         unreachable!("the tests run v1 on the rWasm VM");
     };
     let mut words = Vec::new();
-    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-        let wasmparser::Payload::GlobalSection(section) = payload.unwrap() else {
-            continue;
-        };
-        for (i, global) in section.into_iter().enumerate() {
-            let ty = global.unwrap().ty;
-            let word = i as u32 * 2;
-            match ty.content_type {
-                _ if !ty.mutable => {}
-                wasmparser::ValType::I64 | wasmparser::ValType::F64 => {
-                    words.extend([word + 1, word].map(|word| store.global_word_bits(word)))
-                }
-                _ => words.push(store.global_word_bits(word)),
+    for (i, ty) in mutable_globals(wasm) {
+        let word = i * 2;
+        match ty {
+            wasmparser::ValType::I64 | wasmparser::ValType::F64 => {
+                words.extend([word + 1, word].map(|word| store.global_word_bits(word)))
             }
+            wasmparser::ValType::Ref(_) => words.push(as_seen(store.global_word_bits(word))),
+            _ => words.push(store.global_word_bits(word)),
         }
+    }
+    words
+}
+
+/// The cells of v2, to compare with [`mutable_globals_v1`].
+fn mutable_globals_v2<T>(instance: &Instance<'_, T>, wasm: &[u8]) -> Vec<u32> {
+    let mut words = instance.globals().to_vec();
+    let mut cell = 0;
+    for (_, ty) in mutable_globals(wasm) {
+        match ty {
+            wasmparser::ValType::I64 | wasmparser::ValType::F64 => cell += 1,
+            wasmparser::ValType::Ref(_) => words[cell] = as_seen(words[cell]),
+            _ => {}
+        }
+        cell += 1;
     }
     words
 }
@@ -528,6 +564,7 @@ fn compile_wat(wat: &str) -> Module {
 fn every_run_starts_with_a_zeroed_entry_frame() {
     // returns r1 before anything writes it, and leaves its param there
     let module = Module::from_parts(Parts {
+        entries: vec![Some(0)],
         signatures: vec![Signature::new(vec![WasmType::I32], vec![WasmType::I32])],
         functions: vec![Body {
             signature: 0,

@@ -6,6 +6,7 @@
 use crate::{TrapCode, N_BYTES_PER_MEMORY_PAGE};
 use rwasm_fuel_policy::{
     FUEL_MAX_LINEAR_X, FUEL_MAX_QUADRATIC_X, MEMORY_BYTES_PER_FUEL, MEMORY_BYTES_PER_FUEL_LOG2,
+    TABLE_ELEMS_PER_FUEL, TABLE_ELEMS_PER_FUEL_LOG2,
 };
 
 /// The most one charge takes. An implementation can keep the fuel left in a signed 32-bit word
@@ -16,8 +17,9 @@ pub const MAX_CHARGE: u32 = 1 << 31;
 /// [`CompilationConfig`](crate::CompilationConfig) say it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FuelConfig {
-    /// `consume_fuel_for_bulk_ops`: the bytes of `memory.copy` and `memory.fill`, the pages of
-    /// `memory.grow` and those a memory starts with.
+    /// `consume_fuel_for_bulk_ops`: the bytes of `memory.copy`, `memory.fill` and `memory.init`, the
+    /// entries of the like and of `table.grow`, the pages of `memory.grow` and those a memory
+    /// starts with.
     pub bulk_operations: bool,
     /// `consume_fuel_for_params_and_locals`: the params and locals of every call.
     pub params_and_locals: bool,
@@ -144,7 +146,13 @@ impl HostSchedule {
     }
 }
 
-/// What `memory.copy` or `memory.fill` of `len` bytes costs where bulk operations pay: one per
+/// What an instruction on `len` entries of a table costs where bulk operations pay: one per started
+/// 16. It wraps as [`bulk_cost`] does.
+pub(crate) fn entries_cost(len: u32) -> u32 {
+    len.wrapping_add(TABLE_ELEMS_PER_FUEL - 1) >> TABLE_ELEMS_PER_FUEL_LOG2
+}
+
+/// What `memory.copy`, `memory.fill` or `memory.init` of `len` bytes costs where bulk operations pay: one per
 /// started 64 bytes. It wraps, as v1's does, only for a length no memory holds.
 pub(crate) fn bulk_cost(len: u32) -> u32 {
     len.wrapping_add(MEMORY_BYTES_PER_FUEL - 1) >> MEMORY_BYTES_PER_FUEL_LOG2

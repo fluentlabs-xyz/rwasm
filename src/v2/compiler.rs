@@ -8,10 +8,14 @@ mod tests;
 use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
-        module::{Care, DataSegment, Import, Memory, Parts, Signature},
-        Error, FuelConfig, HostSchedule, Metering, Module, ValueType, WasmType,
+        module::{
+            reference, Body, Care, DataSegment, Entry, Import, Memory, Parts, Segment, Signature,
+            Table,
+        },
+        Error, FuelConfig, Helpers, HostSchedule, Instruction, Metering, Module, ValueType,
+        WasmType,
     },
-    CompilationConfig, ImportLinker, ImportName, N_BYTES_PER_MEMORY_PAGE,
+    CompilationConfig, FuncRef, ImportLinker, ImportName, TrapCode, N_BYTES_PER_MEMORY_PAGE,
     N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
 use alloc::{format, vec, vec::Vec};
@@ -20,8 +24,8 @@ use hashbrown::HashMap;
 use wasmparser::{
     ConstExpr, DataKind, DataSectionReader, ElementItems, ElementKind, ElementSectionReader,
     ExternalKind, FuncToValidate, FuncType, FuncValidatorAllocations, GlobalSectionReader,
-    ImportSectionReader, MemorySectionReader, Parser, Payload, RefType, TableInit,
-    TableSectionReader, TypeRef, TypeSectionReader, ValType, ValidPayload, Validator,
+    ImportSectionReader, MemorySectionReader, Parser, Payload, TableInit, TableSectionReader,
+    TypeRef, TypeSectionReader, ValType, ValidPayload, Validator,
 };
 
 /// What the code does about the helpers v1 calls for the i64 operators it has no instructions for.
@@ -42,17 +46,14 @@ pub(crate) enum HelperCalls {
 /// of them.
 const MAX_JOINED: usize = 1 << 16;
 
-/// Every index a `u16` operand names: functions, imports, signatures and global cells.
-const MAX_INDICES: usize = 1 << 16;
-
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
-/// translates every function into at most `code_limit` instructions in all; the entry is the
-/// function exported as `entry`, and `import_linker` resolves the imported ones. With `fuel` it
-/// charges for what it runs. v1's compiler then says how much of its value stack each function
-/// takes, and refuses what it refuses.
+/// translates every function into at most `code_limit` instructions in all; `import_linker`
+/// resolves the imported ones, and one that is exported for the `entry` gets a function around it.
+/// With `fuel` the module charges for what it runs. v1's compiler then says how much of its value
+/// stack each function takes, and refuses what it refuses.
 pub(crate) fn compile(
     wasm: &[u8],
-    entry: &str,
+    entry: Entry<'_>,
     page_limit: u32,
     code_limit: u32,
     import_linker: &ImportLinker,
@@ -63,7 +64,11 @@ pub(crate) fn compile(
     let mut validator = Validator::new_with_features(features);
     let mut parser = Parser::new(0);
     parser.set_features(features);
-    let mut entry_index = None;
+    let names = match &entry {
+        Entry::Named(name) => core::slice::from_ref(name),
+        Entry::AnyOf(names) => names,
+    };
+    let mut entries = vec![None; names.len()];
     let mut allocations = FuncValidatorAllocations::default();
     let mut declarations = Declarations {
         fuel,
@@ -95,11 +100,8 @@ pub(crate) fn compile(
                 for index in section.clone() {
                     declarations.functions.push(index?);
                 }
-                if section.count() as usize > MAX_INDICES {
-                    return Err(Error::Unsupported("more than 65536 functions"));
-                }
             }
-            Payload::TableSection(section) => parts.table = read_table(section)?,
+            Payload::TableSection(section) => parts.tables = read_tables(section)?,
             Payload::MemorySection(section) => {
                 parts.memory = declarations.read_memory(section, page_limit)?;
             }
@@ -110,22 +112,23 @@ pub(crate) fn compile(
                 parts.globals = declarations.read_globals(section)?;
             }
             Payload::StartSection { .. } => return Err(Error::Unsupported("start functions")),
-            Payload::ElementSection(section) => {
-                read_elements(section, &declarations, &mut parts.table)?;
-            }
-            Payload::DataSection(section) => parts.memory.data = read_data(section)?,
+            Payload::ElementSection(section) => read_elements(section, &mut parts)?,
+            Payload::DataSection(section) => read_data(section, &mut parts)?,
             Payload::ExportSection(section) => {
                 for export in section.clone() {
                     let export = export?;
-                    if export.kind == ExternalKind::Func && export.name == entry {
-                        entry_index = Some(export.index);
+                    let names = names.iter().zip(&mut entries);
+                    for (_, entry) in names.filter(|(&name, _)| {
+                        export.kind == ExternalKind::Func && export.name == name
+                    }) {
+                        *entry = Some(export.index);
                     }
                 }
             }
             _ => {}
         }
         if let ValidPayload::Func(to_validate, body) = valid {
-            let signature = declarations.signature_of_function(to_validate.index)?;
+            let signature = declarations.signature_of_function(to_validate.index);
             let mut translate = |joins| {
                 let to_validate = FuncToValidate {
                     resources: to_validate.resources.clone(),
@@ -145,9 +148,20 @@ pub(crate) fn compile(
             parts.functions.push(function);
         }
     }
-    parts.entry = declarations
-        .own_function(entry_index.ok_or(Error::MissingEntry)?)
-        .ok_or(Error::Unsupported("an imported function as the entry"))?;
+    if matches!(entry, Entry::Named(_)) && entries.contains(&None) {
+        return Err(Error::MissingEntry);
+    }
+    // the functions around imports, each with the import
+    let mut around = Vec::new();
+    for entry in entries {
+        let entry = entry.map(|index| {
+            declarations.own_function(index).unwrap_or_else(|| {
+                around.push(index);
+                (parts.functions.len() + around.len() - 1) as u32
+            })
+        });
+        parts.entries.push(entry);
+    }
     parts.signatures = declarations.signatures;
     parts.imports = declarations.imports;
     let v1 = stacks::config(entry, page_limit, code_limit, import_linker, fuel).with_code_snippets(
@@ -158,7 +172,27 @@ pub(crate) fn compile(
         },
     );
     stacks::set_rooms(&mut parts, wasm, v1)?;
+    for import in around {
+        parts.functions.push(around_import(&parts, import));
+    }
     Ok(Module::from_parts(parts)?)
+}
+
+/// A function that is no more than a call of the import: what v1 has for each of them, so nothing
+/// is charged here.
+fn around_import(parts: &Parts, import: u32) -> Body {
+    let Import {
+        signature, room, ..
+    } = parts.imports[import as usize];
+    Body {
+        signature,
+        locals: 0,
+        // the module check bounds the words of a signature
+        registers: parts.signatures[usize::from(signature)].window_words() as u16,
+        room,
+        helpers: Helpers::default(),
+        code: vec![Instruction::ReturnCallHost { import, base: 0 }],
+    }
 }
 
 /// What function bodies name by index, read from the sections before the code.
@@ -166,9 +200,8 @@ pub(crate) fn compile(
 struct Declarations {
     types: Vec<FuncType>,
     signatures: Vec<Signature>,
-    /// Per Wasm type the index of its signature, or `None` for a type that uses values outside
-    /// the subset: declaring one is no error, using it is.
-    type_signatures: Vec<Option<u16>>,
+    /// Per Wasm type the index of its signature.
+    type_signatures: Vec<u16>,
     imports: Vec<Import>,
     /// The Wasm type of each function, the imported ones first.
     functions: Vec<u32>,
@@ -185,7 +218,7 @@ enum Global {
     /// An immutable global is the constant it was initialized with.
     Constant { value: u64, ty: ValueType },
     /// A mutable one lives in the global cells from `cell` on, one per word.
-    Cells { cell: u16, ty: ValueType },
+    Cells { cell: u32, ty: ValueType },
 }
 
 impl Declarations {
@@ -194,19 +227,14 @@ impl Declarations {
         for ty in section.clone().into_iter_err_on_gc_types() {
             let ty = ty?;
             self.types.push(ty.clone());
-            let (Ok(params), Ok(results)) = (wasm_types(ty.params()), wasm_types(ty.results()))
-            else {
-                self.type_signatures.push(None);
-                continue;
-            };
-            let signature = Signature::new(params, results);
+            let signature = Signature::new(wasm_types(ty.params())?, wasm_types(ty.results())?);
             let index = *indices.entry(signature.clone()).or_insert_with(|| {
                 self.signatures.push(signature);
                 self.signatures.len() - 1
             });
             let index = u16::try_from(index)
                 .map_err(|_| Error::Unsupported("more than 65536 signatures"))?;
-            self.type_signatures.push(Some(index));
+            self.type_signatures.push(index);
         }
         Ok(())
     }
@@ -235,7 +263,7 @@ impl Declarations {
             if entity.intrinsic.is_some() {
                 return Err(Error::Unsupported("imports the linker marks intrinsic"));
             }
-            let signature = self.signature_of_type(ty)?;
+            let signature = self.signature_of_type(ty);
             let params = self.signatures[signature as usize].params();
             let mut costs = (0, HostSchedule::None);
             if let Some(config) = self.fuel {
@@ -258,9 +286,6 @@ impl Declarations {
             });
             self.functions.push(ty);
         }
-        if self.imports.len() > MAX_INDICES {
-            return Err(Error::Unsupported("more than 65536 imports"));
-        }
         Ok(())
     }
 
@@ -272,8 +297,7 @@ impl Declarations {
             let ty = register_type(global.ty.content_type)?;
             let value = evaluate(global.init_expr)?;
             self.globals.push(if global.ty.mutable {
-                let cell = u16::try_from(cells.len())
-                    .map_err(|_| Error::Unsupported("more than 65536 global cells"))?;
+                let cell = cells.len() as u32;
                 cells.push(value as u32);
                 if ty == ValueType::I64 {
                     cells.push((value >> 32) as u32);
@@ -282,9 +306,6 @@ impl Declarations {
             } else {
                 Global::Constant { value, ty }
             });
-        }
-        if cells.len() > MAX_INDICES {
-            return Err(Error::Unsupported("more than 65536 global cells"));
         }
         Ok(cells)
     }
@@ -311,12 +332,12 @@ impl Declarations {
     }
 
     /// The signature of the Wasm type `index`.
-    fn signature_of_type(&self, index: u32) -> Result<u16, Error> {
-        self.type_signatures[index as usize].ok_or(UNSUPPORTED_TYPE)
+    fn signature_of_type(&self, index: u32) -> u16 {
+        self.type_signatures[index as usize]
     }
 
     /// The signature of the Wasm function `index`.
-    fn signature_of_function(&self, index: u32) -> Result<u16, Error> {
+    fn signature_of_function(&self, index: u32) -> u16 {
         self.signature_of_type(self.functions[index as usize])
     }
 
@@ -327,15 +348,17 @@ impl Declarations {
     }
 }
 
-const UNSUPPORTED_TYPE: Error = Error::Unsupported("types other than i32, i64, f32 and f64");
-
 fn wasm_type(ty: ValType) -> Result<WasmType, Error> {
     match ty {
         ValType::I32 => Ok(WasmType::I32),
         ValType::I64 => Ok(WasmType::I64),
         ValType::F32 => Ok(WasmType::F32),
         ValType::F64 => Ok(WasmType::F64),
-        ValType::V128 | ValType::Ref(_) => Err(UNSUPPORTED_TYPE),
+        ValType::FUNCREF => Ok(WasmType::FuncRef),
+        ValType::EXTERNREF => Ok(WasmType::ExternRef),
+        ValType::V128 | ValType::Ref(_) => Err(Error::Unsupported(
+            "types other than i32, i64, f32, f64, funcref and externref",
+        )),
     }
 }
 
@@ -353,90 +376,105 @@ fn register_type(ty: ValType) -> Result<ValueType, Error> {
 /// Validation lets only an imported global into one, and the subset has none, so no expression
 /// needs a value from outside itself.
 fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
+    let function = |index| Some(FuncRef::new(reference(index)));
     CompiledExpr::new(expr)
         .ok()
-        .and_then(|expr| expr.eval_const())
+        .and_then(|expr| expr.eval_with_context(|_| None, function))
         .map(|value| value as u64)
         .ok_or(Error::Unsupported("this constant expression"))
 }
 
-fn read_data(section: &DataSectionReader) -> Result<Vec<DataSegment>, Error> {
-    let mut data = Vec::new();
+/// Reads the data segments: the active ones into the memory, in order and up to one that does not
+/// fit, where the instantiation traps if no element segment made it trap before.
+fn read_data(section: &DataSectionReader, parts: &mut Parts) -> Result<(), Error> {
+    let size = u64::from(parts.memory.initial_pages) * u64::from(N_BYTES_PER_MEMORY_PAGE);
     for segment in section.clone() {
         let segment = segment?;
+        let bytes = segment.data;
         let DataKind::Active { offset_expr, .. } = segment.kind else {
-            return Err(Error::Unsupported("passive data segments"));
+            parts.data_segments.push(Segment::passive(bytes.to_vec()));
+            continue;
         };
-        data.push(DataSegment {
-            offset: evaluate(offset_expr)? as u32,
-            bytes: segment.data.to_vec(),
-        });
+        parts.data_segments.push(Segment::dropped(bytes.len()));
+        let offset = evaluate(offset_expr)? as u32;
+        if u64::from(offset) + bytes.len() as u64 > size {
+            parts
+                .instantiation_trap
+                .get_or_insert(TrapCode::MemoryOutOfBounds);
+        }
+        if parts.instantiation_trap.is_none() {
+            parts.memory.data.push(DataSegment {
+                offset,
+                bytes: bytes.to_vec(),
+            });
+        }
     }
-    Ok(data)
+    Ok(())
 }
 
-fn read_table(section: &TableSectionReader) -> Result<Vec<Option<u32>>, Error> {
-    if section.count() > 1 {
-        return Err(Error::Unsupported("more than one table"));
-    }
-    let mut entries = Vec::new();
+fn read_tables(section: &TableSectionReader) -> Result<Vec<Table>, Error> {
+    let mut tables = Vec::new();
     for table in section.clone() {
         let table = table?;
-        if table.ty.element_type != RefType::FUNCREF {
-            return Err(Error::Unsupported(
-                "tables of references other than funcref",
-            ));
-        }
         if !matches!(table.init, TableInit::RefNull) {
             return Err(Error::Unsupported("table initializers"));
         }
-        if table.ty.initial > u64::from(N_MAX_TABLE_SIZE) {
+        let most = u64::from(N_MAX_TABLE_SIZE);
+        if table.ty.initial > most {
             return Err(Error::Unsupported("tables of more than 1024 entries"));
         }
-        entries = vec![None; table.ty.initial as usize];
+        tables.push(Table {
+            entries: vec![0; table.ty.initial as usize],
+            limit: table.ty.maximum.map_or(most, |maximum| maximum.min(most)) as u32,
+        });
     }
-    Ok(entries)
+    Ok(tables)
 }
 
-/// Writes the active element segments of `section` into `table`, in order.
-fn read_elements(
-    section: &ElementSectionReader,
-    declarations: &Declarations,
-    table: &mut [Option<u32>],
-) -> Result<(), Error> {
-    let own_function = |index| {
-        declarations
-            .own_function(index)
-            .ok_or(Error::Unsupported("imported functions in the table"))
-    };
-    for (index, segment) in section.clone().into_iter().enumerate() {
+/// Reads the element segments: the active ones into their tables, in order and up to one that does
+/// not fit, where the instantiation traps.
+fn read_elements(section: &ElementSectionReader, parts: &mut Parts) -> Result<(), Error> {
+    for segment in section.clone() {
         let segment = segment?;
-        let offset = match segment.kind {
-            ElementKind::Active { offset_expr, .. } => evaluate(offset_expr)? as u32 as usize,
-            ElementKind::Passive => return Err(Error::Unsupported("passive element segments")),
-            ElementKind::Declared => return Err(Error::Unsupported("declared element segments")),
-        };
-        let functions = match segment.items {
+        let references = match segment.items {
             ElementItems::Functions(items) => items
                 .into_iter()
-                .map(|function| own_function(function?).map(Some))
+                .map(|function| Ok(reference(function?)))
                 .collect::<Result<Vec<_>, Error>>()?,
-            // validation leaves `ref.func` and `ref.null` in a funcref table without imported
-            // globals
             ElementItems::Expressions(_, items) => items
                 .into_iter()
-                .map(|expr| {
-                    let expr = CompiledExpr::new(expr?)
-                        .map_err(|_| Error::Unsupported("this constant expression"))?;
-                    expr.funcref().map(own_function).transpose()
-                })
+                .map(|expr| Ok(evaluate(expr?)? as u32))
                 .collect::<Result<Vec<_>, Error>>()?,
         };
-        table
-            .get_mut(offset..)
-            .and_then(|entries| entries.get_mut(..functions.len()))
-            .ok_or(Error::ElementSegmentOutOfRange { segment: index })?
-            .copy_from_slice(&functions);
+        let (table, offset) = match segment.kind {
+            ElementKind::Active {
+                table_index,
+                offset_expr,
+            } => (table_index.unwrap_or(0), evaluate(offset_expr)? as u32),
+            ElementKind::Passive => {
+                parts.element_segments.push(Segment::passive(references));
+                continue;
+            }
+            // v1 keeps nothing of one, its length included
+            ElementKind::Declared => {
+                parts.element_segments.push(Segment::default());
+                continue;
+            }
+        };
+        let declared = references.len();
+        parts.element_segments.push(Segment::dropped(declared));
+        let entries = parts.tables[table as usize]
+            .entries
+            .get_mut(offset as usize..)
+            .and_then(|entries| entries.get_mut(..declared));
+        match entries {
+            Some(entries) => entries.copy_from_slice(&references),
+            None => {
+                parts
+                    .instantiation_trap
+                    .get_or_insert(TrapCode::TableOutOfBounds);
+            }
+        }
     }
     Ok(())
 }

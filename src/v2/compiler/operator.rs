@@ -2,7 +2,10 @@
 
 use super::{unsupported_operator, wasm_type, Declarations, Global};
 use crate::{
-    v2::{BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType, WasmType},
+    v2::{
+        module::reference, BinaryOp, Error, LoadOp, StoreOp, UnaryOp, UnaryOp64, ValueType,
+        WasmType, WideOp,
+    },
     TrapCode,
 };
 use wasmparser::{BlockType, MemArg, Operator};
@@ -35,6 +38,8 @@ pub(super) enum Op<'a, 'd> {
     MemoryGrow,
     MemoryCopy,
     MemoryFill,
+    Bulk(BulkOp),
+    Wide(WideOp),
     Drop,
     Select,
     Nop,
@@ -49,29 +54,51 @@ pub(super) enum Op<'a, 'd> {
     BrIf(u32),
     BrTable(wasmparser::BrTable<'a>),
     Call {
-        func: u16,
+        func: u32,
         signature: u16,
     },
     CallIndirect {
         signature: u16,
+        table: u16,
     },
     CallHost {
-        import: u16,
+        import: u32,
         signature: u16,
     },
     /// A call in the place of a `Return`.
     TailCall {
-        func: u16,
+        func: u32,
         signature: u16,
     },
     TailCallIndirect {
         signature: u16,
+        table: u16,
     },
     TailCallHost {
-        import: u16,
+        import: u32,
         signature: u16,
     },
     Return,
+}
+
+/// The operators on tables and segments, with the numbers they carry.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BulkOp {
+    TableGet(u16),
+    TableSet(u16),
+    TableSize(u16),
+    TableGrow(u16),
+    TableFill(u16),
+    TableCopy { to: u16, from: u16 },
+    TableInit { table: u16, segment: u32 },
+    ElemDrop(u32),
+    MemoryInit(u32),
+    DataDrop(u32),
+}
+
+/// Validation lets a module have at most 100 tables.
+fn table(index: u32) -> u16 {
+    index as u16
 }
 
 fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes<'_>, Error> {
@@ -84,10 +111,12 @@ fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes<
                 WasmType::I64 => &[WasmType::I64],
                 WasmType::F32 => &[WasmType::F32],
                 WasmType::F64 => &[WasmType::F64],
+                WasmType::FuncRef => &[WasmType::FuncRef],
+                WasmType::ExternRef => &[WasmType::ExternRef],
             },
         }),
         BlockType::FuncType(index) => {
-            let signature = declarations.signature_of_type(index)?;
+            let signature = declarations.signature_of_type(index);
             let types = &declarations.signatures[usize::from(signature)];
             Ok(BlockTypes {
                 params: types.params(),
@@ -143,37 +172,38 @@ pub(super) fn classify<'a, 'd>(
         O::GlobalGet { global_index } => Op::GlobalGet(global(global_index)),
         O::GlobalSet { global_index } => Op::GlobalSet(global(global_index)),
         O::Call { function_index } => {
-            let signature = declarations.signature_of_function(function_index)?;
-            // the module has at most 65,536 imports and as many functions of its own
+            let signature = declarations.signature_of_function(function_index);
             match declarations.own_function(function_index) {
-                Some(func) => Op::Call {
-                    func: func as u16,
-                    signature,
-                },
+                Some(func) => Op::Call { func, signature },
                 None => Op::CallHost {
-                    import: function_index as u16,
+                    import: function_index,
                     signature,
                 },
             }
         }
-        O::CallIndirect { type_index, .. } => Op::CallIndirect {
-            signature: declarations.signature_of_type(type_index)?,
+        O::CallIndirect {
+            type_index,
+            table_index,
+        } => Op::CallIndirect {
+            signature: declarations.signature_of_type(type_index),
+            table: table(table_index),
         },
         O::ReturnCall { function_index } => {
-            let signature = declarations.signature_of_function(function_index)?;
+            let signature = declarations.signature_of_function(function_index);
             match declarations.own_function(function_index) {
-                Some(func) => Op::TailCall {
-                    func: func as u16,
-                    signature,
-                },
+                Some(func) => Op::TailCall { func, signature },
                 None => Op::TailCallHost {
-                    import: function_index as u16,
+                    import: function_index,
                     signature,
                 },
             }
         }
-        O::ReturnCallIndirect { type_index, .. } => Op::TailCallIndirect {
-            signature: declarations.signature_of_type(type_index)?,
+        O::ReturnCallIndirect {
+            type_index,
+            table_index,
+        } => Op::TailCallIndirect {
+            signature: declarations.signature_of_type(type_index),
+            table: table(table_index),
         },
         O::I32Const { value } => Op::Const(I32, u64::from(value as u32)),
         O::I64Const { value } => Op::Const(I64, value as u64),
@@ -272,6 +302,35 @@ pub(super) fn classify<'a, 'd>(
         O::MemoryGrow { .. } => Op::MemoryGrow,
         O::MemoryCopy { .. } => Op::MemoryCopy,
         O::MemoryFill { .. } => Op::MemoryFill,
+        O::MemoryInit { data_index, .. } => Op::Bulk(BulkOp::MemoryInit(data_index)),
+        O::DataDrop { data_index } => Op::Bulk(BulkOp::DataDrop(data_index)),
+        O::TableGet { table: index } => Op::Bulk(BulkOp::TableGet(table(index))),
+        O::TableSet { table: index } => Op::Bulk(BulkOp::TableSet(table(index))),
+        O::TableSize { table: index } => Op::Bulk(BulkOp::TableSize(table(index))),
+        O::TableGrow { table: index } => Op::Bulk(BulkOp::TableGrow(table(index))),
+        O::TableFill { table: index } => Op::Bulk(BulkOp::TableFill(table(index))),
+        O::TableCopy {
+            dst_table,
+            src_table,
+        } => Op::Bulk(BulkOp::TableCopy {
+            to: table(dst_table),
+            from: table(src_table),
+        }),
+        O::TableInit {
+            elem_index,
+            table: index,
+        } => Op::Bulk(BulkOp::TableInit {
+            table: table(index),
+            segment: elem_index,
+        }),
+        O::ElemDrop { elem_index } => Op::Bulk(BulkOp::ElemDrop(elem_index)),
+        O::RefNull { .. } => Op::Const(I32, 0),
+        O::RefFunc { function_index } => Op::Const(I32, u64::from(reference(function_index))),
+        O::RefIsNull => Op::Unary(UnaryOp::Eqz),
+        O::I64MulWideS => Op::Wide(WideOp::MulS),
+        O::I64MulWideU => Op::Wide(WideOp::MulU),
+        O::I64Add128 => Op::Wide(WideOp::Add),
+        O::I64Sub128 => Op::Wide(WideOp::Sub),
         // what v1 emits through `impl_fpu_opcode`: a trap in a build without its `fpu` feature
         O::F32Load { .. }
         | O::F32Store { .. }

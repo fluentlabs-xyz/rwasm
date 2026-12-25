@@ -7,7 +7,7 @@
 use super::*;
 use crate::v2::{
     instruction::for_each_instruction_family, Access, DataSegment, Family, HostSchedule, Import,
-    Memory, Metering, Reg,
+    Memory, Metering, Reg, Segment, Table,
 };
 use alloc::{boxed::Box, format};
 
@@ -90,6 +90,30 @@ macro_rules! define_forms {
             form("MemoryGrow", 2, |[dst, delta, _]| vec![MemoryGrow { dst, delta }]),
             form("MemoryCopy", 3, |[dst, src, len]| vec![MemoryCopy { dst, src, len }]),
             form("MemoryFill", 3, |[dst, value, len]| vec![MemoryFill { dst, value, len }]),
+            form("MemoryInit", 3, |[dst, src, len]| {
+                vec![MemoryInit { dst, src, len }, Objects { table: 0, source: 1 }]
+            }),
+            form("TableGet", 2, |[dst, index, _]| vec![TableGet { dst, index, table: 1 }]),
+            form("TableSet", 2, |[index, value, _]| vec![TableSet { index, value, table: 1 }]),
+            form("TableSize", 1, |[dst, ..]| vec![TableSize { dst, table: 1 }]),
+            form("TableGrow", 3, |[dst, value, delta]| {
+                vec![TableGrow { dst, value, delta }, Objects { table: 1, source: 0 }]
+            }),
+            form("TableFill", 3, |[dst, value, len]| {
+                vec![TableFill { dst, value, len }, Objects { table: 1, source: 0 }]
+            }),
+            form("TableCopy", 3, |[dst, src, len]| {
+                vec![TableCopy { dst, src, len }, Objects { table: 1, source: 0 }]
+            }),
+            form("TableInit", 3, |[dst, src, len]| {
+                vec![TableInit { dst, src, len }, Objects { table: 1, source: 1 }]
+            }),
+            form("ElemDrop", 1, |_| vec![ElemDrop { segment: 1 }]),
+            form("DataDrop", 1, |_| vec![DataDrop { segment: 1 }]),
+            form("I64MulWideS", 3, |[dst, lhs, rhs]| vec![I64MulWideS { dst, lhs, rhs }]),
+            form("I64MulWideU", 3, |[dst, lhs, rhs]| vec![I64MulWideU { dst, lhs, rhs }]),
+            form("I64Add128", 3, |[dst, lhs, rhs]| vec![I64Add128 { dst, lhs, rhs }]),
+            form("I64Sub128", 3, |[dst, lhs, rhs]| vec![I64Sub128 { dst, lhs, rhs }]),
             form("GlobalGet", 1, |[dst, ..]| vec![GlobalGet { dst, cell: 1 }]),
             form("GlobalSet", 2, |[_, src, _]| vec![GlobalSet { src, cell: 1 }]),
             form("Fuel", 1, |_| vec![Fuel { cost: 3 }]),
@@ -135,7 +159,7 @@ macro_rules! define_forms {
 
 /// What a run leaves that later code or the outside can tell apart.
 #[derive(PartialEq)]
-struct End {
+struct End<'m> {
     trap: Option<TrapCode>,
     /// The frame the instruction left, unless it trapped or returned from it.
     frame: Option<Vec<u32>>,
@@ -146,6 +170,7 @@ struct End {
     fuel: u64,
     counts: Counts,
     host: Vec<Vec<Value>>,
+    tables: Tables<'m>,
 }
 
 /// A module that runs one instruction on a frame.
@@ -176,7 +201,7 @@ fn host(
 }
 
 impl Subject {
-    fn run(&self, frame: &[u32; FRAME]) -> End {
+    fn run(&self, frame: &[u32; FRAME]) -> End<'_> {
         let mut instance =
             Instance::with_fuel_limit(&self.module, Vec::new(), host, Some(1 << 40)).unwrap();
         let params = frame.map(UntypedValue::from_bits);
@@ -195,6 +220,7 @@ impl Subject {
             fuel: instance.fuel_consumed(),
             counts,
             host: instance.data().clone(),
+            tables: instance.tables.clone(),
         }
     }
 }
@@ -212,8 +238,23 @@ fn body(signature: u16, code: Vec<Instruction>) -> Body {
 
 const NOTHING: Instruction = Instruction::Return { base: 0, count: 0 };
 
+fn import(signature: u16) -> Import {
+    Import {
+        id: 9,
+        signature,
+        params_cost: 2,
+        schedule: HostSchedule::None,
+        room: 0,
+    }
+}
+
 fn words(count: usize) -> Vec<WasmType> {
     vec![WasmType::I32; count]
+}
+
+/// References to the imports of [`parts`], its function and nothing, in no order.
+fn references(count: u32) -> Vec<u32> {
+    (0..count).map(|i| (i * i / 3 + i) % 8).collect()
 }
 
 /// A module whose entry has a param in each register, with a page of memory where `memory` says.
@@ -225,7 +266,9 @@ fn parts(memory: bool, code: Vec<Instruction>) -> Parts {
     });
     Parts {
         metering: Metering::OperatorsAndBulk,
+        entries: vec![Some(0)],
         signatures: vec![Signature::new(words(FRAME), vec![])],
+        imports: vec![import(0); 6],
         functions: vec![body(0, code)],
         memory: Memory {
             initial_pages: memory.into(),
@@ -233,6 +276,15 @@ fn parts(memory: bool, code: Vec<Instruction>) -> Parts {
             data: if memory { data.to_vec() } else { vec![] },
         },
         globals: vec![0x1111, 0x2222, 0x3333],
+        tables: vec![
+            Table::default(),
+            Table {
+                entries: references(100),
+                limit: 200,
+            },
+        ],
+        element_segments: vec![Segment::default(), Segment::passive(references(70))],
+        data_segments: vec![Segment::default(), Segment::passive(pattern(70))],
         ..Parts::default()
     }
 }
@@ -246,6 +298,7 @@ fn touches_memory(instruction: Instruction) -> bool {
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
             | Family::MemoryFill { .. }
+            | Family::MemoryInit { .. }
     )
 }
 
@@ -430,8 +483,10 @@ fn signatures() -> [Signature; 3] {
 
 /// A callee that shows its params in the globals and leaves other values in its whole frame.
 fn callee(signature: u16, types: &Signature, registers: usize) -> Body {
-    let params =
-        (0..types.param_words() as u16).map(|at| Instruction::GlobalSet { src: at, cell: at });
+    let params = (0..types.param_words() as u16).map(|at| Instruction::GlobalSet {
+        src: at,
+        cell: at.into(),
+    });
     let fill = (0..registers as u16).map(|dst| Instruction::Const {
         dst,
         value: 0x7000 + u32::from(dst),
@@ -450,8 +505,8 @@ fn callee(signature: u16, types: &Signature, registers: usize) -> Body {
     }
 }
 
-/// Every call of the function, the table entries or the import of each signature at two places of
-/// the frame, the index of a table entry below the window, in it and above it.
+/// Every call of the function, the entries of a table or the import of each signature at two places
+/// of the frame, the index of a table entry below the window, in it and above it.
 fn calls() -> Vec<Subject> {
     let mut subjects = Vec::new();
     for (types, signature) in signatures().iter().zip(1u16..) {
@@ -460,25 +515,31 @@ fn calls() -> Vec<Subject> {
                 Instruction::Call { func: 1, base },
                 Instruction::CallHost { import: 0, base },
             ];
-            instructions.extend([0, 5, 9].map(|index| Instruction::CallIndirect {
-                sig: signature,
-                base,
-                index,
-            }));
+            let sig = signature;
+            for index in [0, 5, 9] {
+                instructions.push(Instruction::CallIndirect { sig, base, index });
+                instructions.push(Instruction::CallTable { sig, base, index });
+            }
             for instruction in instructions {
-                let mut parts = parts(false, vec![instruction, NOTHING]);
+                let record = Instruction::Objects {
+                    table: 1,
+                    source: 0,
+                };
+                let code = if instruction.has_objects() {
+                    vec![instruction, record, NOTHING]
+                } else {
+                    vec![instruction, NOTHING]
+                };
+                let mut parts = parts(false, code);
                 parts.signatures.extend(signatures());
                 parts
                     .functions
                     .push(callee(signature, types, FRAME - base as usize));
-                parts.table = vec![Some(1), None, Some(0)];
-                parts.imports = vec![Import {
-                    id: 9,
-                    signature,
-                    params_cost: 2,
-                    schedule: HostSchedule::None,
-                    room: 0,
-                }];
+                // the function, null, the entry and the import
+                let entries = vec![3, 0, 2, 1];
+                parts.tables = vec![Table { entries, limit: 4 }; 2];
+                parts.imports = vec![import(signature)];
+                parts.element_segments = vec![];
                 subjects.push(Subject {
                     module: Module::from_parts(parts).unwrap(),
                     instruction,
@@ -514,9 +575,11 @@ fn calls_and_returns_read_and_write_the_registers_they_list() {
     for subject in calls().into_iter().chain(returns()) {
         let name = format!("{:?}", subject.instruction);
         let mut shown = Shown::default();
-        for index in 0..4 {
+        for index in 0..5 {
             let mut frame = core::array::from_fn(|r| 0xa0 + 3 * r as u32);
-            if let Family::CallIndirect { index: at, .. } = subject.instruction.family() {
+            if let Family::CallIndirect { index: at, .. } | Family::CallTable { index: at, .. } =
+                subject.instruction.family()
+            {
                 frame[at as usize] = index;
             }
             shown.observe(&subject, &frame);

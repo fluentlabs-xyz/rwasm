@@ -2,9 +2,12 @@
 //!
 //! - `ef 52` (the rWasm magic), version `02`, one byte for the metering: `00` for none, `01`, or
 //!   `02` where bulk operations pay for their size; one byte: `00` for a plain module, `01` for a
-//!   careful one; `u32` entry index;
+//!   careful one; one byte: `00` for a module that can be instantiated, `01` or `02` for one that
+//!   traps then with `MemoryOutOfBounds` or `TableOutOfBounds`;
+//! - `u32` entry count and a `u32` function index per entry, `ffffffff` for one it does not have;
 //! - `u32` signature count; per signature `u16` param and result counts, then one byte per type,
-//!   params first: `7f` for i32, `7e` for i64, `7d` for f32, `7c` for f64;
+//!   params first: `7f` for i32, `7e` for i64, `7d` for f32, `7c` for f64, `70` for a reference to
+//!   a function, `6f` for one to something of the host;
 //! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
 //!   the `u32` charge for its params, its `u16` room and its schedule, one byte and the fields
 //!   after it: `00` for none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost
@@ -15,9 +18,14 @@
 //! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
 //!   `u32` length and the bytes;
 //! - `u32` global cell count and a `u32` per cell;
-//! - `u32` table entry count and a `u32` function index per entry, `ffffffff` for a null one.
+//! - `u32` table count; per table its `u32` limit, a `u32` entry count and a `u32` reference per
+//!   entry;
+//! - `u32` element segment count; per segment its `u32` declared length, a `u32` count and that many
+//!   `u32` references; the data segments that code names likewise, with bytes.
 
-use super::{Body, Care, DataSegment, Helpers, Import, Memory, Module, Parts, Signature};
+use super::{
+    Body, Care, DataSegment, Helpers, Import, Memory, Module, Parts, Segment, Signature, Table,
+};
 use crate::{
     v2::{
         instruction::for_each_instruction_family, DecodeError, Error, HostSchedule, Instruction,
@@ -58,6 +66,23 @@ const DIV_S_ROOM: u16 = 0x0009;
 const RETURN_CALL: u16 = 0x000a;
 const RETURN_CALL_INDIRECT: u16 = 0x000b;
 const RETURN_CALL_HOST: u16 = 0x000c;
+const OBJECTS: u16 = 0x000d;
+const CALL_TABLE: u16 = 0x000e;
+const RETURN_CALL_TABLE: u16 = 0x000f;
+const TABLE_GET: u16 = 0x0140;
+const TABLE_SET: u16 = 0x0141;
+const TABLE_SIZE: u16 = 0x0142;
+const TABLE_GROW: u16 = 0x0143;
+const TABLE_FILL: u16 = 0x0144;
+const TABLE_COPY: u16 = 0x0145;
+const TABLE_INIT: u16 = 0x0146;
+const ELEM_DROP: u16 = 0x0147;
+const MEMORY_INIT: u16 = 0x0148;
+const DATA_DROP: u16 = 0x0149;
+const I64_MUL_WIDE_S: u16 = 0x014a;
+const I64_MUL_WIDE_U: u16 = 0x014b;
+const I64_ADD128: u16 = 0x014c;
+const I64_SUB128: u16 = 0x014d;
 
 const METERING_OFF: u8 = 0;
 const METERING_OPERATORS: u8 = 1;
@@ -75,7 +100,19 @@ const TYPE_I32: u8 = 0x7f;
 const TYPE_I64: u8 = 0x7e;
 const TYPE_F32: u8 = 0x7d;
 const TYPE_F64: u8 = 0x7c;
-const NULL_ENTRY: u32 = u32::MAX;
+const TYPE_FUNC_REF: u8 = 0x70;
+const TYPE_EXTERN_REF: u8 = 0x6f;
+
+const INSTANTIATES: u8 = 0;
+const MEMORY_TRAP: u8 = 1;
+const TABLE_TRAP: u8 = 2;
+
+const NO_ENTRY: u32 = u32::MAX;
+
+/// A record whose last two fields hold a number, its low half first.
+fn with_number(opcode: u16, a: u16, number: u32) -> [u16; 4] {
+    [opcode, a, number as u16, (number >> 16) as u16]
+}
 
 macro_rules! define_codec {
     (
@@ -88,7 +125,7 @@ macro_rules! define_codec {
     ) => {
         fn encode_record(instruction: Instruction) -> [u16; 4] {
             match instruction {
-                Instruction::Const { dst, value } => [CONST, dst, value as u16, (value >> 16) as u16],
+                Instruction::Const { dst, value } => with_number(CONST, dst, value),
                 Instruction::Move { dst, src } => [MOVE, dst, src, 0],
                 Instruction::Move64 { dst, src } => [MOVE64, dst, src, 0],
                 $( Instruction::$u_var { dst, src } => [$u_code, dst, src, 0], )*
@@ -109,28 +146,45 @@ macro_rules! define_codec {
                     Instruction::$s_var { src, base, offset } => [$s_code, src, base, offset],
                     Instruction::$sl_var { src, base } => [$sl_code, src, base, 0],
                 )*
-                Instruction::Offset { value } => [OFFSET, 0, value as u16, (value >> 16) as u16],
-                Instruction::Fuel { cost } => [FUEL, 0, cost as u16, (cost >> 16) as u16],
+                Instruction::Offset { value } => with_number(OFFSET, 0, value),
+                Instruction::Fuel { cost } => with_number(FUEL, 0, cost),
                 Instruction::MemorySize { dst } => [MEMORY_SIZE, dst, 0, 0],
                 Instruction::MemoryGrow { dst, delta } => [MEMORY_GROW, dst, delta, 0],
                 Instruction::MemoryCopy { dst, src, len } => [MEMORY_COPY, dst, src, len],
                 Instruction::MemoryFill { dst, value, len } => [MEMORY_FILL, dst, value, len],
-                Instruction::GlobalGet { dst, cell } => [GLOBAL_GET, dst, cell, 0],
-                Instruction::GlobalSet { src, cell } => [GLOBAL_SET, src, cell, 0],
-                Instruction::Br { target } => [BR, 0, target as u16, (target >> 16) as u16],
-                Instruction::BrEqz { cond, target } => [BR_EQZ, cond, target as u16, (target >> 16) as u16],
-                Instruction::BrNez { cond, target } => [BR_NEZ, cond, target as u16, (target >> 16) as u16],
+                Instruction::MemoryInit { dst, src, len } => [MEMORY_INIT, dst, src, len],
+                Instruction::TableGet { dst, index, table } => [TABLE_GET, dst, index, table],
+                Instruction::TableSet { index, value, table } => [TABLE_SET, index, value, table],
+                Instruction::TableSize { dst, table } => [TABLE_SIZE, dst, table, 0],
+                Instruction::TableGrow { dst, value, delta } => [TABLE_GROW, dst, value, delta],
+                Instruction::TableFill { dst, value, len } => [TABLE_FILL, dst, value, len],
+                Instruction::TableCopy { dst, src, len } => [TABLE_COPY, dst, src, len],
+                Instruction::TableInit { dst, src, len } => [TABLE_INIT, dst, src, len],
+                Instruction::ElemDrop { segment } => with_number(ELEM_DROP, 0, segment),
+                Instruction::DataDrop { segment } => with_number(DATA_DROP, 0, segment),
+                Instruction::Objects { table, source } => with_number(OBJECTS, table, source),
+                Instruction::I64MulWideS { dst, lhs, rhs } => [I64_MUL_WIDE_S, dst, lhs, rhs],
+                Instruction::I64MulWideU { dst, lhs, rhs } => [I64_MUL_WIDE_U, dst, lhs, rhs],
+                Instruction::I64Add128 { dst, lhs, rhs } => [I64_ADD128, dst, lhs, rhs],
+                Instruction::I64Sub128 { dst, lhs, rhs } => [I64_SUB128, dst, lhs, rhs],
+                Instruction::GlobalGet { dst, cell } => with_number(GLOBAL_GET, dst, cell),
+                Instruction::GlobalSet { src, cell } => with_number(GLOBAL_SET, src, cell),
+                Instruction::Br { target } => with_number(BR, 0, target),
+                Instruction::BrEqz { cond, target } => with_number(BR_EQZ, cond, target),
+                Instruction::BrNez { cond, target } => with_number(BR_NEZ, cond, target),
                 $(
                     Instruction::$c_var { lhs, rhs, target } => [$c_code, lhs, rhs, target],
                     Instruction::$ci_var { lhs, rhs, target } => [$ci_code, lhs, rhs as u16, target],
                 )*
-                Instruction::BrTable { index, len } => [BR_TABLE, index, len, 0],
-                Instruction::Call { func, base } => [CALL, func, base, 0],
+                Instruction::BrTable { index, len } => with_number(BR_TABLE, index, len),
+                Instruction::Call { func, base } => with_number(CALL, base, func),
                 Instruction::CallIndirect { sig, base, index } => [CALL_INDIRECT, sig, base, index],
-                Instruction::CallHost { import, base } => [CALL_HOST, import, base, 0],
-                Instruction::ReturnCall { func, base } => [RETURN_CALL, func, base, 0],
+                Instruction::CallTable { sig, base, index } => [CALL_TABLE, sig, base, index],
+                Instruction::CallHost { import, base } => with_number(CALL_HOST, base, import),
+                Instruction::ReturnCall { func, base } => with_number(RETURN_CALL, base, func),
                 Instruction::ReturnCallIndirect { sig, base, index } => [RETURN_CALL_INDIRECT, sig, base, index],
-                Instruction::ReturnCallHost { import, base } => [RETURN_CALL_HOST, import, base, 0],
+                Instruction::ReturnCallTable { sig, base, index } => [RETURN_CALL_TABLE, sig, base, index],
+                Instruction::ReturnCallHost { import, base } => with_number(RETURN_CALL_HOST, base, import),
                 Instruction::HelperRoom { calls, slots } => [HELPER_ROOM, calls, slots, 0],
                 Instruction::DivSRoom { lhs, rhs, slots } => [DIV_S_ROOM, lhs, rhs, slots],
                 Instruction::Return { base, count } => [RETURN, base, count, 0],
@@ -139,9 +193,11 @@ macro_rules! define_codec {
         }
 
         fn decode_record([opcode, a, b, c]: [u16; 4]) -> Result<Instruction, DecodeError> {
+            // of the instructions that `with_number` encodes
+            let number = u32::from(b) | u32::from(c) << 16;
             // the fields an instruction leaves unused, which must be zero
             let (instruction, unused) = match opcode {
-                CONST => (Instruction::Const { dst: a, value: b as u32 | (c as u32) << 16 }, 0),
+                CONST => (Instruction::Const { dst: a, value: number }, 0),
                 MOVE => (Instruction::Move { dst: a, src: b }, c),
                 MOVE64 => (Instruction::Move64 { dst: a, src: b }, c),
                 $( $u_code => (Instruction::$u_var { dst: a, src: b }, c), )*
@@ -162,28 +218,45 @@ macro_rules! define_codec {
                     $s_code => (Instruction::$s_var { src: a, base: b, offset: c }, 0),
                     $sl_code => (Instruction::$sl_var { src: a, base: b }, c),
                 )*
-                OFFSET => (Instruction::Offset { value: b as u32 | (c as u32) << 16 }, a),
-                FUEL => (Instruction::Fuel { cost: b as u32 | (c as u32) << 16 }, a),
+                OFFSET => (Instruction::Offset { value: number }, a),
+                FUEL => (Instruction::Fuel { cost: number }, a),
                 MEMORY_SIZE => (Instruction::MemorySize { dst: a }, b | c),
                 MEMORY_GROW => (Instruction::MemoryGrow { dst: a, delta: b }, c),
                 MEMORY_COPY => (Instruction::MemoryCopy { dst: a, src: b, len: c }, 0),
                 MEMORY_FILL => (Instruction::MemoryFill { dst: a, value: b, len: c }, 0),
-                GLOBAL_GET => (Instruction::GlobalGet { dst: a, cell: b }, c),
-                GLOBAL_SET => (Instruction::GlobalSet { src: a, cell: b }, c),
-                BR => (Instruction::Br { target: b as u32 | (c as u32) << 16 }, a),
-                BR_EQZ => (Instruction::BrEqz { cond: a, target: b as u32 | (c as u32) << 16 }, 0),
-                BR_NEZ => (Instruction::BrNez { cond: a, target: b as u32 | (c as u32) << 16 }, 0),
+                MEMORY_INIT => (Instruction::MemoryInit { dst: a, src: b, len: c }, 0),
+                TABLE_GET => (Instruction::TableGet { dst: a, index: b, table: c }, 0),
+                TABLE_SET => (Instruction::TableSet { index: a, value: b, table: c }, 0),
+                TABLE_SIZE => (Instruction::TableSize { dst: a, table: b }, c),
+                TABLE_GROW => (Instruction::TableGrow { dst: a, value: b, delta: c }, 0),
+                TABLE_FILL => (Instruction::TableFill { dst: a, value: b, len: c }, 0),
+                TABLE_COPY => (Instruction::TableCopy { dst: a, src: b, len: c }, 0),
+                TABLE_INIT => (Instruction::TableInit { dst: a, src: b, len: c }, 0),
+                ELEM_DROP => (Instruction::ElemDrop { segment: number }, a),
+                DATA_DROP => (Instruction::DataDrop { segment: number }, a),
+                OBJECTS => (Instruction::Objects { table: a, source: number }, 0),
+                I64_MUL_WIDE_S => (Instruction::I64MulWideS { dst: a, lhs: b, rhs: c }, 0),
+                I64_MUL_WIDE_U => (Instruction::I64MulWideU { dst: a, lhs: b, rhs: c }, 0),
+                I64_ADD128 => (Instruction::I64Add128 { dst: a, lhs: b, rhs: c }, 0),
+                I64_SUB128 => (Instruction::I64Sub128 { dst: a, lhs: b, rhs: c }, 0),
+                GLOBAL_GET => (Instruction::GlobalGet { dst: a, cell: number }, 0),
+                GLOBAL_SET => (Instruction::GlobalSet { src: a, cell: number }, 0),
+                BR => (Instruction::Br { target: number }, a),
+                BR_EQZ => (Instruction::BrEqz { cond: a, target: number }, 0),
+                BR_NEZ => (Instruction::BrNez { cond: a, target: number }, 0),
                 $(
                     $c_code => (Instruction::$c_var { lhs: a, rhs: b, target: c }, 0),
                     $ci_code => (Instruction::$ci_var { lhs: a, rhs: b as i16, target: c }, 0),
                 )*
-                BR_TABLE => (Instruction::BrTable { index: a, len: b }, c),
-                CALL => (Instruction::Call { func: a, base: b }, c),
+                BR_TABLE => (Instruction::BrTable { index: a, len: number }, 0),
+                CALL => (Instruction::Call { func: number, base: a }, 0),
                 CALL_INDIRECT => (Instruction::CallIndirect { sig: a, base: b, index: c }, 0),
-                CALL_HOST => (Instruction::CallHost { import: a, base: b }, c),
-                RETURN_CALL => (Instruction::ReturnCall { func: a, base: b }, c),
+                CALL_TABLE => (Instruction::CallTable { sig: a, base: b, index: c }, 0),
+                CALL_HOST => (Instruction::CallHost { import: number, base: a }, 0),
+                RETURN_CALL => (Instruction::ReturnCall { func: number, base: a }, 0),
                 RETURN_CALL_INDIRECT => (Instruction::ReturnCallIndirect { sig: a, base: b, index: c }, 0),
-                RETURN_CALL_HOST => (Instruction::ReturnCallHost { import: a, base: b }, c),
+                RETURN_CALL_TABLE => (Instruction::ReturnCallTable { sig: a, base: b, index: c }, 0),
+                RETURN_CALL_HOST => (Instruction::ReturnCallHost { import: number, base: a }, 0),
                 HELPER_ROOM => (Instruction::HelperRoom { calls: a, slots: b }, c),
                 DIV_S_ROOM => (Instruction::DivSRoom { lhs: a, rhs: b, slots: c }, 0),
                 RETURN => (Instruction::Return { base: a, count: b }, c),
@@ -222,7 +295,16 @@ impl Module {
             Care::Plain => CARE_PLAIN,
             Care::Careful => CARE_CAREFUL,
         });
-        writer.u32(self.entry);
+        writer.bytes.push(match self.instantiation_trap {
+            None => INSTANTIATES,
+            Some(TrapCode::TableOutOfBounds) => TABLE_TRAP,
+            // the module check lets no other in
+            Some(_) => MEMORY_TRAP,
+        });
+        writer.count(self.entries.len());
+        for entry in &self.entries {
+            writer.u32(entry.unwrap_or(NO_ENTRY));
+        }
         writer.count(self.signatures.len());
         for Signature { params, results } in &self.signatures {
             // the module check bounds the registers of both, and so their counts, by `u16::MAX`
@@ -234,6 +316,8 @@ impl Module {
                     WasmType::I64 => TYPE_I64,
                     WasmType::F32 => TYPE_F32,
                     WasmType::F64 => TYPE_F64,
+                    WasmType::FuncRef => TYPE_FUNC_REF,
+                    WasmType::ExternRef => TYPE_EXTERN_REF,
                 });
             }
         }
@@ -268,13 +352,22 @@ impl Module {
             writer.count(bytes.len());
             writer.bytes.extend_from_slice(bytes);
         }
-        writer.count(self.globals.len());
-        for &value in &self.globals {
-            writer.u32(value);
+        writer.words(&self.globals);
+        writer.count(self.tables.len());
+        for Table { entries, limit } in &self.tables {
+            writer.u32(*limit);
+            writer.words(entries);
         }
-        writer.count(self.table.len());
-        for entry in &self.table {
-            writer.u32(entry.unwrap_or(NULL_ENTRY));
+        writer.count(self.element_segments.len());
+        for Segment { declared, items } in &self.element_segments {
+            writer.u32(*declared);
+            writer.words(items);
+        }
+        writer.count(self.data_segments.len());
+        for Segment { declared, items } in &self.data_segments {
+            writer.u32(*declared);
+            writer.count(items.len());
+            writer.bytes.extend_from_slice(items);
         }
         writer.bytes
     }
@@ -284,7 +377,7 @@ impl Module {
     /// # Errors
     ///
     /// [`Error::Decode`] for a wrong magic or version, missing or trailing bytes, an unknown
-    /// opcode, trap code, value type, metering, care or schedule, or a nonzero unused field; [`Error::Check`] for a module
+    /// opcode, trap code, value type, metering, care, instantiation or schedule, or a nonzero unused field; [`Error::Check`] for a module
     /// that decodes but fails the module check.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader { bytes };
@@ -306,7 +399,15 @@ impl Module {
             [CARE_CAREFUL] => Care::Careful,
             [byte] => return Err(DecodeError::UnknownCare(byte).into()),
         };
-        let entry = reader.u32()?;
+        let instantiation_trap = match reader.take()? {
+            [INSTANTIATES] => None,
+            [MEMORY_TRAP] => Some(TrapCode::MemoryOutOfBounds),
+            [TABLE_TRAP] => Some(TrapCode::TableOutOfBounds),
+            [byte] => return Err(DecodeError::UnknownInstantiation(byte).into()),
+        };
+        let entries = reader.list(4, |reader| {
+            Ok(Some(reader.u32()?).filter(|&entry| entry != NO_ENTRY))
+        })?;
         let signatures = reader.list(4, |reader| {
             let params = reader.u16()?;
             let results = reader.u16()?;
@@ -349,16 +450,28 @@ impl Module {
             data: reader.list(8, |reader| {
                 Ok(DataSegment {
                     offset: reader.u32()?,
-                    bytes: {
-                        let len = reader.u32()? as usize;
-                        reader.slice(len)?.to_vec()
-                    },
+                    bytes: reader.bytes()?,
                 })
             })?,
         };
         let globals = reader.list(4, Reader::u32)?;
-        let table = reader.list(4, |reader| {
-            Ok(Some(reader.u32()?).filter(|&entry| entry != NULL_ENTRY))
+        let tables = reader.list(8, |reader| {
+            Ok(Table {
+                limit: reader.u32()?,
+                entries: reader.list(4, Reader::u32)?,
+            })
+        })?;
+        let element_segments = reader.list(8, |reader| {
+            Ok(Segment {
+                declared: reader.u32()?,
+                items: reader.list(4, Reader::u32)?,
+            })
+        })?;
+        let data_segments = reader.list(8, |reader| {
+            Ok(Segment {
+                declared: reader.u32()?,
+                items: reader.bytes()?,
+            })
         })?;
         if !reader.bytes.is_empty() {
             return Err(DecodeError::TrailingBytes.into());
@@ -366,13 +479,16 @@ impl Module {
         Ok(Self::from_parts(Parts {
             metering,
             care,
-            entry,
+            entries,
             signatures,
             imports,
             functions,
             memory,
             globals,
-            table,
+            tables,
+            element_segments,
+            data_segments,
+            instantiation_trap,
         })?)
     }
 }
@@ -388,6 +504,13 @@ impl Writer {
 
     fn u32(&mut self, value: u32) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn words(&mut self, words: &[u32]) {
+        self.count(words.len());
+        for &word in words {
+            self.u32(word);
+        }
     }
 
     fn schedule(&mut self, schedule: HostSchedule) {
@@ -443,13 +566,15 @@ impl<'a> Reader<'a> {
         Ok(*head)
     }
 
-    fn slice(&mut self, len: usize) -> Result<&'a [u8], DecodeError> {
+    /// A `u32` count and that many bytes.
+    fn bytes(&mut self) -> Result<Vec<u8>, DecodeError> {
+        let len = self.u32()? as usize;
         let (head, rest) = self
             .bytes
             .split_at_checked(len)
             .ok_or(DecodeError::UnexpectedEnd)?;
         self.bytes = rest;
-        Ok(head)
+        Ok(head.to_vec())
     }
 
     fn u16(&mut self) -> Result<u16, DecodeError> {
@@ -466,6 +591,8 @@ impl<'a> Reader<'a> {
             [TYPE_I64] => Ok(WasmType::I64),
             [TYPE_F32] => Ok(WasmType::F32),
             [TYPE_F64] => Ok(WasmType::F64),
+            [TYPE_FUNC_REF] => Ok(WasmType::FuncRef),
+            [TYPE_EXTERN_REF] => Ok(WasmType::ExternRef),
             [byte] => Err(DecodeError::UnknownValueType(byte)),
         }
     }

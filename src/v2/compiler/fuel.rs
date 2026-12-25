@@ -26,7 +26,17 @@ pub(super) fn operator_cost(operator: &Operator) -> u32 {
         | O::MemorySize { .. }
         | O::MemoryGrow { .. }
         | O::MemoryCopy { .. }
-        | O::MemoryFill { .. } => FuelCosts::ENTITY,
+        | O::MemoryFill { .. }
+        | O::MemoryInit { .. }
+        | O::DataDrop { .. }
+        | O::TableGet { .. }
+        | O::TableSet { .. }
+        | O::TableSize { .. }
+        | O::TableGrow { .. }
+        | O::TableFill { .. }
+        | O::TableCopy { .. }
+        | O::TableInit { .. }
+        | O::ElemDrop { .. } => FuelCosts::ENTITY,
         O::I32Load { .. }
         | O::I32Load8S { .. }
         | O::I32Load8U { .. }

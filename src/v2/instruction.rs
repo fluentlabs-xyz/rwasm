@@ -1,5 +1,10 @@
+mod family;
+#[cfg(test)]
+mod tests;
+
 use crate::TrapCode;
 use core::mem::size_of;
+pub use family::{Family, MemoryOffset, Rhs, WideOp};
 
 /// A register of a function's frame: `r0..r(params-1)` are the parameters, then the declared
 /// locals, then one register per operand-stack height.
@@ -9,7 +14,8 @@ pub type Reg = u16;
 pub type Target = u32;
 
 /// What registers hold of a value: an i32 occupies one, an i64 two consecutive ones, its low word
-/// in the first; an operand names the first. A float is there as its bits.
+/// in the first; an operand names the first. A float is there as its bits, a reference as the word
+/// that [`crate::v2::Module::callee`] reads.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum ValueType {
     I32,
@@ -26,19 +32,22 @@ impl ValueType {
     }
 }
 
-/// The type of a param or result as Wasm has it: an indirect call tells an f32 from an i32.
+/// The type of a param or result as Wasm has it: an indirect call tells an f32 from an i32, and
+/// either from a reference.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum WasmType {
     I32,
     I64,
     F32,
     F64,
+    FuncRef,
+    ExternRef,
 }
 
 impl WasmType {
     pub fn in_registers(self) -> ValueType {
         match self {
-            Self::I32 | Self::F32 => ValueType::I32,
+            Self::I32 | Self::F32 | Self::FuncRef | Self::ExternRef => ValueType::I32,
             Self::I64 | Self::F64 => ValueType::I64,
         }
     }
@@ -209,6 +218,21 @@ macro_rules! define_instructions {
         /// - `MemorySize`, `MemoryGrow`: `memory.size`, `memory.grow` by `delta`.
         /// - `MemoryCopy`, `MemoryFill`: `memory.copy` and `memory.fill` of `len` bytes at the
         ///   address in `dst`, the fill with the low byte of `value`.
+        /// - `MemoryInit`: `memory.init` of `len` bytes at the address in `dst` with those from
+        ///   `src` on of the data segment `source` of the `Objects` record behind it.
+        /// - `TableGet`, `TableSet`, `TableSize`: one entry of a table, or how many it has.
+        /// - `TableGrow`, `TableFill`: `table.grow` by `delta` and `table.fill` of `len` entries
+        ///   from `dst` on, both with the reference in `value`; the `Objects` record behind them
+        ///   names the table.
+        /// - `TableCopy`, `TableInit`: `table.copy` and `table.init` of `len` entries at `dst` with
+        ///   those from `src` on of the table or of the element segment `source` of the `Objects`
+        ///   record behind them.
+        /// - `ElemDrop`, `DataDrop`: `elem.drop`, `data.drop`.
+        /// - `Objects`: the table and the segment or other table of the instruction before it; zero
+        ///   for one that this has none of. It is never executed.
+        /// - `I64MulWideS`, `I64MulWideU`: the 128 bits of a product of two i64, in the four
+        ///   registers from `dst` on, the lowest first. `I64Add128`, `I64Sub128`: a sum and a
+        ///   difference of two such numbers.
         /// - `GlobalGet`, `GlobalSet`: one 32-bit global cell; an i64 global takes two of each.
         /// - `Br`: jump; `BrEqz`/`BrNez`: jump if `cond == 0` / `cond != 0`.
         /// - Compare-branches (`BrEq` … `BrGeU`) and their `…Imm` forms: jump if `lhs cmp rhs`, on
@@ -223,13 +247,15 @@ macro_rules! define_instructions {
         ///   write, and the module check does not verify that.
         /// - `CallIndirect`: the same for the function in table entry `r(index)`, which must have
         ///   signature `sig`.
+        /// - `CallTable`: as `CallIndirect`, through the table that the `Objects` record behind it
+        ///   names; `CallIndirect` is through the first.
         /// - `CallHost`: calls the host function the module's import `import` names, with the
         ///   params and results where `Call` has them; what it leaves of the caller's registers
         ///   from `base` on is unspecified past the results. It traps with `StackOverflow` where
         ///   a `Call` does, before the host sees it, and an error of the host ends the run.
-        /// - `ReturnCall`, `ReturnCallIndirect`, `ReturnCallHost`: calls whose results are the
-        ///   function's own. The params move to the start of the function's frame, which the callee
-        ///   takes over, so none of them is a nested call.
+        /// - `ReturnCall`, `ReturnCallIndirect`, `ReturnCallTable`, `ReturnCallHost`: calls whose
+        ///   results are the function's own. The params move to the start of the function's frame,
+        ///   which the callee takes over, so none of them is a nested call.
         /// - `HelperRoom`, `DivSRoom`: stand in a careful module before each i64 operator that v1
         ///   runs as a call of a small helper, and trap with `StackOverflow` where that call does:
         ///   where `calls` more nested ones, or a frame up to slot `slots` of the function's own,
@@ -267,8 +293,23 @@ macro_rules! define_instructions {
             MemoryGrow { dst: Reg, delta: Reg },
             MemoryCopy { dst: Reg, src: Reg, len: Reg },
             MemoryFill { dst: Reg, value: Reg, len: Reg },
-            GlobalGet { dst: Reg, cell: u16 },
-            GlobalSet { src: Reg, cell: u16 },
+            MemoryInit { dst: Reg, src: Reg, len: Reg },
+            TableGet { dst: Reg, index: Reg, table: u16 },
+            TableSet { index: Reg, value: Reg, table: u16 },
+            TableSize { dst: Reg, table: u16 },
+            TableGrow { dst: Reg, value: Reg, delta: Reg },
+            TableFill { dst: Reg, value: Reg, len: Reg },
+            TableCopy { dst: Reg, src: Reg, len: Reg },
+            TableInit { dst: Reg, src: Reg, len: Reg },
+            ElemDrop { segment: u32 },
+            DataDrop { segment: u32 },
+            Objects { table: u16, source: u32 },
+            I64MulWideS { dst: Reg, lhs: Reg, rhs: Reg },
+            I64MulWideU { dst: Reg, lhs: Reg, rhs: Reg },
+            I64Add128 { dst: Reg, lhs: Reg, rhs: Reg },
+            I64Sub128 { dst: Reg, lhs: Reg, rhs: Reg },
+            GlobalGet { dst: Reg, cell: u32 },
+            GlobalSet { src: Reg, cell: u32 },
             Br { target: Target },
             BrEqz { cond: Reg, target: Target },
             BrNez { cond: Reg, target: Target },
@@ -276,13 +317,15 @@ macro_rules! define_instructions {
                 $c_var { lhs: Reg, rhs: Reg, target: u16 },
                 $ci_var { lhs: Reg, rhs: i16, target: u16 },
             )*
-            BrTable { index: Reg, len: u16 },
-            Call { func: u16, base: Reg },
+            BrTable { index: Reg, len: u32 },
+            Call { func: u32, base: Reg },
             CallIndirect { sig: u16, base: Reg, index: Reg },
-            CallHost { import: u16, base: Reg },
-            ReturnCall { func: u16, base: Reg },
+            CallTable { sig: u16, base: Reg, index: Reg },
+            CallHost { import: u32, base: Reg },
+            ReturnCall { func: u32, base: Reg },
             ReturnCallIndirect { sig: u16, base: Reg, index: Reg },
-            ReturnCallHost { import: u16, base: Reg },
+            ReturnCallTable { sig: u16, base: Reg, index: Reg },
+            ReturnCallHost { import: u32, base: Reg },
             HelperRoom { calls: u16, slots: u16 },
             DivSRoom { lhs: Reg, rhs: Reg, slots: u16 },
             Fuel { cost: u32 },
@@ -519,6 +562,21 @@ macro_rules! define_instructions {
                     Self::MemoryGrow { dst, delta } => Family::MemoryGrow { dst, delta },
                     Self::MemoryCopy { dst, src, len } => Family::MemoryCopy { dst, src, len },
                     Self::MemoryFill { dst, value, len } => Family::MemoryFill { dst, value, len },
+                    Self::MemoryInit { dst, src, len } => Family::MemoryInit { dst, src, len },
+                    Self::TableGet { dst, index, table } => Family::TableGet { dst, index, table },
+                    Self::TableSet { index, value, table } => Family::TableSet { index, value, table },
+                    Self::TableSize { dst, table } => Family::TableSize { dst, table },
+                    Self::TableGrow { dst, value, delta } => Family::TableGrow { dst, value, delta },
+                    Self::TableFill { dst, value, len } => Family::TableFill { dst, value, len },
+                    Self::TableCopy { dst, src, len } => Family::TableCopy { dst, src, len },
+                    Self::TableInit { dst, src, len } => Family::TableInit { dst, src, len },
+                    Self::ElemDrop { segment } => Family::ElemDrop { segment },
+                    Self::DataDrop { segment } => Family::DataDrop { segment },
+                    Self::Objects { table, source } => Family::Objects { table, source },
+                    Self::I64MulWideS { dst, lhs, rhs } => Family::Wide { op: WideOp::MulS, dst, lhs, rhs },
+                    Self::I64MulWideU { dst, lhs, rhs } => Family::Wide { op: WideOp::MulU, dst, lhs, rhs },
+                    Self::I64Add128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Add, dst, lhs, rhs },
+                    Self::I64Sub128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Sub, dst, lhs, rhs },
                     Self::GlobalGet { dst, cell } => Family::GlobalGet { dst, cell },
                     Self::GlobalSet { src, cell } => Family::GlobalSet { src, cell },
                     Self::Br { target } => Family::Br { target },
@@ -535,10 +593,14 @@ macro_rules! define_instructions {
                     Self::BrTable { index, len } => Family::BrTable { index, len },
                     Self::Call { func, base } => Family::Call { func, base },
                     Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
+                    Self::CallTable { sig, base, index } => Family::CallTable { sig, base, index },
                     Self::CallHost { import, base } => Family::CallHost { import, base },
                     Self::ReturnCall { func, base } => Family::ReturnCall { func, base },
                     Self::ReturnCallIndirect { sig, base, index } => {
                         Family::ReturnCallIndirect { sig, base, index }
+                    }
+                    Self::ReturnCallTable { sig, base, index } => {
+                        Family::ReturnCallTable { sig, base, index }
                     }
                     Self::ReturnCallHost { import, base } => Family::ReturnCallHost { import, base },
                     Self::HelperRoom { calls, slots } => Family::HelperRoom { calls, slots },
@@ -560,6 +622,9 @@ macro_rules! define_instructions {
                     | Self::Select64 { dst, .. }
                     | Self::MemorySize { dst }
                     | Self::MemoryGrow { dst, .. }
+                    | Self::TableGet { dst, .. }
+                    | Self::TableSize { dst, .. }
+                    | Self::TableGrow { dst, .. }
                     | Self::GlobalGet { dst, .. } => *dst = reg,
                     $( Self::$u_var { dst, .. } => *dst = reg, )*
                     $( Self::$w_var { dst, .. } => *dst = reg, )*
@@ -573,6 +638,18 @@ macro_rules! define_instructions {
                     Self::Offset { .. }
                     | Self::MemoryCopy { .. }
                     | Self::MemoryFill { .. }
+                    | Self::MemoryInit { .. }
+                    | Self::TableSet { .. }
+                    | Self::TableFill { .. }
+                    | Self::TableCopy { .. }
+                    | Self::TableInit { .. }
+                    | Self::ElemDrop { .. }
+                    | Self::DataDrop { .. }
+                    | Self::Objects { .. }
+                    | Self::I64MulWideS { .. }
+                    | Self::I64MulWideU { .. }
+                    | Self::I64Add128 { .. }
+                    | Self::I64Sub128 { .. }
                     | Self::GlobalSet { .. }
                     | Self::Br { .. }
                     | Self::BrEqz { .. }
@@ -580,9 +657,11 @@ macro_rules! define_instructions {
                     | Self::BrTable { .. }
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
+                    | Self::CallTable { .. }
                     | Self::CallHost { .. }
                     | Self::ReturnCall { .. }
                     | Self::ReturnCallIndirect { .. }
+                    | Self::ReturnCallTable { .. }
                     | Self::ReturnCallHost { .. }
                     | Self::HelperRoom { .. }
                     | Self::DivSRoom { .. }
@@ -617,14 +696,31 @@ macro_rules! define_instructions {
                     | Self::MemoryGrow { .. }
                     | Self::MemoryCopy { .. }
                     | Self::MemoryFill { .. }
+                    | Self::MemoryInit { .. }
+                    | Self::TableGet { .. }
+                    | Self::TableSet { .. }
+                    | Self::TableSize { .. }
+                    | Self::TableGrow { .. }
+                    | Self::TableFill { .. }
+                    | Self::TableCopy { .. }
+                    | Self::TableInit { .. }
+                    | Self::ElemDrop { .. }
+                    | Self::DataDrop { .. }
+                    | Self::Objects { .. }
+                    | Self::I64MulWideS { .. }
+                    | Self::I64MulWideU { .. }
+                    | Self::I64Add128 { .. }
+                    | Self::I64Sub128 { .. }
                     | Self::GlobalGet { .. }
                     | Self::GlobalSet { .. }
                     | Self::BrTable { .. }
                     | Self::Call { .. }
                     | Self::CallIndirect { .. }
+                    | Self::CallTable { .. }
                     | Self::CallHost { .. }
                     | Self::ReturnCall { .. }
                     | Self::ReturnCallIndirect { .. }
+                    | Self::ReturnCallTable { .. }
                     | Self::ReturnCallHost { .. }
                     | Self::HelperRoom { .. }
                     | Self::DivSRoom { .. }
@@ -677,14 +773,28 @@ impl Instruction {
             | Family::MemoryGrow { .. }
             | Family::MemoryCopy { .. }
             | Family::MemoryFill { .. }
+            | Family::MemoryInit { .. }
+            | Family::TableGet { .. }
+            | Family::TableSet { .. }
+            | Family::TableSize { .. }
+            | Family::TableGrow { .. }
+            | Family::TableFill { .. }
+            | Family::TableCopy { .. }
+            | Family::TableInit { .. }
+            | Family::ElemDrop { .. }
+            | Family::DataDrop { .. }
+            | Family::Objects { .. }
+            | Family::Wide { .. }
             | Family::GlobalGet { .. }
             | Family::GlobalSet { .. }
             | Family::BrTable { .. }
             | Family::Call { .. }
             | Family::CallIndirect { .. }
+            | Family::CallTable { .. }
             | Family::CallHost { .. }
             | Family::ReturnCall { .. }
             | Family::ReturnCallIndirect { .. }
+            | Family::ReturnCallTable { .. }
             | Family::ReturnCallHost { .. }
             | Family::HelperRoom { .. }
             | Family::DivSRoom { .. }
@@ -708,6 +818,20 @@ impl Instruction {
         )
     }
 
+    /// Whether an `Objects` record that names what this instruction works on follows it.
+    pub(crate) fn has_objects(&self) -> bool {
+        matches!(
+            self,
+            Self::MemoryInit { .. }
+                | Self::TableGrow { .. }
+                | Self::TableFill { .. }
+                | Self::TableCopy { .. }
+                | Self::TableInit { .. }
+                | Self::CallTable { .. }
+                | Self::ReturnCallTable { .. }
+        )
+    }
+
     /// Every register operand with its type and what the instruction does with it. The `base` of the
     /// calls and of `Return` is a position in the frame that may equal its size, not a register
     /// operand: [`crate::v2::Module::accesses`] has the registers from there on too.
@@ -718,9 +842,22 @@ impl Instruction {
             Rhs::Reg(reg) => Some((reg, ty, Read)),
             Rhs::Imm(_) => None,
         };
+        // the second pair of a 128-bit number; past the last register there is no frame that has it
+        let upper = |pair: Reg, access| Some((pair.saturating_add(2), I64, access));
+        let second = if let Family::Wide { op, dst, lhs, rhs } = self.family() {
+            match op {
+                WideOp::MulS | WideOp::MulU => [upper(dst, Write), None, None],
+                WideOp::Add | WideOp::Sub => {
+                    [upper(dst, Write), upper(lhs, Read), upper(rhs, Read)]
+                }
+            }
+        } else {
+            [None; 3]
+        };
         let operands = match self.family() {
             Family::Const { dst, .. }
             | Family::MemorySize { dst }
+            | Family::TableSize { dst, .. }
             | Family::GlobalGet { dst, .. } => [Some((dst, I32, Write)), None, None],
             Family::Move { dst, src } | Family::Unary { dst, src, .. } => {
                 [Some((dst, I32, Write)), Some((src, I32, Read)), None]
@@ -774,12 +911,31 @@ impl Instruction {
             Family::MemoryGrow { dst, delta } => {
                 [Some((dst, I32, Write)), Some((delta, I32, Read)), None]
             }
-            Family::MemoryCopy { dst, src, len } => {
+            Family::MemoryCopy { dst, src, len }
+            | Family::MemoryInit { dst, src, len }
+            | Family::TableCopy { dst, src, len }
+            | Family::TableInit { dst, src, len } => {
                 [dst, src, len].map(|reg| Some((reg, I32, Read)))
             }
-            Family::MemoryFill { dst, value, len } => {
+            Family::MemoryFill { dst, value, len } | Family::TableFill { dst, value, len } => {
                 [dst, value, len].map(|reg| Some((reg, I32, Read)))
             }
+            Family::TableGet { dst, index, .. } => {
+                [Some((dst, I32, Write)), Some((index, I32, Read)), None]
+            }
+            Family::TableSet { index, value, .. } => {
+                [Some((index, I32, Read)), Some((value, I32, Read)), None]
+            }
+            Family::TableGrow { dst, value, delta } => [
+                Some((dst, I32, Write)),
+                Some((value, I32, Read)),
+                Some((delta, I32, Read)),
+            ],
+            Family::Wide { dst, lhs, rhs, .. } => [
+                Some((dst, I64, Write)),
+                Some((lhs, I64, Read)),
+                Some((rhs, I64, Read)),
+            ],
             Family::GlobalSet { src, .. } => [Some((src, I32, Read)), None, None],
             Family::BrEqz { cond, .. } | Family::BrNez { cond, .. } => {
                 [Some((cond, I32, Read)), None, None]
@@ -792,8 +948,13 @@ impl Instruction {
             }
             Family::BrTable { index, .. }
             | Family::CallIndirect { index, .. }
-            | Family::ReturnCallIndirect { index, .. } => [Some((index, I32, Read)), None, None],
+            | Family::CallTable { index, .. }
+            | Family::ReturnCallIndirect { index, .. }
+            | Family::ReturnCallTable { index, .. } => [Some((index, I32, Read)), None, None],
             Family::Offset { .. }
+            | Family::Objects { .. }
+            | Family::ElemDrop { .. }
+            | Family::DataDrop { .. }
             | Family::Br { .. }
             | Family::Call { .. }
             | Family::CallHost { .. }
@@ -804,182 +965,8 @@ impl Instruction {
             | Family::Return { .. }
             | Family::Trap { .. } => [None; 3],
         };
-        operands.into_iter().flatten()
+        operands.into_iter().chain(second).flatten()
     }
-}
-
-/// The right operand of a binary operation or a compare-branch: a register, or the immediate
-/// of the `…Imm` form, sign-extended to the operation's width.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum Rhs {
-    Reg(Reg),
-    Imm(i16),
-}
-
-/// Where a load or store takes its offset from.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum MemoryOffset {
-    /// The instruction's own field.
-    Short(u16),
-    /// The `Offset` record that follows the instruction.
-    Long,
-}
-
-/// An [`Instruction`] by its family: the arithmetic, memory and compare-branch instructions
-/// carry their operation instead of one variant per operation and form.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum Family {
-    Const {
-        dst: Reg,
-        value: u32,
-    },
-    Move {
-        dst: Reg,
-        src: Reg,
-    },
-    Move64 {
-        dst: Reg,
-        src: Reg,
-    },
-    Unary {
-        op: UnaryOp,
-        dst: Reg,
-        src: Reg,
-    },
-    Unary64 {
-        op: UnaryOp64,
-        dst: Reg,
-        src: Reg,
-    },
-    Binary {
-        op: BinaryOp,
-        dst: Reg,
-        lhs: Reg,
-        rhs: Rhs,
-    },
-    /// On i64 operands; a comparison's `dst` is one i32 register.
-    Binary64 {
-        op: BinaryOp,
-        dst: Reg,
-        lhs: Reg,
-        rhs: Rhs,
-    },
-    Select {
-        dst: Reg,
-        src: Reg,
-        cond: Reg,
-    },
-    Select64 {
-        dst: Reg,
-        src: Reg,
-        cond: Reg,
-    },
-    Load {
-        op: LoadOp,
-        dst: Reg,
-        base: Reg,
-        offset: MemoryOffset,
-    },
-    Store {
-        op: StoreOp,
-        src: Reg,
-        base: Reg,
-        offset: MemoryOffset,
-    },
-    Offset {
-        value: u32,
-    },
-    MemorySize {
-        dst: Reg,
-    },
-    MemoryGrow {
-        dst: Reg,
-        delta: Reg,
-    },
-    MemoryCopy {
-        dst: Reg,
-        src: Reg,
-        len: Reg,
-    },
-    MemoryFill {
-        dst: Reg,
-        value: Reg,
-        len: Reg,
-    },
-    GlobalGet {
-        dst: Reg,
-        cell: u16,
-    },
-    GlobalSet {
-        src: Reg,
-        cell: u16,
-    },
-    Br {
-        target: Target,
-    },
-    BrEqz {
-        cond: Reg,
-        target: Target,
-    },
-    BrNez {
-        cond: Reg,
-        target: Target,
-    },
-    BrCmp {
-        op: CmpOp,
-        lhs: Reg,
-        rhs: Rhs,
-        target: Target,
-    },
-    BrTable {
-        index: Reg,
-        len: u16,
-    },
-    Call {
-        func: u16,
-        base: Reg,
-    },
-    CallIndirect {
-        sig: u16,
-        base: Reg,
-        index: Reg,
-    },
-    CallHost {
-        import: u16,
-        base: Reg,
-    },
-    ReturnCall {
-        func: u16,
-        base: Reg,
-    },
-    ReturnCallIndirect {
-        sig: u16,
-        base: Reg,
-        index: Reg,
-    },
-    ReturnCallHost {
-        import: u16,
-        base: Reg,
-    },
-    HelperRoom {
-        calls: u16,
-        slots: u16,
-    },
-    DivSRoom {
-        lhs: Reg,
-        rhs: Reg,
-        slots: u16,
-    },
-    Fuel {
-        cost: u32,
-    },
-    Return {
-        base: Reg,
-        count: u16,
-    },
-    Trap {
-        code: TrapCode,
-    },
 }
 
 impl BinaryOp {
@@ -1023,256 +1010,6 @@ impl CmpOp {
             Self::LeU => Self::GtU,
             Self::GeS => Self::LtS,
             Self::GeU => Self::LtU,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    macro_rules! check_families {
-        (
-            unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
-            unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
-            binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
-            compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
-            load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
-            store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
-        ) => {
-            $(
-                assert_eq!(
-                    Instruction::$u_var { dst: 1, src: 2 }.family(),
-                    Family::Unary { op: UnaryOp::$u_op, dst: 1, src: 2 },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$w_var { dst: 1, src: 2 }.family(),
-                    Family::Unary64 { op: UnaryOp64::$w_op, dst: 1, src: 2 },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$q_var { dst: 1, lhs: 2, rhs: 3 }.family(),
-                    Family::Binary64 { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Reg(3) },
-                );
-                assert_eq!(
-                    Instruction::$qi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
-                    Family::Binary64 { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Imm(-3) },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$l_var { dst: 1, base: 2, offset: 3 }.family(),
-                    Family::Load { op: LoadOp::$l_var, dst: 1, base: 2, offset: MemoryOffset::Short(3) },
-                );
-                assert_eq!(
-                    Instruction::$ll_var { dst: 1, base: 2 }.family(),
-                    Family::Load { op: LoadOp::$l_var, dst: 1, base: 2, offset: MemoryOffset::Long },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$s_var { src: 1, base: 2, offset: 3 }.family(),
-                    Family::Store { op: StoreOp::$s_var, src: 1, base: 2, offset: MemoryOffset::Short(3) },
-                );
-                assert_eq!(
-                    Instruction::$sl_var { src: 1, base: 2 }.family(),
-                    Family::Store { op: StoreOp::$s_var, src: 1, base: 2, offset: MemoryOffset::Long },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$b_var { dst: 1, lhs: 2, rhs: 3 }.family(),
-                    Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Reg(3) },
-                );
-                assert_eq!(
-                    Instruction::$bi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
-                    Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Imm(-3) },
-                );
-            )*
-            $(
-                assert_eq!(
-                    Instruction::$c_var { lhs: 1, rhs: 2, target: 3 }.family(),
-                    Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Reg(2), target: 3 },
-                );
-                assert_eq!(
-                    Instruction::$ci_var { lhs: 1, rhs: -2, target: 3 }.family(),
-                    Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Imm(-2), target: 3 },
-                );
-            )*
-        };
-    }
-
-    #[test]
-    fn every_instruction_names_its_family_and_operation() {
-        for_each_instruction_family!(check_families);
-        for (instruction, family) in [
-            (
-                Instruction::Const { dst: 1, value: 7 },
-                Family::Const { dst: 1, value: 7 },
-            ),
-            (
-                Instruction::Move { dst: 1, src: 2 },
-                Family::Move { dst: 1, src: 2 },
-            ),
-            (
-                Instruction::Select {
-                    dst: 1,
-                    src: 2,
-                    cond: 3,
-                },
-                Family::Select {
-                    dst: 1,
-                    src: 2,
-                    cond: 3,
-                },
-            ),
-            (
-                Instruction::Move64 { dst: 1, src: 2 },
-                Family::Move64 { dst: 1, src: 2 },
-            ),
-            (
-                Instruction::Select64 {
-                    dst: 1,
-                    src: 2,
-                    cond: 3,
-                },
-                Family::Select64 {
-                    dst: 1,
-                    src: 2,
-                    cond: 3,
-                },
-            ),
-            (
-                Instruction::Offset { value: 7 },
-                Family::Offset { value: 7 },
-            ),
-            (
-                Instruction::MemorySize { dst: 1 },
-                Family::MemorySize { dst: 1 },
-            ),
-            (
-                Instruction::MemoryGrow { dst: 1, delta: 2 },
-                Family::MemoryGrow { dst: 1, delta: 2 },
-            ),
-            (
-                Instruction::MemoryCopy {
-                    dst: 1,
-                    src: 2,
-                    len: 3,
-                },
-                Family::MemoryCopy {
-                    dst: 1,
-                    src: 2,
-                    len: 3,
-                },
-            ),
-            (
-                Instruction::MemoryFill {
-                    dst: 1,
-                    value: 2,
-                    len: 3,
-                },
-                Family::MemoryFill {
-                    dst: 1,
-                    value: 2,
-                    len: 3,
-                },
-            ),
-            (
-                Instruction::GlobalGet { dst: 1, cell: 2 },
-                Family::GlobalGet { dst: 1, cell: 2 },
-            ),
-            (
-                Instruction::GlobalSet { src: 1, cell: 2 },
-                Family::GlobalSet { src: 1, cell: 2 },
-            ),
-            (
-                Instruction::Call { func: 1, base: 2 },
-                Family::Call { func: 1, base: 2 },
-            ),
-            (
-                Instruction::CallIndirect {
-                    sig: 1,
-                    base: 2,
-                    index: 3,
-                },
-                Family::CallIndirect {
-                    sig: 1,
-                    base: 2,
-                    index: 3,
-                },
-            ),
-            (
-                Instruction::CallHost { import: 1, base: 2 },
-                Family::CallHost { import: 1, base: 2 },
-            ),
-            (
-                Instruction::ReturnCall { func: 1, base: 2 },
-                Family::ReturnCall { func: 1, base: 2 },
-            ),
-            (
-                Instruction::ReturnCallIndirect {
-                    sig: 1,
-                    base: 2,
-                    index: 3,
-                },
-                Family::ReturnCallIndirect {
-                    sig: 1,
-                    base: 2,
-                    index: 3,
-                },
-            ),
-            (
-                Instruction::ReturnCallHost { import: 1, base: 2 },
-                Family::ReturnCallHost { import: 1, base: 2 },
-            ),
-            (
-                Instruction::HelperRoom { calls: 1, slots: 2 },
-                Family::HelperRoom { calls: 1, slots: 2 },
-            ),
-            (
-                Instruction::DivSRoom {
-                    lhs: 1,
-                    rhs: 2,
-                    slots: 3,
-                },
-                Family::DivSRoom {
-                    lhs: 1,
-                    rhs: 2,
-                    slots: 3,
-                },
-            ),
-            (Instruction::Fuel { cost: 7 }, Family::Fuel { cost: 7 }),
-            (Instruction::Br { target: 4 }, Family::Br { target: 4 }),
-            (
-                Instruction::BrEqz { cond: 1, target: 4 },
-                Family::BrEqz { cond: 1, target: 4 },
-            ),
-            (
-                Instruction::BrNez { cond: 1, target: 4 },
-                Family::BrNez { cond: 1, target: 4 },
-            ),
-            (
-                Instruction::BrTable { index: 1, len: 3 },
-                Family::BrTable { index: 1, len: 3 },
-            ),
-            (
-                Instruction::Return { base: 1, count: 2 },
-                Family::Return { base: 1, count: 2 },
-            ),
-            (
-                Instruction::Trap {
-                    code: TrapCode::UnreachableCodeReached,
-                },
-                Family::Trap {
-                    code: TrapCode::UnreachableCodeReached,
-                },
-            ),
-        ] {
-            assert_eq!(instruction.family(), family);
         }
     }
 }

@@ -218,8 +218,8 @@ pub fn helper_cases() -> Vec<Case> {
     cases
 }
 
-/// Functions of more instructions than a compare-branch reaches across: the last one in every
-/// module, the others in a [careful](crate::v2::Care::Careful) one.
+/// Functions of more instructions than a compare-branch reaches across: the first one in a
+/// [careful](crate::v2::Care::Careful) module, the others in every one.
 pub fn long_cases() -> Vec<Case> {
     let chain = |step: &str, count: usize| step.repeat(count);
     let additions = chain("i64.const 3 i64.add ", 40_000);
@@ -263,6 +263,18 @@ pub fn long_cases() -> Vec<Case> {
             name: "70,000 steps".into(),
             wat: down(&far(&steps)),
             inputs: vec![vec![3, 1], vec![3, 101]],
+        },
+        Case {
+            name: "a br_table of 70,000 targets".into(),
+            wat: format!(
+                r#"(module (func (export "main") (param i32) (result i32)
+                  block block block local.get 0 br_table {}1 2 end
+                  i32.const 5 return end i32.const 6 return end i32.const 7))"#,
+                "0 ".repeat(69_999)
+            ),
+            inputs: [0, 65_536, 69_998, 69_999, 70_000, -1]
+                .map(|index| vec![index])
+                .into(),
         },
     ]
 }

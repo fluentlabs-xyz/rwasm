@@ -26,8 +26,6 @@ pub enum Error {
     ModuleTooLarge,
     /// A function needs more registers than a `u16` register operand names.
     TooManyRegisters { registers: usize },
-    /// An active element segment reaches outside the table.
-    ElementSegmentOutOfRange { segment: usize },
     /// v1's compiler, which says how much of its stacks each function takes, refuses the module.
     V1(CompilationError),
     /// The bytes are not a v2 module encoding.
@@ -38,9 +36,9 @@ pub enum Error {
     ParamCount { expected: u16, given: usize },
     /// The number of result words given differs from the entry function's.
     ResultCount { expected: u16, given: usize },
-    /// The module could not be instantiated: its initial memory costs more than the fuel limit.
-    /// Nothing was consumed.
-    Instantiation(TrapCode),
+    /// The module could not be instantiated: its initial memory costs more than the fuel limit, or
+    /// one of its active segments does not fit. `consumed` is the fuel that it took before that.
+    Instantiation { code: TrapCode, consumed: u64 },
     /// Execution trapped.
     Trap(TrapCode),
     /// A run of a [plain](crate::v2::Care::Plain) module came to where v1's stacks might end inside
@@ -62,6 +60,8 @@ pub enum DecodeError {
     UnknownValueType(u8),
     UnknownMetering(u8),
     UnknownCare(u8),
+    /// Whether the module can be instantiated.
+    UnknownInstantiation(u8),
     /// The kind of an import's fuel schedule.
     UnknownSchedule(u8),
     /// A field the instruction does not use holds a nonzero value.
@@ -73,7 +73,6 @@ pub enum DecodeError {
 /// The rule of the module check a module breaks.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum CheckError {
-    NoFunctions,
     EntryOutOfRange {
         entry: u32,
         functions: usize,
@@ -82,8 +81,14 @@ pub enum CheckError {
     SignatureTooLarge {
         signature: usize,
     },
+    /// The instantiation of the module ends with a trap that no segment causes.
+    InstantiationTrap,
     /// An import names no signature of the module.
     ImportSignatureOutOfRange {
+        import: usize,
+    },
+    /// An import takes or returns a reference, which the host cannot read or make.
+    ImportReference {
         import: usize,
     },
     /// What an import costs: it stands in a module that is not metered, can exceed
@@ -108,9 +113,19 @@ pub enum CheckError {
     DataSegmentOutOfRange {
         segment: usize,
     },
-    /// A table entry names no function of the module.
-    TableEntryOutOfRange {
-        entry: usize,
+    /// A table has more entries than its limit, a limit above [`crate::N_MAX_TABLE_SIZE`], or a
+    /// reference to no function of the module.
+    Table {
+        table: usize,
+    },
+    /// An element segment has some of the entries that it declares and not all, or a reference to
+    /// no function of the module.
+    ElementSegment {
+        segment: usize,
+    },
+    /// A passive data segment has some of the bytes that it declares and not all.
+    DataSegment {
+        segment: usize,
     },
     Function {
         function: u32,
@@ -153,8 +168,8 @@ pub enum FunctionRule {
         pc: usize,
         target: u32,
     },
-    /// A branch jumps to an `Offset` record.
-    TargetIsOffset {
+    /// A branch jumps to an `Offset` or `Objects` record.
+    TargetIsRecord {
         pc: usize,
         target: u32,
     },
@@ -168,7 +183,7 @@ pub enum FunctionRule {
     /// A direct call names no function of the module.
     CalleeOutOfRange {
         pc: usize,
-        func: u16,
+        func: u32,
     },
     /// An indirect call, or the callee of a direct one, names no signature of the module.
     CallSignatureOutOfRange {
@@ -178,7 +193,7 @@ pub enum FunctionRule {
     /// A call of the host names no import of the module.
     ImportOutOfRange {
         pc: usize,
-        import: u16,
+        import: u32,
     },
     /// The params or the results of a call reach outside the caller's frame.
     CallOutOfRange {
@@ -186,7 +201,7 @@ pub enum FunctionRule {
     },
     GlobalOutOfRange {
         pc: usize,
-        cell: u16,
+        cell: u32,
     },
     /// The long form of a load or store is not followed by its `Offset` record.
     MissingOffset {
@@ -194,6 +209,23 @@ pub enum FunctionRule {
     },
     /// An `Offset` record does not follow the long form of a load or store.
     StrayOffset {
+        pc: usize,
+    },
+    /// An instruction on a table or a segment, or an `Objects` record, names no table of the module.
+    TableOutOfRange {
+        pc: usize,
+        table: u32,
+    },
+    SegmentOutOfRange {
+        pc: usize,
+        segment: u32,
+    },
+    /// An instruction that takes one is not followed by its `Objects` record.
+    MissingObjects {
+        pc: usize,
+    },
+    /// An `Objects` record follows no instruction that takes one, or names what that has none of.
+    StrayObjects {
         pc: usize,
     },
     /// A test for a helper stands in a module that is not careful, or asks for more than the
@@ -257,9 +289,6 @@ impl fmt::Display for Error {
             Self::TooManyRegisters { registers } => {
                 write!(f, "function needs {registers} registers, above 65535")
             }
-            Self::ElementSegmentOutOfRange { segment } => {
-                write!(f, "element segment {segment} reaches outside the table")
-            }
             Self::V1(err) => write!(f, "rwasm v1 refuses the module: {err}"),
             Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),
             Self::Check(err) => write!(f, "rwasm v2 module fails the module check ({err:?})"),
@@ -269,7 +298,7 @@ impl fmt::Display for Error {
             Self::ResultCount { expected, given } => {
                 write!(f, "entry returns {expected} result words, {given} given")
             }
-            Self::Instantiation(code) => write!(f, "instantiation failed: {code}"),
+            Self::Instantiation { code, .. } => write!(f, "instantiation failed: {code}"),
             Self::Trap(code) => write!(f, "{code}"),
             Self::NeedsCare { calls, slots } => write!(
                 f,

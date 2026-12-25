@@ -203,7 +203,7 @@ fn every_operator_costs_what_it_does_on_v1() {
         "block local.get 0 br_table 0 0 end",
         "local.get 0 return",
         "call $callee",
-        "i32.const 0 call_indirect (type $callee)",
+        "i32.const 0 call_indirect $fixed (type $callee)",
         "call $host_fuel drop",
         "memory.size drop",
         "i32.const 0 memory.grow drop",
@@ -217,6 +217,26 @@ fn every_operator_costs_what_it_does_on_v1() {
         "local.get 1 f64.reinterpret_i64 i64.reinterpret_f64 drop",
         "f64.const 1 f32.demote_f64 drop",
         "f32.const 1 f64.promote_f32 drop",
+        "local.get 0 local.get 0 local.get 0 memory.init $data",
+        "data.drop $data",
+        "ref.null func drop",
+        "ref.func $callee drop",
+        "ref.func $callee ref.is_null drop",
+        "ref.null func ref.null func local.get 0 select (result funcref) drop",
+        "i32.const 0 table.get $t drop",
+        "i32.const 0 ref.func $callee table.set $t",
+        "table.size $t drop",
+        "table.size $fixed drop",
+        "ref.null func local.get 0 table.grow $t drop",
+        "i32.const 0 ref.null func local.get 0 table.fill $t",
+        "i32.const 0 i32.const 0 local.get 0 table.copy $t $fixed",
+        "i32.const 0 i32.const 0 local.get 0 table.init $t $elements",
+        "elem.drop $elements",
+        "i32.const 0 call_indirect $t (type $callee)",
+        "local.get 1 local.get 1 i64.mul_wide_s drop drop",
+        "local.get 1 local.get 1 i64.mul_wide_u drop drop",
+        "local.get 1 local.get 1 local.get 1 local.get 1 i64.add128 drop drop",
+        "local.get 1 local.get 1 local.get 1 local.get 1 i64.sub128 drop drop",
     ]
     .map(Into::into)
     .into();
@@ -289,7 +309,9 @@ fn every_operator_costs_what_it_does_on_v1() {
     for body in &bodies {
         let wat = format!(
             r#"(module (import "host" "fuel" (func $host_fuel (result i64)))
-              (type $callee (func)) (memory 1) (table funcref (elem $callee))
+              (type $callee (func)) (memory 1) (data $data "ab")
+              (table $fixed funcref (elem $callee)) (table $t funcref (elem $callee))
+              (elem $elements func $callee)
               (global (mut i32) (i32.const 1)) (global (mut i64) (i64.const 1))
               (func $callee (type $callee))
               (func (export "main") (param i32) (result i32) (local i64)
