@@ -26,6 +26,7 @@ pub struct Assembly {
 pub fn assemble(functions: Vec<Assembly>) -> Result<Module, CheckError> {
     let words = |count: u16| vec![I32; count.into()];
     Module::from_parts(Parts {
+        entries: vec![Some(0)],
         signatures: functions
             .iter()
             .map(|function| Signature::new(words(function.params), words(function.results)))
