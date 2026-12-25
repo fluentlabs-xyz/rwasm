@@ -101,6 +101,57 @@ fn operators() -> Vec<Case> {
     cases
 }
 
+/// Rotations whose result, value and count share registers in each way that a module has: the result
+/// replaces the value, the count or neither, the count is the value itself, and each of the two is
+/// a local or on the stack.
+fn rotations() -> Vec<Case> {
+    let inputs: Vec<Vec<i32>> = [
+        (0x0123_4567_89ab_cdef, 1),
+        (0x0123_4567_89ab_cdef, 32),
+        (-0x7edc_ba98_7654_3210, 33),
+        (0x0123_4567_89ab_cdef, 63),
+        (i64::MIN, 64),
+        (1, -1),
+    ]
+    .iter()
+    .map(|&(a, b)| words(&[a, b]))
+    .collect();
+    let values = ["local.get $a", "local.get $a i64.const 1 i64.xor"];
+    let counts = [
+        "local.get $b",
+        "local.get $a",
+        "local.get $b i64.const 31 i64.add",
+        "i64.const 1",
+        "i64.const 32",
+        "i64.const 45",
+    ];
+    let mut cases = Vec::new();
+    for op in ["rotl", "rotr"] {
+        for (place, put) in [
+            ("over its value", "local.set $a local.get $a"),
+            ("over its count", "local.set $b local.get $b"),
+            ("on the stack", ""),
+        ] {
+            let steps: String = values
+                .iter()
+                .flat_map(|value| counts.iter().map(move |count| (value, count)))
+                .map(|(value, count)| {
+                    format!(
+                        "{value} {count} i64.{op} {put}
+                         local.get $r i64.xor i64.const 0x100000001b3 i64.mul local.set $r\n"
+                    )
+                })
+                .collect();
+            cases.push(Case {
+                name: format!("i64.{op} {place}"),
+                wat: wide(&format!("{steps} local.get $r")),
+                inputs: inputs.clone(),
+            });
+        }
+    }
+    cases
+}
+
 fn translation() -> Vec<Case> {
     let inputs: Vec<Vec<i32>> = [(5, 7), (-1, 1 << 40), (1 << 33, 3), (i64::MIN, -2), (0, 0)]
         .iter()
@@ -236,5 +287,6 @@ fn translation() -> Vec<Case> {
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = operators();
     cases.extend(translation());
+    cases.extend(rotations());
     cases
 }

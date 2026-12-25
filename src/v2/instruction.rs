@@ -1,4 +1,4 @@
-use crate::TrapCode;
+use crate::{v2::Error, TrapCode};
 use core::mem::size_of;
 
 /// A register of a function's frame: `r0..r(params-1)` are the parameters, then the declared
@@ -595,17 +595,20 @@ macro_rules! define_instructions {
                 true
             }
 
-            /// Redirects the branch target of this instruction; `false` for one that has none. A
-            /// compare-branch keeps the low half of `to`: it stands only in a function that has no
-            /// target above that.
-            pub(crate) fn set_target(&mut self, to: Target) -> bool {
+            /// Redirects the branch target of this instruction; `false` for one that has none.
+            ///
+            /// # Errors
+            ///
+            /// It is a compare-branch, and `to` does not fit the 16 bits of its target.
+            pub(crate) fn set_target(&mut self, to: Target) -> Result<bool, Error> {
+                let near = u16::try_from(to).map_err(|_| Error::TargetOutOfReach { target: to });
                 match self {
                     Self::Br { target }
                     | Self::BrEqz { target, .. }
                     | Self::BrNez { target, .. } => *target = to,
                     $(
-                        Self::$c_var { target, .. } => *target = to as u16,
-                        Self::$ci_var { target, .. } => *target = to as u16,
+                        Self::$c_var { target, .. } => *target = near?,
+                        Self::$ci_var { target, .. } => *target = near?,
                     )*
                     Self::Const { .. }
                     | Self::Move { .. }
@@ -630,19 +633,19 @@ macro_rules! define_instructions {
                     | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
                     | Self::Return { .. }
-                    | Self::Trap { .. } => return false,
-                    $( Self::$u_var { .. } => return false, )*
-                    $( Self::$w_var { .. } => return false, )*
+                    | Self::Trap { .. } => return Ok(false),
+                    $( Self::$u_var { .. } => return Ok(false), )*
+                    $( Self::$w_var { .. } => return Ok(false), )*
                     $(
                         Self::$b_var { .. }
                         | Self::$bi_var { .. }
                         | Self::$q_var { .. }
-                        | Self::$qi_var { .. } => return false,
+                        | Self::$qi_var { .. } => return Ok(false),
                     )*
-                    $( Self::$l_var { .. } | Self::$ll_var { .. } => return false, )*
-                    $( Self::$s_var { .. } | Self::$sl_var { .. } => return false, )*
+                    $( Self::$l_var { .. } | Self::$ll_var { .. } => return Ok(false), )*
+                    $( Self::$s_var { .. } | Self::$sl_var { .. } => return Ok(false), )*
                 }
-                true
+                Ok(true)
             }
         }
     };

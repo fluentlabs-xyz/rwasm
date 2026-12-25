@@ -433,9 +433,10 @@ impl<'a> FunctionTranslator<'a> {
         self.code.len() as Target
     }
 
-    fn patch(&mut self, branch: usize, target: Target) {
-        let patched = self.code[branch].set_target(target);
+    fn patch(&mut self, branch: usize, target: Target) -> Result<(), Error> {
+        let patched = self.code[branch].set_target(target)?;
         debug_assert!(patched, "only branches are patched");
+        Ok(())
     }
 
     /// The first register holding `entry`; a constant is written into its slot first.
@@ -791,7 +792,7 @@ impl<'a> FunctionTranslator<'a> {
         frame.kind = FrameKind::Else;
         let params = frame.types.params;
         if let Some(branch) = else_branch {
-            self.patch(branch, target);
+            self.patch(branch, target)?;
         }
         self.stack.truncate(entries);
         self.push_temps(params)?;
@@ -827,7 +828,7 @@ impl<'a> FunctionTranslator<'a> {
                 }
                 let target = self.pin();
                 for &branch in &frame.end_branches {
-                    self.patch(branch, target);
+                    self.patch(branch, target)?;
                 }
                 let mut reachable = self.reachable || !frame.end_branches.is_empty();
                 if let FrameKind::If {
@@ -836,7 +837,7 @@ impl<'a> FunctionTranslator<'a> {
                 {
                     // without `else` the false path reaches the end with the params, which
                     // validation makes the results, already in their slots
-                    self.patch(branch, target);
+                    self.patch(branch, target)?;
                     reachable = true;
                 }
                 self.stack.truncate(frame.entries);
@@ -883,7 +884,7 @@ impl<'a> FunctionTranslator<'a> {
         mut instruction: Instruction,
     ) -> Result<(), Error> {
         if let FrameKind::Loop { head } = self.frames[index].kind {
-            instruction.set_target(head);
+            instruction.set_target(head)?;
             self.emit(instruction)?;
         } else {
             let branch = self.emit(instruction)?;
@@ -920,7 +921,7 @@ impl<'a> FunctionTranslator<'a> {
         let over = self.emit(branch)?;
         self.branch_to(index)?;
         let target = self.pin();
-        self.patch(over, target);
+        self.patch(over, target)?;
         self.charge = None;
         Ok(())
     }
@@ -950,7 +951,7 @@ impl<'a> FunctionTranslator<'a> {
         for (frame, records) in stubs {
             let target = self.pin();
             for record in records {
-                self.patch(record, target);
+                self.patch(record, target)?;
             }
             self.branch_to(frame)?;
         }
