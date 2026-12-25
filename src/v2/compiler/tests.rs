@@ -1118,6 +1118,47 @@ fn the_code_limit_does_not_count_what_a_careful_module_adds() {
     assert!(split(Care::Plain, &wats[1]));
 }
 
+/// The longest function whose comparisons are joined to their branches has a target of 65,535.
+#[test]
+fn a_comparison_is_joined_to_its_branch_as_far_as_its_target_reaches() {
+    let code = |steps| {
+        let steps = "local.get 0 i32.const 3 i32.add local.set 0 ".repeat(steps);
+        let wat = format!(
+            r#"(module (func (export "main") (param i32) (result i32)
+              block local.get 0 i32.const 100 i32.gt_s br_if 0 {steps} end local.get 0))"#
+        );
+        compile(&wat)
+            .unwrap()
+            .entry_function()
+            .unwrap()
+            .code()
+            .to_vec()
+    };
+    let near = code(65_534);
+    let mut joined = BrGtSImm {
+        lhs: 0,
+        rhs: 100,
+        target: 65_535,
+    };
+    assert_eq!((near.len(), near[0]), (65_536, joined));
+    let far = code(65_535);
+    let compares = I32GtSImm {
+        dst: 1,
+        lhs: 0,
+        rhs: 100,
+    };
+    let branches = BrNez {
+        cond: 1,
+        target: 65_537,
+    };
+    assert_eq!((far.len(), &far[..2]), (65_538, &[compares, branches][..]));
+    let refused = joined.set_target(65_536);
+    assert!(
+        matches!(refused, Err(Error::TargetOutOfReach { target: 65_536 })),
+        "{refused:?}"
+    );
+}
+
 #[test]
 fn rejects_a_function_past_the_register_bound() {
     // 50,000 locals, the validator's limit, plus an operand stack 15,536 high

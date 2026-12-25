@@ -439,9 +439,10 @@ impl<'a> FunctionTranslator<'a> {
         self.code.len() as Target
     }
 
-    fn patch(&mut self, branch: usize, target: Target) {
-        let patched = self.code[branch].set_target(target);
+    fn patch(&mut self, branch: usize, target: Target) -> Result<(), Error> {
+        let patched = self.code[branch].set_target(target)?;
         debug_assert!(patched, "only branches are patched");
+        Ok(())
     }
 
     /// The first register holding `entry`; a constant is written into its slot first.

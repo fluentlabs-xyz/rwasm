@@ -26,6 +26,8 @@ pub enum Error {
     ModuleTooLarge,
     /// A function needs more registers than a `u16` register operand names.
     TooManyRegisters { registers: usize },
+    /// A comparison joined to its branch jumps farther than its `u16` target names.
+    TargetOutOfReach { target: u32 },
     /// v1's compiler, which says how much of its stacks each function takes, refuses the module.
     V1(CompilationError),
     /// The bytes are not a v2 module encoding.
@@ -288,6 +290,12 @@ impl fmt::Display for Error {
             Self::ModuleTooLarge => write!(f, "module needs more instructions than its limit"),
             Self::TooManyRegisters { registers } => {
                 write!(f, "function needs {registers} registers, above 65535")
+            }
+            Self::TargetOutOfReach { target } => {
+                write!(
+                    f,
+                    "a comparison branches to instruction {target}, above 65535"
+                )
             }
             Self::V1(err) => write!(f, "rwasm v1 refuses the module: {err}"),
             Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),

@@ -140,10 +140,11 @@ pub(crate) fn compile(
                 allocations = validator.into_allocations();
                 function
             };
-            let (mut function, mut counted) = translate(true)?;
-            if function.code.len() > MAX_JOINED {
-                (function, counted) = translate(false)?;
-            }
+            let (function, counted) = match translate(true) {
+                Ok(joined) if joined.0.code.len() <= MAX_JOINED => joined,
+                Ok(_) | Err(Error::TargetOutOfReach { .. }) => translate(false)?,
+                Err(err) => return Err(err),
+            };
             code_left -= counted;
             parts.functions.push(function);
         }
