@@ -39,6 +39,10 @@ impl TableEntity {
     /// # Errors
     ///
     /// If the table is grown beyond its maximum limits.
+    ///
+    /// # Panics
+    ///
+    /// On the zkVM target, where the machine has no room for a table that the limit allows.
     pub fn grow_untyped(&mut self, delta: u32, init: UntypedValue) -> u32 {
         let current = self.size();
         let Some(desired) = current.checked_add(delta) else {
@@ -50,6 +54,11 @@ impl TableEntity {
         let desired_len = desired as usize;
         let additional_elements = desired_len.saturating_sub(self.elements.len());
         if self.elements.try_reserve(additional_elements).is_err() {
+            // In a proved program the answer would say that the limit forbids what it allows. Only
+            // the end of the program says nothing false.
+            #[cfg(target_os = "zkvm")]
+            panic!("no room for a table of {desired} elements, which its limit allows");
+            #[cfg(not(target_os = "zkvm"))]
             return u32::MAX;
         }
         self.elements.resize(desired_len, init.to_bits());
