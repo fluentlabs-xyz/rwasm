@@ -54,9 +54,13 @@ impl Compiled {
         match stored {
             Stored::Module(module) => **module == self.module,
             Stored::Bytes(bytes) => {
-                let mut rest = Rest(bytes);
-                let same = bincode::encode_into_writer(&self.module, &mut rest, config::legacy());
-                same.is_ok() && rest.0.is_empty()
+                let mut held = Held {
+                    rest: bytes,
+                    is_same: true,
+                };
+                let encoded =
+                    bincode::encode_into_writer(&self.module, &mut held, config::legacy());
+                encoded.is_ok() && held.is_same && held.rest.is_empty()
             }
         }
     }
@@ -75,16 +79,22 @@ impl Compiled {
     }
 }
 
-/// The bytes that an encoding has still to give.
-struct Rest<'a>(&'a [u8]);
+/// The bytes that an encoding is held against as it is made. A difference is noted and is no error of
+/// the write: an error to make and to drop would cost a proof more for each operation than the
+/// comparison does.
+struct Held<'a> {
+    /// What the encoding has still to give.
+    rest: &'a [u8],
+    is_same: bool,
+}
 
-impl Writer for &mut Rest<'_> {
+impl Writer for &mut Held<'_> {
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
-        self.0 = self
-            .0
-            .strip_prefix(bytes)
-            .ok_or(EncodeError::Other("rwasm: another encoding"))?;
+        match self.rest.split_at_checked(bytes.len()) {
+            Some((own, behind)) if own == bytes => self.rest = behind,
+            _ => self.is_same = false,
+        }
         Ok(())
     }
 }
