@@ -1,3 +1,5 @@
+#[cfg(feature = "direct-i64")]
+pub(crate) mod anew;
 pub(crate) mod block_fuel;
 mod codegen_identity;
 pub(crate) mod compiled_expr;
@@ -18,6 +20,8 @@ mod type_stack;
 mod utils;
 mod value_stack;
 
+#[cfg(feature = "direct-i64")]
+pub use self::anew::{compiled_anew, Stored};
 pub use self::{
     codegen_identity::{codegen_feature_set, CODEGEN_FEATURE_FPU},
     config::{CompilationConfig, StateRouterConfig},

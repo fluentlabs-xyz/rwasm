@@ -3,7 +3,7 @@ use crate::{
         block_fuel::compile_block_params,
         compiled_expr::CompiledExpr,
         func_builder::FuncBuilder,
-        snippets::Snippet,
+        snippets::{Snippet, SnippetCall},
         translator::{InstructionTranslator, ReusableAllocations},
     },
     CompilationConfig, CompilationError, ConstructorParams, DataSegmentIdx, ElementSegmentIdx,
@@ -175,9 +175,19 @@ impl ModuleParser {
     }
 
     pub fn finalize(
-        mut self,
+        self,
         wasm_binary: &[u8],
     ) -> Result<(RwasmModule, ConstructorParams), CompilationError> {
+        let (module, constructor_params, _) = self.assemble(wasm_binary)?;
+        Ok((RwasmModule::from(module), constructor_params))
+    }
+
+    /// The module, and the calls of snippets that the translator made, each at its place in the
+    /// module's code section.
+    pub(crate) fn assemble(
+        mut self,
+        wasm_binary: &[u8],
+    ) -> Result<(RwasmModuleInner, ConstructorParams, Vec<SnippetCall>), CompilationError> {
         if let Some(start_func) = self.allocations.translation.start_func {
             if !self.config.allow_start_section {
                 return Err(CompilationError::StartSectionsAreNotAllowed);
@@ -284,8 +294,12 @@ impl ModuleParser {
             source_pc,
         };
         let constructor_params = self.allocations.translation.constructor_params;
+        let mut snippet_calls = self.allocations.translation.snippet_calls;
+        for call in &mut snippet_calls {
+            call.loc += entrypoint_length;
+        }
 
-        Ok((RwasmModule::from(module), constructor_params))
+        Ok((module, constructor_params, snippet_calls))
     }
 
     pub fn emit_state_router(&mut self) -> Result<(), CompilationError> {

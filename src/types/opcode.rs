@@ -9,6 +9,8 @@ use alloc::{format, vec::Vec};
 use bincode::{Decode, Encode};
 
 const FPU_OPCODE_OFFSET: u32 = 1000;
+#[cfg(feature = "direct-i64")]
+const DIRECT_OPCODE_OFFSET: u32 = 2000;
 
 macro_rules! define_opcode_enum {
     (
@@ -71,7 +73,9 @@ macro_rules! define_opcode_enum {
                 match code {
                     $(
                         $(#[$meta])*
-                        code if code == define_opcode_enum!(@code $($kind)? $code) => {
+                        code if define_opcode_enum!(@stored $($kind)?)
+                            && code == define_opcode_enum!(@code $($kind)? $code) =>
+                        {
                             Ok(Self::$variant $( ( $(<$field_ty as Decode<__Context>>::decode(decoder)?),+ ) )?)
                         }
                     )*
@@ -86,8 +90,18 @@ macro_rules! define_opcode_enum {
     (@code fpu $code:expr) => {
         FPU_OPCODE_OFFSET + $code
     };
+    (@code direct $code:expr) => {
+        DIRECT_OPCODE_OFFSET + $code
+    };
     (@code $code:expr) => {
         $code
+    };
+    // whether a module's encoding may hold the operation
+    (@stored direct) => {
+        false
+    };
+    (@stored $($kind:ident)?) => {
+        true
     };
 }
 
@@ -276,6 +290,53 @@ define_opcode_enum! {
     @fpu I64TruncSatF32U => 67u32,
     @fpu I64TruncSatF64S => 68u32,
     @fpu I64TruncSatF64U => 69u32,
+
+    // the calls of the compiler's 64-bit helpers as one operation each; they stand in a module
+    // only while it runs (`crate::compiler::anew`)
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Eq(helper: CompiledFunc) => 0u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Ne(helper: CompiledFunc) => 1u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64LtS(helper: CompiledFunc) => 2u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64LtU(helper: CompiledFunc) => 3u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64GtS(helper: CompiledFunc) => 4u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64GtU(helper: CompiledFunc) => 5u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64LeS(helper: CompiledFunc) => 6u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64LeU(helper: CompiledFunc) => 7u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64GeS(helper: CompiledFunc) => 8u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64GeU(helper: CompiledFunc) => 9u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Add(helper: CompiledFunc) => 10u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Sub(helper: CompiledFunc) => 11u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Mul(helper: CompiledFunc) => 12u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64DivS(helper: CompiledFunc) => 13u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64DivU(helper: CompiledFunc) => 14u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64RemS(helper: CompiledFunc) => 15u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64RemU(helper: CompiledFunc) => 16u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64Shl(helper: CompiledFunc) => 17u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64ShrS(helper: CompiledFunc) => 18u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64ShrU(helper: CompiledFunc) => 19u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64RotL(helper: CompiledFunc) => 20u32,
+    #[cfg(feature = "direct-i64")]
+    @direct DirectI64RotR(helper: CompiledFunc) => 21u32,
 }
 
 impl core::fmt::Display for Opcode {

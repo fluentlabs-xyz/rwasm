@@ -121,6 +121,12 @@ impl ValueStack {
         self.max_stack_height
     }
 
+    /// The most entries that the stack may hold.
+    #[cfg(feature = "direct-i64")]
+    pub(crate) fn maximum_len(&self) -> usize {
+        self.maximum_len
+    }
+
     /// Returns the current [`ValueStackPtr`] of `self`.
     ///
     /// The returned [`ValueStackPtr`] points to the top most value on the [`ValueStack`].

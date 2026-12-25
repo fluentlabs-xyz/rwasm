@@ -140,7 +140,11 @@ impl GlobalMemory {
     /// # Errors
     ///
     /// If the linear memory grows beyond its maximum limit after
-    /// the growth operation.
+    /// the growth operation, or the machine has no room for it.
+    ///
+    /// # Panics
+    ///
+    /// On the zkVM target, where the machine has no room for a memory that the limit allows.
     pub fn grow(&mut self, additional: Pages) -> Option<Pages> {
         let current_pages = self.current_pages();
         if additional == Pages::from(0) {
@@ -168,6 +172,11 @@ impl GlobalMemory {
         }
         let additional_bytes = new_size.checked_sub(self.buffer.len())?;
         if self.buffer.try_reserve_exact(additional_bytes).is_err() {
+            // In a proved program the answer would say that the limit forbids what it allows. Only
+            // the end of the program says nothing false.
+            #[cfg(target_os = "zkvm")]
+            panic!("no room for a memory of {new_size} bytes, which its limit allows");
+            #[cfg(not(target_os = "zkvm"))]
             return None;
         }
         self.buffer.resize(new_size, 0);

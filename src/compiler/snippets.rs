@@ -230,6 +230,43 @@ impl Snippet {
     }
 }
 
+#[cfg(feature = "direct-i64")]
+impl Snippet {
+    /// The operation of the VM that stands for a call of this snippet's function at `helper`.
+    ///
+    /// # Panics
+    ///
+    /// For [`Snippet::UDivMod64`], which no Wasm operator is translated to.
+    pub(crate) fn direct(self, helper: crate::CompiledFunc) -> crate::Opcode {
+        use crate::Opcode::*;
+        match self {
+            Self::I64Eq => DirectI64Eq(helper),
+            Self::I64Ne => DirectI64Ne(helper),
+            Self::I64LtS => DirectI64LtS(helper),
+            Self::I64LtU => DirectI64LtU(helper),
+            Self::I64GtS => DirectI64GtS(helper),
+            Self::I64GtU => DirectI64GtU(helper),
+            Self::I64LeS => DirectI64LeS(helper),
+            Self::I64LeU => DirectI64LeU(helper),
+            Self::I64GeS => DirectI64GeS(helper),
+            Self::I64GeU => DirectI64GeU(helper),
+            Self::I64Add => DirectI64Add(helper),
+            Self::I64Sub => DirectI64Sub(helper),
+            Self::I64Mul => DirectI64Mul(helper),
+            Self::I64DivS => DirectI64DivS(helper),
+            Self::I64DivU => DirectI64DivU(helper),
+            Self::I64RemS => DirectI64RemS(helper),
+            Self::I64RemU => DirectI64RemU(helper),
+            Self::I64Shl => DirectI64Shl(helper),
+            Self::I64ShrS => DirectI64ShrS(helper),
+            Self::I64ShrU => DirectI64ShrU(helper),
+            Self::I64RotL => DirectI64RotL(helper),
+            Self::I64RotR => DirectI64RotR(helper),
+            Self::UDivMod64 => unreachable!("only snippets call the core of the divisions"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SnippetCall {
     pub snippet: Snippet,

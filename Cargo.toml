@@ -79,6 +79,11 @@ cache-compiled-artifacts = ["wasmtime", "dep:directories"]
 # Test-only, never for production builds.
 e2e = []
 pooling-allocator = []
+# Runs the calls of the compiler's 64-bit helpers as single operations of the VM, with the same
+# results, traps and fuel, in modules that this crate has compiled in the same process
+# (`StrategyDefinition::new_as_rwasm`, `compiled_anew`). For a program whose execution is proved. What
+# is encoded, hashed or stored is the module without them.
+direct-i64 = []
 # Experimental (FLU-1501): mmap-backed pool of linear-memory slots for instance reuse, reset by
 # dirty host pages. Unix hosts only; the feature is inert on other targets and in `no_std` builds.
 memory-pool = ["std", "dep:libc"]
