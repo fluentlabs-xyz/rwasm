@@ -67,6 +67,22 @@ impl InstructionPtr {
         unsafe { *self.ptr }
     }
 
+    /// The word in which the operation `distance` places on holds its only operand. It is where that
+    /// operation has it, whichever operation it is by now.
+    ///
+    /// # Safety
+    ///
+    /// That operation lies in the same module and has an operand of 32 bits.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    #[inline(always)]
+    pub(crate) unsafe fn operand(&self, distance: usize) -> u32 {
+        /// An operation with an operand of 32 bits, as `repr(u16)` lays out such a variant.
+        #[repr(C)]
+        struct Operation(u16, u32);
+        // SAFETY: by the caller, `distance` places on lies an operation of this shape.
+        unsafe { (*self.ptr.add(distance).cast::<Operation>()).1 }
+    }
+
     #[cfg(feature = "tracing")]
     pub(crate) fn is_valid(self, max: u64) -> bool {
         self.ptr as u64 <= max

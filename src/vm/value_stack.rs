@@ -7,6 +7,12 @@ use alloc::vec::Vec;
 use core::fmt::Debug;
 use wasmparser::ValType;
 
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+mod cells;
+
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub(crate) use cells::Cells;
+
 /// The value stack used to execute Wasm bytecode.
 ///
 /// # Note

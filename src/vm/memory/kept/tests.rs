@@ -1,5 +1,5 @@
 use super::{
-    super::{GlobalMemory, Pages},
+    super::{view::View, GlobalMemory, Pages},
     *,
 };
 use crate::{always_failing_syscall_handler, CompilationConfig, StrategyDefinition};
@@ -88,8 +88,8 @@ impl Twin {
             _ => random.random_range(0..9),
         }
         .min(size - at);
-        let new = vec![random.random_range(1..=255u8); len];
-        match random.random_range(0..4) {
+        let mut new = vec![random.random_range(1..=255u8); len];
+        match random.random_range(0..6) {
             0 => self.memory.write(at, &new).unwrap(),
             1 => {
                 let window = self.memory.tracked_mut(at, len).unwrap();
@@ -101,6 +101,17 @@ impl Twin {
                 let window = self.memory.store_window(address, offset as u32, len);
                 window.unwrap().copy_from_slice(&new);
             }
+            3 | 4 => {
+                // as the interpreter's loop stores a word, a half and a byte
+                let way = random.random_range(0..3);
+                let store = [View::store, View::store16, View::store8][way];
+                let value: u32 = random.random();
+                let mut view = self.memory.view();
+                if store(&mut view, (at as u32).into(), 0, value.into()).is_err() {
+                    return;
+                }
+                new = value.to_le_bytes()[..4 >> way].to_vec();
+            }
             _ => {
                 let from = random.random_range(0..=size - len);
                 self.memory.copy_within(from, at, len).unwrap();
@@ -108,17 +119,20 @@ impl Twin {
                 return;
             }
         }
-        self.bytes[at..at + len].copy_from_slice(&new);
+        self.bytes[at..at + new.len()].copy_from_slice(&new);
     }
 
     /// The memory holds what it must, and its buffer nothing behind it.
     fn check(&self) {
         let buffer = &self.memory.buffer;
-        assert_eq!(buffer.bytes.len(), self.buffer, "size of the buffer");
+        assert_eq!(buffer.size(), self.buffer, "size of the buffer");
         assert_eq!(buffer.share.is_some(), self.counts);
-        assert!(buffer.marks.len() * IN_WORD * MARKED >= self.buffer);
+        assert!(buffer.marks.len() * WORD * MARKED >= self.buffer);
         assert!(self.memory.data() == self.bytes, "bytes of the memory");
-        assert!(is_zero(&buffer.bytes[self.bytes.len()..]), "bytes behind");
+        assert!(
+            is_zero(&buffer.words[self.bytes.len() / WORD..]),
+            "bytes behind"
+        );
         assert!(self.bytes.len() <= 32 << 20 || self.buffer >= 64 << 20);
     }
 
@@ -138,10 +152,9 @@ impl Twin {
     }
 }
 
-fn is_zero(bytes: &[u8]) -> bool {
-    // SAFETY: any bytes are a `u128`.
-    let (head, words, tail) = unsafe { bytes.align_to::<u128>() };
-    head.iter().chain(tail).all(|byte| *byte == 0) && words.iter().all(|word| *word == 0)
+fn is_zero<N: Copy + Into<u32>>(numbers: &[N]) -> bool {
+    let any = |chunk: &[N]| chunk.iter().fold(0, |any, number| any | (*number).into());
+    numbers.chunks(1024).all(|chunk| any(chunk) == 0)
 }
 
 fn pages(random: &mut StdRng) -> usize {
@@ -185,10 +198,10 @@ fn a_kept_buffer_is_as_good_as_a_new_one() {
                 twin.check();
             }
             KEPT.with_borrow(|kept| {
-                let sizes: Vec<_> = kept.idle.iter().map(|it| it.bytes.len()).collect();
+                let sizes: Vec<_> = kept.idle.iter().map(|it| it.size()).collect();
                 assert_eq!(sizes, account.idle, "sizes of the idle buffers");
                 for buffer in &kept.idle {
-                    assert!(is_zero(&buffer.bytes), "bytes of an idle buffer");
+                    assert!(is_zero(&buffer.words), "bytes of an idle buffer");
                     assert!(buffer.marks.iter().all(|marks| *marks == 0));
                 }
                 let count = kept.count.load(Ordering::Relaxed);

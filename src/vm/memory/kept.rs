@@ -15,8 +15,8 @@ use core::{
 
 /// The bytes that one mark stands for.
 pub(super) const MARKED: usize = 4096;
-/// The marks in one word: a mark is written as a byte and read by the word.
-const IN_WORD: usize = size_of::<u32>();
+/// The bytes of a word. A mark is written as a byte, and they are read by the word.
+const WORD: usize = size_of::<u32>();
 /// The most bytes that a thread's kept buffers hold together, those that are lent included. A larger
 /// buffer is never kept. Lent ones count, or small memories could wait in one large buffer each.
 const MOST_KEPT: usize = 4 << 20;
@@ -27,10 +27,11 @@ const LARGE: usize = 64 << 20;
 /// What a memory's bytes stand in.
 #[derive(Default)]
 pub(super) struct Buffer {
-    bytes: Vec<u8>,
-    /// For each piece of `bytes` whether it may hold anything but zeros.
+    /// Words, so that the first byte lies where a word may.
+    words: Vec<u32>,
+    /// For each piece of the buffer whether it may hold anything but zeros.
     marks: Vec<u32>,
-    /// Set where `bytes` count among the kept ones of a thread.
+    /// Set where the buffer counts among the kept ones of a thread.
     share: Option<Share>,
 }
 
@@ -84,8 +85,19 @@ impl Buffer {
         buffer
     }
 
+    /// The first byte of the buffer, aligned as a word is.
     pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.bytes.as_mut_ptr()
+        self.words.as_mut_ptr().cast()
+    }
+
+    /// The first mark, a byte; there is one for each [`MARKED`] bytes of the buffer.
+    pub(super) fn marks(&mut self) -> *mut u8 {
+        self.marks.as_mut_ptr().cast()
+    }
+
+    /// Its size in bytes.
+    fn size(&self) -> usize {
+        self.words.len() * WORD
     }
 
     /// Makes room for a memory of `len` bytes. Where it has none yet, it may be a kept buffer if
@@ -95,25 +107,23 @@ impl Buffer {
     ///
     /// Where the heap has no room; the buffer is then what it was.
     pub(super) fn try_grow(&mut self, len: usize, takes_kept: bool) -> Result<(), TryReserveError> {
-        if self.bytes.is_empty() && takes_kept {
+        if self.words.is_empty() && takes_kept {
             if let Some(lent) = with_kept(|kept| kept.lend(len)).flatten() {
                 *self = lent;
             }
         }
-        let Some(mut more) = len.checked_sub(self.bytes.len()).filter(|more| *more != 0) else {
+        if len <= self.size() {
             return Ok(());
-        };
-        if len > LARGE / 2 {
-            more = more.max(LARGE - self.bytes.len().min(LARGE));
         }
-        let len = self.bytes.len() + more;
+        let len = if len > LARGE / 2 { len.max(LARGE) } else { len };
         if len > MOST_KEPT {
             // one page that is kept can split the room for a large block
             with_kept(|kept| kept.idle.clear());
         }
-        self.bytes.try_reserve_exact(more)?;
-        self.bytes.resize(len, 0);
-        self.marks.resize(len.div_ceil(MARKED * IN_WORD), 0);
+        let words = len.div_ceil(WORD);
+        self.words.try_reserve_exact(words - self.words.len())?;
+        self.words.resize(words, 0);
+        self.marks.resize(len.div_ceil(MARKED * WORD), 0);
         self.share = None;
         Ok(())
     }
@@ -125,15 +135,15 @@ impl Buffer {
             return;
         }
         for piece in offset / MARKED..=(offset + len - 1) / MARKED {
-            let mut mark = [0; IN_WORD];
-            mark[piece % IN_WORD] = 1;
-            self.marks[piece / IN_WORD] |= u32::from_ne_bytes(mark);
+            let mut mark = [0; WORD];
+            mark[piece % WORD] = 1;
+            self.marks[piece / WORD] |= u32::from_ne_bytes(mark);
         }
     }
 
     /// Clears what is marked.
     fn clear(&mut self) {
-        let words = self.bytes.chunks_mut(MARKED * IN_WORD);
+        let words = self.words.chunks_mut(MARKED);
         for (marks, pieces) in self.marks.iter_mut().zip(words) {
             if *marks == 0 {
                 continue;
@@ -141,7 +151,7 @@ impl Buffer {
             for (mark, piece) in take(marks)
                 .to_ne_bytes()
                 .iter()
-                .zip(pieces.chunks_mut(MARKED))
+                .zip(pieces.chunks_mut(MARKED / WORD))
             {
                 if *mark != 0 {
                     piece.fill(0);
@@ -152,7 +162,7 @@ impl Buffer {
 
     /// Ends the memory: the buffer is kept, or goes back to the heap.
     pub(super) fn end(mut self) {
-        if !self.bytes.is_empty() {
+        if !self.words.is_empty() {
             with_kept(|kept| {
                 if kept.admits(&mut self) {
                     self.clear();
@@ -166,11 +176,7 @@ impl Buffer {
 impl Kept {
     /// The smallest idle buffer that holds `len` bytes.
     fn lend(&mut self, len: usize) -> Option<Buffer> {
-        let sizes = self
-            .idle
-            .iter()
-            .map(|buffer| buffer.bytes.len())
-            .enumerate();
+        let sizes = self.idle.iter().map(|buffer| buffer.size()).enumerate();
         let (at, _) = sizes
             .filter(|(_, size)| *size >= len)
             .min_by_key(|it| it.1)?;
@@ -185,8 +191,8 @@ impl Kept {
         }
         // a share in the count of another thread, which gets its bytes back
         ended.share = None;
-        let size = ended.bytes.len();
-        let idle: usize = self.idle.iter().map(|buffer| buffer.bytes.len()).sum();
+        let size = ended.size();
+        let idle: usize = self.idle.iter().map(|buffer| buffer.size()).sum();
         if self.count.load(Ordering::Relaxed) - idle + size > MOST_KEPT {
             return false;
         }
@@ -202,6 +208,14 @@ impl Drop for super::GlobalMemory {
     fn drop(&mut self) {
         take(&mut self.buffer).end();
     }
+}
+
+/// Whether the idle buffers of this thread are all zeros. They go back to the heap.
+#[cfg(test)]
+pub(crate) fn drain_zero_buffers() -> bool {
+    let idle = with_kept(|kept| take(&mut kept.idle)).unwrap_or_default();
+    idle.iter()
+        .all(|buffer| buffer.words.iter().all(|word| *word == 0))
 }
 
 #[cfg(test)]

@@ -4,11 +4,15 @@ use core::ptr::NonNull;
 
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
 mod kept;
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+mod view;
 
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
 use kept::Buffer;
 #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
 type Buffer = Vec<u8>;
+#[cfg(all(test, feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub(crate) use kept::drain_zero_buffers;
 
 /// Shared linear memory backing store for a running module.
 /// Tracks current size in Wasm pages and provides bounds-checked read/write helpers.

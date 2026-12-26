@@ -11,9 +11,10 @@ use crate::{
 };
 
 /// The calls that a helper makes room for: its own and that of the core of the divisions.
-const CALLS: usize = 2;
+pub(super) const CALLS: usize = 2;
 /// The slots above the operands that any helper and that core check for together.
-const SLOTS: usize = (Snippet::MAX_STACK_HEIGHT + InstructionSet::MSH_UDIVMOD64) as usize;
+pub(super) const SLOTS: usize =
+    (Snippet::MAX_STACK_HEIGHT + InstructionSet::MSH_UDIVMOD64) as usize;
 
 impl<'a, T> RwasmExecutor<'a, T> {
     #[inline(always)]
@@ -36,36 +37,57 @@ impl<'a, T> RwasmExecutor<'a, T> {
     }
 }
 
-macro_rules! comparisons {
-    ($($visit:ident($lhs:ident, $rhs:ident) => $holds:expr;)*) => {
+/// What each operator that cannot trap gives, and its operation in the VM.
+macro_rules! operators {
+    ($($visit:ident: $name:ident($lhs:ident, $rhs:ident) -> $result:ident $value:block)*) => {
+        $(
+            #[inline(always)]
+            pub(super) fn $name($lhs: u64, $rhs: u64) -> $result $value
+        )*
+
         impl<'a, T> RwasmExecutor<'a, T> {
             $(
                 #[inline(always)]
                 pub(crate) fn $visit(&mut self, helper: CompiledFunc) -> Result<(), TrapCode> {
-                    self.direct_i64(helper, |this, $lhs, $rhs| {
-                        this.sp.push_as(u32::from($holds));
+                    self.direct_i64(helper, |this, lhs, rhs| {
+                        operators!(@push this, $result, $name(lhs, rhs));
                         Ok(())
                     })
                 }
             )*
         }
     };
+    (@push $this:ident, bool, $value:expr) => {
+        $this.sp.push_as(u32::from($value))
+    };
+    (@push $this:ident, u64, $value:expr) => {
+        $this.sp.push_i64($value as i64)
+    };
 }
 
-comparisons! {
-    visit_direct_i64_eq(a, b) => a == b;
-    visit_direct_i64_ne(a, b) => a != b;
-    visit_direct_i64_lt_s(a, b) => (a as i64) < b as i64;
-    visit_direct_i64_lt_u(a, b) => a < b;
-    visit_direct_i64_gt_s(a, b) => a as i64 > b as i64;
-    visit_direct_i64_gt_u(a, b) => a > b;
-    visit_direct_i64_le_s(a, b) => a as i64 <= b as i64;
-    visit_direct_i64_le_u(a, b) => a <= b;
-    visit_direct_i64_ge_s(a, b) => a as i64 >= b as i64;
-    visit_direct_i64_ge_u(a, b) => a >= b;
+// A shift and a rotation take the low six bits of `b`, as the `wrapping_` functions do.
+operators! {
+    visit_direct_i64_eq: eq(a, b) -> bool { a == b }
+    visit_direct_i64_ne: ne(a, b) -> bool { a != b }
+    visit_direct_i64_lt_s: lt_s(a, b) -> bool { (a as i64) < b as i64 }
+    visit_direct_i64_lt_u: lt_u(a, b) -> bool { a < b }
+    visit_direct_i64_gt_s: gt_s(a, b) -> bool { a as i64 > b as i64 }
+    visit_direct_i64_gt_u: gt_u(a, b) -> bool { a > b }
+    visit_direct_i64_le_s: le_s(a, b) -> bool { a as i64 <= b as i64 }
+    visit_direct_i64_le_u: le_u(a, b) -> bool { a <= b }
+    visit_direct_i64_ge_s: ge_s(a, b) -> bool { a as i64 >= b as i64 }
+    visit_direct_i64_ge_u: ge_u(a, b) -> bool { a >= b }
+    visit_direct_i64_add: add(a, b) -> u64 { a.wrapping_add(b) }
+    visit_direct_i64_sub: sub(a, b) -> u64 { a.wrapping_sub(b) }
+    visit_direct_i64_mul: mul(a, b) -> u64 { a.wrapping_mul(b) }
+    visit_direct_i64_shl: shl(a, b) -> u64 { a.wrapping_shl(b as u32) }
+    visit_direct_i64_shr_s: shr_s(a, b) -> u64 { (a as i64).wrapping_shr(b as u32) as u64 }
+    visit_direct_i64_shr_u: shr_u(a, b) -> u64 { a.wrapping_shr(b as u32) }
+    visit_direct_i64_rot_l: rot_l(a, b) -> u64 { a.rotate_left(b as u32 & 63) }
+    visit_direct_i64_rot_r: rot_r(a, b) -> u64 { a.rotate_right(b as u32 & 63) }
 }
 
-macro_rules! arithmetic {
+macro_rules! divisions {
     ($($visit:ident($lhs:ident, $rhs:ident) => $result:expr;)*) => {
         impl<'a, T> RwasmExecutor<'a, T> {
             $(
@@ -82,11 +104,7 @@ macro_rules! arithmetic {
     };
 }
 
-// A shift and a rotation take the low six bits of `b`, as the `wrapping_` functions do.
-arithmetic! {
-    visit_direct_i64_add(a, b) => a.wrapping_add(b);
-    visit_direct_i64_sub(a, b) => a.wrapping_sub(b);
-    visit_direct_i64_mul(a, b) => a.wrapping_mul(b);
+divisions! {
     visit_direct_i64_div_s(a, b) => match (a as i64).checked_div(b as i64) {
         Some(quotient) => quotient as u64,
         None if b == 0 => return Err(TrapCode::IntegerDivisionByZero),
@@ -99,11 +117,6 @@ arithmetic! {
         _ => (a as i64).wrapping_rem(b as i64) as u64,
     };
     visit_direct_i64_rem_u(a, b) => a.checked_rem(b).ok_or(TrapCode::IntegerDivisionByZero)?;
-    visit_direct_i64_shl(a, b) => a.wrapping_shl(b as u32);
-    visit_direct_i64_shr_s(a, b) => (a as i64).wrapping_shr(b as u32) as u64;
-    visit_direct_i64_shr_u(a, b) => a.wrapping_shr(b as u32);
-    visit_direct_i64_rot_l(a, b) => a.rotate_left(b as u32 & 63);
-    visit_direct_i64_rot_r(a, b) => a.rotate_right(b as u32 & 63);
 }
 
 #[cfg(test)]

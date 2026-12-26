@@ -5,6 +5,8 @@ mod direct_i64;
 #[cfg(feature = "fpu")]
 mod fpu;
 mod memory;
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+mod registers;
 mod stack;
 mod system;
 mod table;
@@ -117,7 +119,10 @@ impl<'a, T> RwasmExecutor<'a, T> {
         }
 
         // Run the loop
+        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
         let status = self.run_the_loop();
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let status = self.run_the_chosen_loop();
 
         // Trap halts the execution, we need to clear the stack
         match status {

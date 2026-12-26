@@ -50,6 +50,11 @@ impl Compiled {
         Ok(Self { module, calls })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new(module: RwasmModuleInner, calls: Vec<SnippetCall>) -> Self {
+        Self { module, calls }
+    }
+
     fn is(&self, stored: Stored<'_>) -> bool {
         match stored {
             Stored::Module(module) => **module == self.module,
