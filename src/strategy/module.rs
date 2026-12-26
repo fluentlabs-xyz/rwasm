@@ -100,11 +100,9 @@ impl StrategyDefinition {
         let mut parser = ModuleParser::new(compilation_config);
         parser.parse(wasm_binary.as_ref())?;
         let entrypoint_type = parser.entrypoint_type();
-        #[cfg(not(feature = "proved-interpreter"))]
         let (module, _) = parser.finalize(wasm_binary.as_ref())?;
         #[cfg(feature = "proved-interpreter")]
-        let module = crate::compiler::anew::Compiled::from_parser(parser, wasm_binary.as_ref())?
-            .into_direct();
+        let module = crate::made_ready(module).expect("the compiler's code never leaves itself");
         Ok(Self::Rwasm {
             module,
             engine: ExecutionEngine::new(),

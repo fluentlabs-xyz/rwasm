@@ -13,6 +13,12 @@ mod cells;
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
 pub(crate) use cells::Cells;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Set by an access outside of the value stack.
+    pub(crate) static OUTSIDE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// How an access outside of the value stack ends, which only code with a wrong `StackCheck` makes.
 ///
 /// A trap, and in a proved program the end of the program. How far the buffer reaches behind the
@@ -23,6 +29,8 @@ pub(crate) use cells::Cells;
 pub(crate) fn outside_of_the_stack() -> TrapCode {
     #[cfg(target_os = "zkvm")]
     panic!("an access outside of the value stack: the compiler counted its height wrongly");
+    #[cfg(test)]
+    OUTSIDE.set(true);
     #[cfg(not(target_os = "zkvm"))]
     TrapCode::StackOverflow
 }
@@ -306,6 +314,13 @@ impl ValueStack {
     /// Returns the capacity of the [`ValueStack`].
     pub(crate) fn capacity(&self) -> usize {
         self.entries.len()
+    }
+
+    /// The height up to which a `StackCheck` neither fails nor makes the buffer longer.
+    #[cfg(feature = "proved-interpreter")]
+    #[inline(always)]
+    pub(crate) fn unchecked_len(&self) -> usize {
+        self.capacity().min(self.maximum_len)
     }
 
     /// Returns the current length of the [`ValueStack`].

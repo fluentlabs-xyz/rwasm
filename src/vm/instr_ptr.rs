@@ -4,7 +4,8 @@ use crate::types::Opcode;
 ///
 /// rWasm bytecode is a trusted compiler artifact. Wasm validation and code generation establish
 /// valid instruction targets, so movement and fetch remain unchecked on the execution path.
-/// Do not use this pointer to execute arbitrary hand-built or decoded instruction streams.
+/// Do not use this pointer to execute arbitrary hand-built or decoded instruction streams. A proved
+/// program does so for modules that `made_ready` has passed: it checks each target once.
 #[derive(Debug, Copy, Clone, PartialEq)]
 #[repr(transparent)]
 pub(crate) struct InstructionPtr {

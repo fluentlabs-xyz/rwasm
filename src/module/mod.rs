@@ -125,6 +125,13 @@ impl From<RwasmModuleInner> for RwasmModule {
     }
 }
 
+impl From<RwasmModule> for RwasmModuleInner {
+    /// Copies the module only where another holds it too.
+    fn from(module: RwasmModule) -> Self {
+        Arc::unwrap_or_clone(module.inner)
+    }
+}
+
 impl Deref for RwasmModule {
     type Target = RwasmModuleInner;
 

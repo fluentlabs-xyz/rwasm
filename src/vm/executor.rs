@@ -13,10 +13,10 @@ mod table;
 
 use crate::{
     types::{AddressOffset, TableIdx, UntypedValue},
+    vm::value_stack::outside_of_the_stack,
     CallStack, InstructionPtr, Opcode, RwasmCaller, RwasmModule, RwasmStore, SysFuncIdx, TrapCode,
     TypedCaller, Value, ValueStack, ValueStackPtr,
 };
-use crate::vm::value_stack::outside_of_the_stack;
 use smallvec::SmallVec;
 
 /// The `RwasmExecutor` struct is a foundational component for executing WebAssembly modules
@@ -398,6 +398,8 @@ impl<'a, T> RwasmExecutor<'a, T> {
             DirectI64RotL(helper) => self.visit_direct_i64_rot_l(helper)?,
             #[cfg(feature = "proved-interpreter")]
             DirectI64RotR(helper) => self.visit_direct_i64_rot_r(helper)?,
+            #[cfg(feature = "proved-interpreter")]
+            EndOfCode => panic!("the code runs past its end"),
             BulkConst(imm) => self.visit_bulk_const(imm),
             BulkDrop(imm) => self.visit_bulk_drop(imm),
 

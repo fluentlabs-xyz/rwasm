@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    always_failing_syscall_handler, compiled_anew, CallStack, CompilationConfig, ImportLinker,
-    InstructionPtr, Opcode, RwasmModule, RwasmStore, Stored, ValueStack,
+    always_failing_syscall_handler, made_ready, CallStack, CompilationConfig, ImportLinker,
+    InstructionPtr, Opcode, RwasmModule, RwasmStore, ValueStack,
 };
 use alloc::{format, sync::Arc, vec, vec::Vec};
 
@@ -53,8 +53,8 @@ impl Forms {
         );
         let config = CompilationConfig::default().with_entrypoint_name("main".into());
         let wasm = wat::parse_str(wasm).unwrap();
-        let stored = RwasmModule::compile(config.clone(), &wasm).unwrap().0;
-        let direct = compiled_anew(Stored::Module(&stored), [config]).unwrap();
+        let stored = RwasmModule::compile(config, &wasm).unwrap().0;
+        let direct = made_ready(stored.clone()).unwrap();
         let is_direct = |operation: &Opcode| (2000..2022).contains(&operation.code());
         let at = direct.code_section.iter().position(is_direct).unwrap();
         Self { stored, direct, at }
@@ -84,7 +84,7 @@ fn run(
     }
     let depth = call_stack.len();
     // a slot below the operands, which nobody may touch
-    let mut value_stack = ValueStack::new(5, 5 + free_slots);
+    let mut value_stack = ValueStack::new(5 + free_slots, 5 + free_slots);
     value_stack.push(77u32.into());
     for word in [lhs, rhs] {
         value_stack.push((word as u32).into());

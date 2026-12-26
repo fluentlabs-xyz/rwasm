@@ -305,7 +305,8 @@ define_opcode_enum! {
     @fpu I64TruncSatF64S => 68u32,
     @fpu I64TruncSatF64U => 69u32,
 
-    // The calls of the compiler's 64-bit helpers as one operation each (`crate::compiler::anew`).
+    // The calls of the compiler's 64-bit helpers as one operation each (`crate::compiler::ready`),
+    // and the place behind the last operation that can run.
     ; only_in_memory if cfg(feature = "proved-interpreter") {
         DirectI64Eq(helper: CompiledFunc) => 2000u32,
         DirectI64Ne(helper: CompiledFunc) => 2001u32,
@@ -329,6 +330,7 @@ define_opcode_enum! {
         DirectI64ShrU(helper: CompiledFunc) => 2019u32,
         DirectI64RotL(helper: CompiledFunc) => 2020u32,
         DirectI64RotR(helper: CompiledFunc) => 2021u32,
+        EndOfCode => 2044u32,
     }
 
     // The common runs of operations as one operation each (`crate::compiler::fuse`), with the

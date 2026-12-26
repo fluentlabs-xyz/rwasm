@@ -1,13 +1,8 @@
 //! Random programs written in rWasm itself: three functions or fewer that call each other, and an
 //! entry that sets up memory and a table.
 use crate::{
-    compiler::{
-        anew::Compiled,
-        snippets::{Snippet, SnippetCall},
-    },
-    InstructionSet, Opcode,
-    Opcode::*,
-    RwasmModule, RwasmModuleInner,
+    compiler::snippets::Snippet, made_ready, InstructionSet, Opcode, Opcode::*, RwasmModule,
+    RwasmModuleInner,
 };
 use alloc::{vec, vec::Vec};
 use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
@@ -24,7 +19,8 @@ pub(super) enum Stack {
     /// As the compiler's code does: each operation has one height, however it is reached, and the
     /// `StackCheck` of a function names its peak.
     Compiled,
-    /// Anyhow: some operations, depths and peaks are wrong, and branches join different heights.
+    /// Anyhow: some operations, depths and peaks are wrong, branches join different heights, and some
+    /// jumps and calls go to any place of the code.
     Arbitrary,
 }
 
@@ -92,7 +88,6 @@ struct Function<'r> {
     locals: u32,
     /// The number of functions that there are besides the entry.
     functions: u32,
-    helpers: Vec<SnippetCall>,
     /// The branches whose target is set.
     skips: Vec<usize>,
 }
@@ -293,8 +288,6 @@ impl Function<'_> {
             35..39 => {
                 self.need(4);
                 let snippet = Snippet::ALL[self.below(22) as usize];
-                let loc = self.code.len() as u32;
-                self.helpers.push(SnippetCall { snippet, loc });
                 let helper = HELPERS.1[snippet as usize];
                 let leaves = match snippet.orig_results() {
                     [wasmparser::ValType::I32] => 1,
@@ -480,6 +473,31 @@ impl Function<'_> {
     }
 }
 
+/// Gives some jumps, calls and entries of the table another place in the whole code: any one further on,
+/// or behind it one that takes fuel, so that a program ends.
+fn stray(code: &mut [Opcode], random: &mut StdRng) {
+    let paid = |place: &usize| matches!(code[*place], ConsumeFuel(1..));
+    let paid: Vec<_> = (0..code.len()).filter(paid).collect();
+    for at in HELPERS.0.len()..code.len() {
+        if random.random_range(0..6) != 0 {
+            continue;
+        }
+        let to = match random.random_range(at..code.len()) {
+            ahead if ahead > at && random.random_bool(0.7) => ahead,
+            _ => *paid.choose(random).unwrap_or(&(code.len() - 1)),
+        };
+        match &mut code[at] {
+            operation @ (Br(_) | BrIfEqz(_) | BrIfNez(_)) => {
+                operation.update_branch_offset(to as i32 - at as i32)
+            }
+            CallInternal(function) | ReturnCallInternal(function) => *function = to as u32,
+            // whoever calls it may stand anywhere
+            RefFunc(function) => *function = *paid.choose(random).unwrap_or(&0) as u32,
+            _ => {}
+        }
+    }
+}
+
 /// Added to the number of a function in the operand of a call until its place is known.
 const UNPLACED: u32 = 1 << 24;
 
@@ -488,7 +506,6 @@ impl Program {
         let functions = random.random_range(1..4);
         let (mut code, _) = HELPERS.clone();
         let mut starts = vec![];
-        let mut calls = vec![];
         let mut heights = vec![None; code.len()];
         for number in 0..=functions {
             let start = code.len();
@@ -503,7 +520,6 @@ impl Program {
                 peak: 0,
                 locals,
                 functions,
-                helpers: vec![],
                 skips: vec![],
             };
             let entry = number == functions;
@@ -548,10 +564,6 @@ impl Program {
             if stack == Stack::Arbitrary {
                 function.spoil();
             }
-            calls.extend(function.helpers.iter().map(|call| SnippetCall {
-                snippet: call.snippet,
-                loc: call.loc + start as u32,
-            }));
             code.extend(function.code);
             heights.extend(function.heights.into_iter().map(Some));
         }
@@ -560,15 +572,19 @@ impl Program {
                 *function = starts[(*function - UNPLACED) as usize];
             }
         }
+        if stack == Stack::Arbitrary {
+            stray(&mut code, random);
+        }
         let module = RwasmModuleInner {
             code_section: InstructionSet { instr: code },
             data_section: (1..=16).collect(),
             source_pc: starts[functions as usize],
             ..Default::default()
         };
+        let stored = RwasmModule::from(module);
         Self {
-            stored: module.clone().into(),
-            ready: Compiled::new(module, calls).into_direct(),
+            ready: made_ready(stored.clone()).unwrap(),
+            stored,
             heights,
         }
     }

@@ -1,5 +1,3 @@
-#[cfg(feature = "proved-interpreter")]
-pub(crate) mod anew;
 pub(crate) mod block_fuel;
 mod codegen_identity;
 pub(crate) mod compiled_expr;
@@ -15,6 +13,8 @@ pub mod intrinsic;
 mod labels;
 mod locals_registry;
 mod parser;
+#[cfg(feature = "proved-interpreter")]
+mod ready;
 mod segment_builder;
 pub(crate) mod snippets;
 mod translator;
@@ -23,7 +23,7 @@ mod utils;
 mod value_stack;
 
 #[cfg(feature = "proved-interpreter")]
-pub use self::anew::{compiled_anew, Stored};
+pub use self::ready::made_ready;
 pub use self::{
     codegen_identity::{codegen_feature_set, CODEGEN_FEATURE_FPU},
     config::{CompilationConfig, StateRouterConfig},

@@ -5,6 +5,10 @@
 //! the overflow of a signed division, for a division the room of its core's call and stack, and a
 //! divisor of zero. With room for all of them only the operands can end it, and no operands are both
 //! an overflow and a division by zero. Without it the helper itself runs.
+//!
+//! The helper also runs where its `StackCheck` could make the buffer of the stack longer. So the buffer
+//! is at each moment as long as where all helpers are called, and code whose own `StackCheck` asks for
+//! too little finds or misses the same cells.
 use crate::{
     compiler::snippets::Snippet, CompiledFunc, InstructionSet, RwasmExecutor, TrapCode,
     N_MAX_RECURSION_DEPTH,
@@ -25,7 +29,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
     ) -> Result<(), TrapCode> {
         let height = self.value_stack.stack_len(self.sp);
         if self.call_stack.len() + CALLS > N_MAX_RECURSION_DEPTH
-            || height + SLOTS > self.value_stack.maximum_len()
+            || height + SLOTS > self.value_stack.unchecked_len()
         {
             return self.visit_call_internal(helper);
         }

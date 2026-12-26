@@ -1,19 +1,21 @@
 //! The loop in registers against the other one, which runs the module as it is stored.
 use super::*;
 use crate::{
-    always_failing_syscall_handler, compiled_anew,
+    always_failing_syscall_handler,
     compiler::fuse,
+    made_ready,
     v2::testgen::{self, corpus, host},
-    vm::memory::drain_zero_buffers,
+    vm::{memory::drain_zero_buffers, value_stack::OUTSIDE},
     CallStack, CompilationConfig, ExecutionEngine, ImportLinker, ImportName,
     Opcode::*,
-    RwasmModule, RwasmModuleInner, RwasmStore, StoreTr, Stored, StrategyDefinition,
-    SyscallFuelParams, SyscallHandler, Value, ValueStack, N_MAX_ALLOWED_MEMORY_PAGES,
+    RwasmModule, RwasmModuleInner, RwasmStore, StoreTr, StrategyDefinition, SyscallFuelParams,
+    SyscallHandler, Value, ValueStack, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 use programs::{Program, Stack, GLOBALS, HOST};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::panic::catch_unwind;
 use wasmparser::ValType;
 
 mod heap;
@@ -178,16 +180,28 @@ fn compare(stack: Stack, programs: u64) -> BTreeMap<String, u64> {
         let (Program { stored, ready, .. }, mut random) = Program::numbered(number, stack);
         let fuel = [30, 300, 20_000][random.random_range(0..3)] + random.random_range(0..50);
         let mut check = |fuel| {
-            // On a stack used anyhow the module that runs is the measure: the `StackCheck` of a
-            // helper can give room to code behind it that asked for too little, and an operation
-            // that stands for the helper does not.
-            let measure = if stack == Stack::Compiled {
-                &stored
-            } else {
-                &ready
+            OUTSIDE.set(false);
+            let left = catch_unwind(|| left_by(&ready, fuel));
+            let Ok(mut left) = left else {
+                // a number that is no function came into the table
+                assert_eq!(stack, Stack::Arbitrary);
+                assert!(catch_unwind(|| with_the_other_loop(|| left_by(&stored, fuel))).is_err());
+                OTHER_LOOP.set(false);
+                drain_zero_buffers();
+                *ends.entry("no end".into()).or_default() += 1;
+                return Err(TrapCode::OutOfFuel);
             };
+            let is_outside = OUTSIDE.replace(false);
+            assert!(stack == Stack::Arbitrary || !is_outside);
+            // Outside of the stack a proved program ends, so nothing has to be the same as in a node:
+            // a helper can trap before it looks for its last operand, and the operation for it does not.
+            let measure = if is_outside { &ready } else { &stored };
             let mut expected = with_the_other_loop(|| left_by(measure, fuel));
-            let mut left = left_by(&ready, fuel);
+            assert_eq!(
+                OUTSIDE.get(),
+                is_outside,
+                "program {number} leaves its stack in one loop"
+            );
             let end = expected.end();
             let pauses = if expected.ends.len() > 1 {
                 " after a pause"
@@ -195,7 +209,7 @@ fn compare(stack: Stack, programs: u64) -> BTreeMap<String, u64> {
                 ""
             };
             *ends.entry(format!("{end:?}{pauses}")).or_default() += 1;
-            if stack == Stack::Arbitrary && end == Err(TrapCode::StackOverflow) {
+            if is_outside {
                 // The other loop writes before it asks, and takes fuel that a stale cell says.
                 for left in [&mut expected, &mut left] {
                     left.ends.last_mut().unwrap().1 = 0;
@@ -250,12 +264,14 @@ fn both_loops_leave_the_same_on_compiled_code() {
     }
 }
 
-/// Any use of the stack: the loop never leaves it, and ends as the other one does.
+/// Any use of the stack, any jump and any call inside the code: the loop leaves neither, and
+/// does what a node does with the stored module, or a proved program ends.
 #[test]
 fn both_loops_leave_the_same_on_any_stack() {
     let ends = compare(Stack::Arbitrary, 20_000);
     println!("{ends:?}");
     assert!(ends["Err(StackOverflow)"] > ends["Ok(())"] / 4);
+    assert!(ends["no end"] < 1_000);
 }
 
 /// The random programs reach each operation that the loop does itself.
@@ -356,7 +372,7 @@ impl Compiled {
             .with_entrypoint_name("main".into())
             .with_import_linker(Arc::new(host::import_linker()));
         let stored = RwasmModule::compile(config.clone(), wasm).unwrap().0;
-        let ready = compiled_anew(Stored::Module(&stored), [config.clone()]).unwrap();
+        let ready = made_ready(stored.clone()).unwrap();
         let definition = StrategyDefinition::new_as_rwasm(config, wasm).unwrap();
         #[allow(irrefutable_let_patterns)]
         let StrategyDefinition::Rwasm {

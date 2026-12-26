@@ -9,11 +9,12 @@
 //! The runs that `compiler::fuse` made one operation are done here alone; for `step` such an operation
 //! is the first one of its run.
 //!
-//! For code of the compiler both loops end alike: the result or trap, the fuel, the memory and the
-//! globals. The tests hold one against the other.
+//! For any code that `made_ready` passes both loops end alike: the result or trap, the fuel, the memory
+//! and the globals. The tests hold one against the other. An access outside of the value stack is such
+//! a trap here, and in a proved program its end.
 //!
-//! As the other loop does, this one relies on the compiler for the targets of branches and calls and
-//! for the code to end. It does not for the value stack: [`Cells`] checks each access.
+//! As the other loop does, this one relies on the targets of branches and calls and on the code to end:
+//! `made_ready` checks that. [`Cells`] checks each access to the value stack.
 use super::direct_i64::{self, CALLS, SLOTS};
 use crate::{
     vm::value_stack::Cells, InstructionPtr, Opcode, RwasmExecutor, TrapCode, UntypedValue,
@@ -49,11 +50,10 @@ impl<T> RwasmExecutor<'_, T> {
             return Err(TrapCode::UnreachableCodeReached);
         }
         let code = InstructionPtr::new(self.module.code_section.as_ptr());
-        let most_cells = self.value_stack.maximum_len();
         loop {
             let mut ip = self.ip;
             // the most cells that a `StackCheck` may ask for without a new window
-            let reserved = self.value_stack.capacity().min(most_cells);
+            let reserved = self.value_stack.unchecked_len();
             let mut cells = Cells::new(self.value_stack, self.sp);
             let mut memory = self.store.global_memory.view();
             // Global 0, the stack pointer of most modules, once it was looked for and is there. A
@@ -123,11 +123,11 @@ impl<T> RwasmExecutor<'_, T> {
                     }};
                 }
                 /// A 64-bit operator that cannot trap. Near a bound its helper runs, for only the
-                /// helper ends where the chain does.
+                /// helper ends where the chain does, and leaves the window that the chain has.
                 macro_rules! direct {
                     ($operator:ident, $result:expr) => {{
                         if self.call_stack.len() + CALLS > N_MAX_RECURSION_DEPTH
-                            || cells.height() + SLOTS > most_cells
+                            || cells.height() + SLOTS > reserved
                         {
                             break Pause::Step(ip.get());
                         }

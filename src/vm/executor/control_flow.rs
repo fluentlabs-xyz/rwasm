@@ -103,9 +103,26 @@ impl<'a, T> RwasmExecutor<'a, T> {
         self.ip.add(2);
         self.value_stack.sync_stack_ptr(self.sp);
         self.sp = self.value_stack.stack_ptr();
-        self.ip = InstructionPtr::new(self.module.code_section.as_ptr());
-        self.ip.add(instr_ref as usize);
+        self.enter(instr_ref);
         Ok(())
+    }
+
+    /// Goes to a function that a table names, which can be any number.
+    ///
+    /// # Panics
+    ///
+    /// In a proved program, where the code has no such place: whoever runs the chain has no result there
+    /// that a proof could hold.
+    #[inline(always)]
+    fn enter(&mut self, function: u32) {
+        let code = &self.module.code_section;
+        #[cfg(feature = "proved-interpreter")]
+        assert!(
+            (function as usize) < code.len(),
+            "a table names no function"
+        );
+        self.ip = InstructionPtr::new(code.as_ptr());
+        self.ip.add(function as usize);
     }
 
     #[inline(always)]
@@ -159,8 +176,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
         }
         self.call_stack.push(self.ip);
         self.sp = self.value_stack.stack_ptr();
-        self.ip = InstructionPtr::new(self.module.code_section.as_ptr());
-        self.ip.add(instr_ref as usize);
+        self.enter(instr_ref);
         Ok(())
     }
 }

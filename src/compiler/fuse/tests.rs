@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    compiled_anew, CompilationConfig, ImportLinker, ImportName, RwasmModule, Stored,
-    SyscallFuelParams,
+    made_ready, CompilationConfig, ImportLinker, ImportName, RwasmModule, SyscallFuelParams,
 };
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 
@@ -183,6 +182,6 @@ fn ready(wasm: &[u8]) -> RwasmModule {
         .with_max_code_len(100_000_000)
         .with_max_allowed_function_types(100_000)
         .with_default_imported_global_value(1i64);
-    let stored = RwasmModule::compile(config.clone(), wasm).unwrap().0;
-    compiled_anew(Stored::Module(&stored), [config]).unwrap()
+    let stored = RwasmModule::compile(config, wasm).unwrap().0;
+    made_ready(stored).unwrap()
 }
