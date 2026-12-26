@@ -1,11 +1,11 @@
 //! The value stack as the interpreter's loop holds it between two operations that may move it.
-use super::{ValueStack, ValueStackPtr};
+use super::{outside_of_the_stack, ValueStack, ValueStackPtr};
 use crate::{TrapCode, UntypedValue};
 use core::marker::PhantomData;
 
 /// The window of the value stack and its top. Every access is held against the window that a
-/// [`ValueStackPtr`] has, before anything changes, and one outside gives the trap that the
-/// interpreter makes of its flag: [`TrapCode::StackOverflow`].
+/// [`ValueStackPtr`] has, before anything changes, and one outside ends as the
+/// interpreter ends for its flag: [`outside_of_the_stack`].
 ///
 /// `base <= top <= end` at every moment, in steps of whole cells.
 pub(crate) struct Cells<'s> {
@@ -50,7 +50,7 @@ impl<'s> Cells<'s> {
     #[inline(always)]
     pub(crate) fn room<const N: usize>(&self) -> Result<(), TrapCode> {
         if self.end as usize - (self.top as usize) < N * size_of::<UntypedValue>() {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         Ok(())
     }
@@ -64,7 +64,7 @@ impl<'s> Cells<'s> {
     ) -> Result<(), TrapCode> {
         const { assert!(M <= N) };
         if (self.top as usize - self.base as usize) < N * size_of::<UntypedValue>() {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         // SAFETY: the window has `N` cells below the top, and so `M`; a cell is a `u32` in memory.
         unsafe {
@@ -129,7 +129,7 @@ impl<'s> Cells<'s> {
     pub(crate) fn push_zeros(&mut self, count: usize) -> Result<(), TrapCode> {
         let free = (self.end as usize - self.top as usize) / size_of::<UntypedValue>();
         if count > free {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         // SAFETY: the window has `count` cells above the top.
         unsafe {
@@ -142,7 +142,7 @@ impl<'s> Cells<'s> {
     #[inline(always)]
     pub(crate) fn drop_cells(&mut self, count: usize) -> Result<(), TrapCode> {
         if count > self.height() {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         // SAFETY: the window has `count` cells below the top.
         self.top = unsafe { self.top.sub(count) };
@@ -157,7 +157,7 @@ impl<'s> Cells<'s> {
         let at = height.wrapping_sub(distance);
         // no distance and one that is too large both leave `at` at `height` or above
         if at >= height {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         Ok(self.base.wrapping_byte_add(at))
     }

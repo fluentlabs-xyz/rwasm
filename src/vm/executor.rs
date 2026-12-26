@@ -16,6 +16,7 @@ use crate::{
     CallStack, InstructionPtr, Opcode, RwasmCaller, RwasmModule, RwasmStore, SysFuncIdx, TrapCode,
     TypedCaller, Value, ValueStack, ValueStackPtr,
 };
+use crate::vm::value_stack::outside_of_the_stack;
 use smallvec::SmallVec;
 
 /// The `RwasmExecutor` struct is a foundational component for executing WebAssembly modules
@@ -168,7 +169,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
             self.value_stack.reset();
             self.call_stack.reset();
             self.store.last_signature = None;
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         self.value_stack.sync_stack_ptr(self.sp);
         // Execution is over, make sure the stack is clear (it's guaranteed by wasm validation)
@@ -257,7 +258,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
     ///
     /// # Errors
     ///
-    /// With [`TrapCode::StackOverflow`] if `instr` addressed a cell outside the value stack. The
+    /// With what [`outside_of_the_stack`] gives if `instr` addressed a cell outside the value stack. The
     /// offending access itself was already suppressed by [`ValueStackPtr`], this only stops the
     /// execution from carrying on with a corrupted stack.
     ///
@@ -273,7 +274,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
         let instr = instr.unfused();
         let result = self.execute(instr);
         if self.sp.is_out_of_bounds() {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         result
     }
@@ -589,7 +590,7 @@ impl<'a, T> RwasmExecutor<'a, T> {
         // A parameter popped from outside the value stack is a fabricated zero. The host must not
         // observe it: its side effects would happen before `step` gets to see the flag.
         if self.sp.is_out_of_bounds() {
-            return Err(TrapCode::StackOverflow);
+            return Err(outside_of_the_stack());
         }
         // Results replace the popped parameters. Reserve their slot widths before invoking the
         // host, so a valid full stack is not rejected and wide results have enough capacity.

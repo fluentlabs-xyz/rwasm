@@ -33,7 +33,7 @@ pub(crate) use kept::drain_zero_buffers;
 /// left to the callers.
 pub struct GlobalMemory {
     /// Owner of the bytes of a `Vec` memory; empty when the memory is pooled. Only `new` and
-    /// `grow` touch it, and both refresh `base` and `len` afterwards.
+    /// `grow` move them, and both refresh `base` and `len` afterwards.
     buffer: Buffer,
     /// First byte of the memory: the heap block of `buffer`, or the mapping of the leased slot.
     base: NonNull<u8>,

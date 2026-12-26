@@ -13,6 +13,20 @@ mod cells;
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
 pub(crate) use cells::Cells;
 
+/// How an access outside of the value stack ends, which only code with a wrong `StackCheck` makes.
+///
+/// A trap, and in a proved program the end of the program. How far the buffer reaches behind the
+/// checked height is not the same in every interpreter, so another one may find the cell and go on,
+/// and the trap would be a result that the chain does not have.
+#[cold]
+#[inline(never)]
+pub(crate) fn outside_of_the_stack() -> TrapCode {
+    #[cfg(target_os = "zkvm")]
+    panic!("an access outside of the value stack: the compiler counted its height wrongly");
+    #[cfg(not(target_os = "zkvm"))]
+    TrapCode::StackOverflow
+}
+
 /// The value stack used to execute Wasm bytecode.
 ///
 /// # Note
