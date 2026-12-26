@@ -134,10 +134,14 @@ impl Buffer {
         if len == 0 {
             return;
         }
-        for piece in offset / MARKED..=(offset + len - 1) / MARKED {
-            let mut mark = [0; WORD];
-            mark[piece % WORD] = 1;
-            self.marks[piece / WORD] |= u32::from_ne_bytes(mark);
+        let (first, last) = (offset / MARKED, (offset + len - 1) / MARKED);
+        let count = self.marks.len() * WORD;
+        // SAFETY: a word is as many bytes that are all numbers, and `self` is borrowed for as long.
+        let marks = unsafe { core::slice::from_raw_parts_mut(self.marks(), count) };
+        if first == last {
+            marks[first] = 1;
+        } else {
+            marks[first..=last].fill(1);
         }
     }
 
