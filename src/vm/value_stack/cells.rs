@@ -155,7 +155,8 @@ impl<'s> Cells<'s> {
         let height = self.top as usize - self.base as usize;
         let distance = (depth as usize).wrapping_mul(size_of::<UntypedValue>());
         let at = height.wrapping_sub(distance);
-        // no distance and one that is too large both leave `at` at `height` or above
+        // No distance and one that is too large both leave `at` at `height` or above. The product does
+        // not overflow, for `made_ready` lets no depth pass that would do so on 32 bits.
         if at >= height {
             return Err(outside_of_the_stack());
         }

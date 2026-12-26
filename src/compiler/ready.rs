@@ -1,22 +1,23 @@
 //! The form in which the VM of a proved program runs a module, and what a module has to be for it.
 //!
 //! The loop checks every access to the stack, the memory, the tables and the sections, but not where
-//! the next operation lies ([`InstructionPtr`](crate::InstructionPtr)). That is checked here, once for
-//! all operations. So a module may come from any compiler: what it does is up to it, but the loop never
-//! leaves its code.
+//! the next operation lies ([`InstructionPtr`](crate::InstructionPtr)), nor whether the distance to a
+//! local fits the machine's addresses. Both are checked here, once for all operations. So a module may
+//! come from any compiler: what it does is up to it, but the loop never leaves its code or its stack.
 use super::snippets::Snippet;
-use crate::{InstructionSet, Opcode, RwasmModule, RwasmModuleInner};
+use crate::{types::UntypedValue, InstructionSet, Opcode, RwasmModule, RwasmModuleInner};
 use alloc::{collections::BTreeMap, vec::Vec};
+use core::mem::size_of;
 
 /// `module` as it is run, with each call of a 64-bit helper and each common run as one operation. None
-/// where a jump or a call leads out of its code.
+/// where a jump or a call leads out of its code, or a local lies further than any stack reaches.
 ///
 /// The functions that a table names are not looked at, for a module can put any number there while it
 /// runs: the VM looks at each when it is called.
 pub fn made_ready(module: RwasmModule) -> Option<RwasmModule> {
     let mut module = RwasmModuleInner::from(module);
     let code = &mut module.code_section.instr;
-    if !stays_inside(code) {
+    if !is_sound(code) {
         return None;
     }
     let helpers = Helpers::new();
@@ -35,6 +36,7 @@ pub fn made_ready(module: RwasmModule) -> Option<RwasmModule> {
     // The code of a compiler ends in a jump, a call without a return or a charge that nothing reaches.
     // Most modules have a helper last, and then nothing has to be moved for one more operation.
     if !matches!(code.last(), Some(Opcode::Return)) {
+        code.reserve_exact(1);
         code.push(Opcode::EndOfCode);
     }
     #[cfg(not(feature = "memory-pool"))]
@@ -42,9 +44,13 @@ pub fn made_ready(module: RwasmModule) -> Option<RwasmModule> {
     Some(module.into())
 }
 
-/// Whether each jump and call of `code` leads to an operation of it, and the word that names the table
-/// of an operation is there.
-fn stays_inside(code: &[Opcode]) -> bool {
+/// The furthest local whose distance in bytes fits a machine of 32 bits. A further one would name another
+/// local there, where the chain's machines find none.
+const FURTHEST_LOCAL: u32 = u32::MAX / size_of::<UntypedValue>() as u32;
+
+/// Whether each jump and call of `code` leads to an operation of it, the word that names the table of an
+/// operation is there, and no local lies beyond [`FURTHEST_LOCAL`].
+fn is_sound(code: &[Opcode]) -> bool {
     code.iter().enumerate().all(|(at, operation)| {
         let place = match *operation {
             Opcode::Br(offset) | Opcode::BrIfEqz(offset) | Opcode::BrIfNez(offset) => {
@@ -59,6 +65,9 @@ fn stays_inside(code: &[Opcode]) -> bool {
             }
             Opcode::CallIndirect(_) | Opcode::ReturnCallIndirect(_) | Opcode::TableInit(_) => {
                 Some(at + 1)
+            }
+            Opcode::LocalGet(depth) | Opcode::LocalSet(depth) | Opcode::LocalTee(depth) => {
+                return depth <= FURTHEST_LOCAL
             }
             _ => return true,
         };

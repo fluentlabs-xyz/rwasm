@@ -11,12 +11,13 @@ are in `.claude/skills/bump-version/SKILL.md`.
 
 ### Added
 - `proved-interpreter` feature (experimental, off by default): the interpreter for a program whose
-  own execution is proved, where each operation of the machine costs. `made_ready` then takes a stored
-  module, refuses one whose jumps or calls lead out of its code, and gives it for one run in which the calls of the 64-bit helpers and the common runs of operations are
-  one operation each; none of these has an encoding. A second loop with its state in registers runs
-  it, and the memory of an instance that ends is kept for the next one, cleared where it was
-  written. `StrategyDefinition::create_lasting_executor` makes the instances that outlive others
-  and so take no kept memory. A result, a trap, the fuel and the emitted bytes are those of a build
+  own execution is proved, where each operation of the machine costs. `made_ready` then takes a
+  stored module, refuses one that would leave its code or its stack, and gives it for one run in
+  which the calls of the 64-bit helpers and the common runs of operations are one operation each;
+  none of these has an encoding. A second loop with its state in registers runs it, and the memory
+  of an instance that ends is kept for the next one, cleared where it was written.
+  `StrategyDefinition::create_lasting_executor` makes the instances that outlive others and so
+  take no kept memory. A result, a trap, the fuel and the emitted bytes are those of a build
   without the feature. With `memory-pool` only the 64-bit operations remain of it.
 
 ### Fixed

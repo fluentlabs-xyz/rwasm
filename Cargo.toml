@@ -82,9 +82,8 @@ pooling-allocator = []
 # The interpreter for a program whose execution is proved, with the same results, traps and fuel: the
 # calls of the compiler's 64-bit helpers run as single operations, the common runs of operations too,
 # the loop holds its state in registers, and the memory of an instance that has ended is kept for the
-# next one. It runs modules that this crate has compiled in the same process
-# (`StrategyDefinition::new_as_rwasm`, `compiled_anew`). What is encoded, hashed or stored is the
-# module without the single operations. With `memory-pool` only the calls of the helpers are left.
+# next one. A stored module of any compiler runs once `made_ready` has checked it. What is encoded,
+# hashed or stored is the module without the single operations. With `memory-pool` only the calls of the helpers are left.
 proved-interpreter = ["std"]
 # Experimental (FLU-1501): mmap-backed pool of linear-memory slots for instance reuse, reset by
 # dirty host pages. Unix hosts only; the feature is inert on other targets and in `no_std` builds.

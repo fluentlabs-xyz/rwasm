@@ -449,7 +449,7 @@ impl Function<'_> {
             if self.random.random_range(0..40) != 0 {
                 continue;
             }
-            let depths = [2, 3, 40, 9000, 1 << 29, 1 << 31, u32::MAX];
+            let depths = [2, 3, 40, 9000, 1 << 29, (1 << 30) - 1];
             let depth = *depths.choose(self.random).unwrap();
             match &mut self.code[at] {
                 LocalGet(it) | LocalSet(it) | LocalTee(it) => *it = depth,

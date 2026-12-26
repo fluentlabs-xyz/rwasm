@@ -161,6 +161,25 @@ fn a_jump_out_of_the_code_is_refused_and_one_to_its_edge_is_not() {
     }
 }
 
+/// A 32-bit machine cuts `4 * depth` off, and would find a cell of the stack at such a depth.
+#[test]
+fn a_local_whose_distance_overflows_32_bits_is_refused() {
+    let accesses: [fn(u32) -> Opcode; 3] = [Opcode::LocalGet, Opcode::LocalSet, Opcode::LocalTee];
+    for access in accesses {
+        for (depth, is_sound) in [
+            (0, true),
+            ((1 << 30) - 1, true),
+            (1 << 30, false),
+            ((1 << 30) + 1, false),
+            ((3 << 30) + 2, false),
+            (u32::MAX, false),
+        ] {
+            let ready = ready(vec![access(depth), Opcode::Return]);
+            assert_eq!(ready.is_some(), is_sound, "{depth}");
+        }
+    }
+}
+
 #[test]
 fn a_word_that_names_a_table_has_to_be_there() {
     use Opcode::*;
