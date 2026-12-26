@@ -23,7 +23,8 @@ The version is `0.MINOR.PATCH`. It describes **rwasm bytecode compatibility**, n
   do not break compatibility of existing rwasm bytecode, performance work, fuel corrections,
   audit follow-ups, dependency bumps, docs. A patch may change the bytes the compiler emits for
   the same wasm (a different lowering, a new prologue) as long as every opcode already exists;
-  say so in the changelog, because module hashes and `CompilationConfig::codegen_identity` move.
+  say so in the changelog, because module hashes move, and add a `RwasmVersion`:
+  `another_output_takes_another_version` in `tests/codegen_determinism.rs` fails until then.
 - A Rust API change on its own does not drive the version. Record it under **Changed** in the
   changelog and name what downstreams (fluentbase, the wasmtime fork) must adapt.
 

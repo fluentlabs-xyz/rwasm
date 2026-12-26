@@ -8,7 +8,7 @@ use crate::{
     },
     CompilationConfig, CompilationError, ConstructorParams, DataSegmentIdx, ElementSegmentIdx,
     FuncIdx, FuncRef, GlobalIdx, GlobalVariable, ImportName, Opcode, RwasmModule, RwasmModuleInner,
-    TableIdx, DEFAULT_MEMORY_INDEX, SNIPPET_FUNC_IDX_UNRESOLVED,
+    RwasmVersion, TableIdx, DEFAULT_MEMORY_INDEX, SNIPPET_FUNC_IDX_UNRESOLVED,
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -273,6 +273,7 @@ impl ModuleParser {
         }
 
         let module = RwasmModuleInner {
+            version: RwasmVersion::default(),
             code_section,
             data_section: self
                 .allocations

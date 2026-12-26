@@ -10,9 +10,10 @@ Each encoded module starts with:
 
 1. Magic byte 0: `0xEF`
 2. Magic byte 1: `0x52` (`'R'`)
-3. Version: `0x01`
+3. Version, a `RwasmVersion`: `0x01` or `0x03`; `0x02` is the format of the register machine (`src/v2`)
 
-Decode fails if magic/version do not match.
+Decode fails on another magic or an unknown version. A module keeps its version: encoded again, it
+has the bytes that it was decoded from, so the hash of a stored contract holds.
 
 ## Encoded payload order
 
@@ -40,9 +41,9 @@ After header, fields are encoded in this exact order:
 
 ## Codegen determinism
 
-The header version (`0x01`) identifies the *wire format*, not the compiler configuration. The same
-wasm input does not compile to the same bytes under every build, and the encoded module records
-nothing about the build that produced it.
+The header version names the compiler's output: with one version, the same wasm and configuration
+give the same bytes. `0x01` is the exception, for all compilers up to 0.7.3 wrote it. The
+configuration is not recorded, and neither is the build that produced the module.
 
 Inputs that change emitted bytecode:
 
@@ -67,8 +68,11 @@ Compilers at the same revision agreeing on this value produce identical bytecode
 input; pin the compiler revision separately. The fingerprint is **not**
 part of the wire format, so a host that addresses modules by hash must carry the identity alongside
 the bytecode and reject a module whose producer identity does not match its own. Embedding the
-identity in the header would require a `RWASM_VERSION_V2` bump and would change the bytes (and
-hashes) of every module.
+identity in the header would change the bytes (and hashes) of every module.
+
+A change of the emitted bytes takes a new version, held by `another_output_takes_another_version` in
+`tests/codegen_determinism.rs`. Every node and every program that proves a block has to know the version
+before a compiler of the chain writes it: until then such a module is malformed to them.
 
 ## Constructor/custom-section note
 

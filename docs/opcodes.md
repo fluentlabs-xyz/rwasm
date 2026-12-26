@@ -146,7 +146,7 @@ not as a recommended/guaranteed opcode set for production integration.
   `src == 0 && len == 0`. The existing init instruction checks dropped segments and destination
   bounds, including empty copies. Neither its encoding nor its runtime semantics changes.
 - Pre-audit artifacts keep decoding, but need recompilation to replace their old injected guards.
-  New instruction sequences change module bytes and hashes even though the wire version stays 1;
+  New instruction sequences change module bytes and hashes, though both outputs carry version 1;
   `CompilationConfig::codegen_identity()` retains domain version 1. Its hashes now also include
   `max_allowed_function_types` to isolate compilation limits in the cache. Pin the compiler
   revision separately to identify the changed lowering.

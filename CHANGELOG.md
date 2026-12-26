@@ -20,6 +20,15 @@ are in `.claude/skills/bump-version/SKILL.md`.
   take no kept memory. A result, a trap, the fuel and the emitted bytes are those of a build
   without the feature. With `memory-pool` only the 64-bit operations remain of it.
 
+### Changed
+- The version byte of a module numbers the compiler's output (`RwasmVersion`), and the compiler now
+  writes 3. Modules with 1 decode and run as before, and `RwasmModuleInner::version` keeps the number
+  when a module is encoded again. 2 is the format of the register machine. **Every node and every
+  program that proves blocks has to run this release before a compiler of the chain does**: an older
+  one refuses 3 as malformed. All module hashes of newly compiled contracts change. A test fails
+  when the output changes under the same number. Code that builds a `RwasmModuleInner` names the
+  version or takes the rest from `Default`.
+
 ### Fixed
 - `return_call_indirect` reserved one value-stack slot too few. The compiler dropped the function
   index from its emulated stack height before shuffling the callee's arguments down over the

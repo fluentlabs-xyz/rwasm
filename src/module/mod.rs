@@ -3,7 +3,7 @@ use crate::{
     CompilationConfig, CompilationError, ConstructorParams, HintType, InstructionSet, ModuleParser,
     Opcode,
 };
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use bincode::{
     de::Decoder,
     enc::Encoder,
@@ -49,14 +49,7 @@ impl RwasmModule {
     }
 
     pub fn empty() -> Self {
-        RwasmModuleInner {
-            code_section: InstructionSet::default(),
-            data_section: vec![],
-            elem_section: vec![],
-            hint_section: vec![],
-            source_pc: 0,
-        }
-        .into()
+        RwasmModuleInner::default().into()
     }
 
     /// Decodes one rWasm module from a trusted binary.
@@ -143,6 +136,9 @@ impl Deref for RwasmModule {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct RwasmModuleInner {
+    /// Which compiler output this is; it stays what it was when the module is encoded again.
+    pub version: RwasmVersion,
+
     /// The main instruction set (bytecode) for this module that includes an entrypoint
     /// and all required functions.
     ///
@@ -173,14 +169,40 @@ pub struct RwasmModuleInner {
 pub const RWASM_MAGIC_BYTE_0: u8 = 0xef;
 pub const RWASM_MAGIC_BYTE_1: u8 = 0x52;
 
-/// Rwasm binary version
-pub const RWASM_VERSION_V1: u8 = 0x01;
+/// The number of a compiler's output, the byte behind the magic of a module.
+///
+/// The same Wasm and configuration give the same bytes with the same number. A compiler that writes
+/// anything else takes a new number, and every machine of a chain has to know a number before a
+/// compiler of that chain writes it: to one that does not, the module is malformed.
+///
+/// `2` is the version byte of the register machine's modules (`crate::v2`), which are another format.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[repr(u8)]
+pub enum RwasmVersion {
+    /// All compilers up to 0.7.3, whose outputs differ among themselves.
+    V1 = 1,
+    /// `StackCheck` counts the operand that `return_call_indirect` moves its arguments over.
+    #[default]
+    V3 = 3,
+}
+
+impl RwasmVersion {
+    /// The version with this number, if this crate can run it.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::V1),
+            3 => Some(Self::V3),
+            _ => None,
+        }
+    }
+}
 
 impl Encode for RwasmModuleInner {
     fn encode<E: Encoder>(&self, encoder: &mut E) -> Result<(), EncodeError> {
         Encode::encode(&RWASM_MAGIC_BYTE_0, encoder)?;
         Encode::encode(&RWASM_MAGIC_BYTE_1, encoder)?;
-        Encode::encode(&RWASM_VERSION_V1, encoder)?;
+        Encode::encode(&(self.version as u8), encoder)?;
         Encode::encode(&self.code_section, encoder)?;
         Encode::encode(&self.data_section, encoder)?;
         Encode::encode(&self.elem_section, encoder)?;
@@ -198,9 +220,8 @@ impl<Context> Decode<Context> for RwasmModuleInner {
             return Err(DecodeError::Other("rwasm: invalid magic bytes"));
         }
         let version: u8 = Decode::decode(decoder)?;
-        if version != RWASM_VERSION_V1 {
-            return Err(DecodeError::Other("rwasm: not supported version"));
-        }
+        let version = RwasmVersion::from_byte(version)
+            .ok_or(DecodeError::Other("rwasm: not supported version"))?;
         let code_section: InstructionSet = Decode::decode(decoder)?;
         let data_section = decode_section_bytes(decoder)?;
         let elem_section: Vec<u32> = decode_section_vec(decoder)?;
@@ -217,6 +238,7 @@ impl<Context> Decode<Context> for RwasmModuleInner {
             Err(err) => return Err(err),
         };
         Ok(Self {
+            version,
             code_section,
             data_section,
             elem_section,
@@ -291,6 +313,7 @@ impl RwasmModuleBuilder {
 
     pub fn build(self) -> RwasmModule {
         RwasmModuleInner {
+            version: RwasmVersion::default(),
             code_section: self.code_section,
             data_section: self.data_section,
             elem_section: self.elem_section,
@@ -310,8 +333,8 @@ impl From<RwasmModuleBuilder> for RwasmModule {
 #[cfg(test)]
 mod tests {
     use crate::{
-        instruction_set, RwasmModule, RwasmModuleInner, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
-        RWASM_VERSION_V1,
+        instruction_set, RwasmModule, RwasmModuleInner, RwasmVersion, RWASM_MAGIC_BYTE_0,
+        RWASM_MAGIC_BYTE_1,
     };
     use bincode::error::DecodeError;
     use hex_literal::hex;
@@ -330,6 +353,7 @@ mod tests {
             elem_section: vec![],
             hint_section: vec![],
             source_pc: 0,
+            ..Default::default()
         }
     }
 
@@ -343,6 +367,24 @@ mod tests {
             bincode::decode_from_slice(&encoded_module, bincode::config::legacy()).unwrap();
         assert_eq!(module, module2);
         assert_eq!(encoded_module, RwasmModule::from(module2).serialize());
+    }
+
+    /// A chain keeps contracts of older compilers, whose hash is over these very bytes.
+    #[test]
+    fn a_module_keeps_its_version_and_unknown_ones_are_refused() {
+        let known = [RwasmVersion::V1, RwasmVersion::V3];
+        let mut bytes = RwasmModule::from(test_module()).serialize();
+        for number in 0..=u8::MAX {
+            bytes[2] = number;
+            let version = known.into_iter().find(|version| *version as u8 == number);
+            match RwasmModule::new_checked_exact(&bytes) {
+                Ok(module) => {
+                    assert_eq!(Some(module.version), version);
+                    assert_eq!(module.serialize(), bytes);
+                }
+                Err(error) => assert!(version.is_none(), "{number}: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -398,7 +440,11 @@ mod tests {
         // code, data, elem, hint.
         for preceding_sections in 0..4 {
             for bogus_length in [u64::MAX, 1u64 << 40] {
-                let mut sink = vec![RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V1];
+                let mut sink = vec![
+                    RWASM_MAGIC_BYTE_0,
+                    RWASM_MAGIC_BYTE_1,
+                    RwasmVersion::V1 as u8,
+                ];
                 for _ in 0..preceding_sections {
                     sink.extend_from_slice(&0u64.to_le_bytes());
                 }

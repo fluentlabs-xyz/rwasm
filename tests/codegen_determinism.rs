@@ -20,8 +20,8 @@
 
 use rwasm::{
     always_failing_syscall_handler, CompilationConfig, ExecutionEngine, ImportLinker,
-    ImportLinkerEntity, ImportName, RwasmModule, RwasmStore, StateRouterConfig, StoreTr,
-    SyscallFuelParams, ValType, Value,
+    ImportLinkerEntity, ImportName, RwasmModule, RwasmStore, RwasmVersion, StateRouterConfig,
+    StoreTr, SyscallFuelParams, ValType, Value,
 };
 use std::sync::Arc;
 use tiny_keccak::{Hasher, Keccak};
@@ -226,11 +226,14 @@ fn fingerprint() -> String {
 #[test]
 fn golden_bytecode_is_pinned() {
     let cfg = CompilationConfig::default_strategy_compatible().with_entrypoint_name("main".into());
-    let tiny = RwasmModule::compile(cfg.clone(), &tiny_wasm()).unwrap().0.serialize();
+    let tiny = RwasmModule::compile(cfg.clone(), &tiny_wasm())
+        .unwrap()
+        .0
+        .serialize();
     assert_eq!(tiny.len(), 147);
     assert_eq!(
         hex::encode(&tiny),
-        "ef52010a0000000000000013000000050000000b0000000c0000000300000012000000\
+        "ef52030a0000000000000013000000050000000b0000000c0000000300000012000000\
          0000000009000000040000001300000002000000150000000100000015000000000000\
          00410000000b0000000000000000000000000000000000000028000000000000000061\
          736d010000000105016000017f03020100070801046d61696e00000a09010700410141\
@@ -239,29 +242,196 @@ fn golden_bytecode_is_pinned() {
     );
     assert_eq!(
         keccak(&tiny),
-        "12c07e705a813955cb12954b176737173c9d88fda4e7ead8f2ac39620d810a18"
+        "7c4126f9fb2299bda2b2bc7c1ed16cefb18ef4b16fe85183a9b896d825cdc527"
     );
 
     // snippet emission
-    let snip = RwasmModule::compile(cfg.clone(), &snippets_wasm()).unwrap().0.serialize();
+    let snip = RwasmModule::compile(cfg.clone(), &snippets_wasm())
+        .unwrap()
+        .0
+        .serialize();
     assert_eq!(
         keccak(&snip),
-        "53eafcadfc126cbd255fae9c22ad5d8cc1230d4262cdc2492919fd8ae4bcdd13"
+        "a46cba068ac5e2da84b7db65f6616fc78e8575b13e5c4016c2cb9541588947c5"
     );
     let nosnip = CompilationConfig::default()
         .with_code_snippets(false)
         .with_entrypoint_name("main".into());
-    let no_snip_bytes = RwasmModule::compile(nosnip, &snippets_wasm()).unwrap().0.serialize();
+    let no_snip_bytes = RwasmModule::compile(nosnip, &snippets_wasm())
+        .unwrap()
+        .0
+        .serialize();
     assert_eq!(
         keccak(&no_snip_bytes),
-        "e12a22f2bc0c2188202dbe7f43301a07f052bdc7978da497731fa4da66a4a6bf"
+        "bd2a148dd3aced9d77a70d1bbe109cd3a8ad191d7f58c5300add794cbe3bd9a8"
     );
-    assert_ne!(snip, no_snip_bytes, "code_snippets must change emitted bytes");
+    assert_ne!(
+        snip, no_snip_bytes,
+        "code_snippets must change emitted bytes"
+    );
     let rwasm_only_fuel = CompilationConfig::default().with_entrypoint_name("main".into());
-    let fuel_bytes = RwasmModule::compile(rwasm_only_fuel, &snippets_wasm()).unwrap().0.serialize();
+    let fuel_bytes = RwasmModule::compile(rwasm_only_fuel, &snippets_wasm())
+        .unwrap()
+        .0
+        .serialize();
     assert_eq!(
         keccak(&fuel_bytes),
-        "9fc316549b90331412ae5dc355549e9dae54c5294154f596e537d0193c88df10"
+        "8c929e44617358558d616bd68d9460462e29ea8e9709a9ffeb6b2cc34f6799a3"
+    );
+}
+
+/// Every operator that lowers to operations, one function for each, and each way to call and to branch.
+fn operators_wasm() -> Vec<u8> {
+    let mut functions = String::new();
+    let mut add = |inputs: &str, output: &str, body: String| {
+        functions.push_str(&format!(
+            "(func (param {inputs}) (result {output}) {body})\n"
+        ));
+    };
+    for ty in ["i32", "i64"] {
+        for name in ["clz", "ctz", "popcnt", "extend8_s", "extend16_s"] {
+            add(ty, ty, format!("({ty}.{name} (local.get 0))"));
+        }
+        add(ty, "i32", format!("({ty}.eqz (local.get 0))"));
+        for name in [
+            "add", "sub", "mul", "div_s", "div_u", "rem_s", "rem_u", "and", "or", "xor", "shl",
+            "shr_s", "shr_u", "rotl", "rotr",
+        ] {
+            add(
+                &format!("{ty} {ty}"),
+                ty,
+                format!("({ty}.{name} (local.get 0) (local.get 1))"),
+            );
+            add(
+                ty,
+                ty,
+                format!("({ty}.{name} (local.get 0) ({ty}.const 77))"),
+            );
+        }
+        for name in [
+            "eq", "ne", "lt_s", "lt_u", "gt_s", "gt_u", "le_s", "le_u", "ge_s", "ge_u",
+        ] {
+            add(
+                &format!("{ty} {ty}"),
+                "i32",
+                format!("({ty}.{name} (local.get 0) (local.get 1))"),
+            );
+            add(
+                ty,
+                "i32",
+                format!("({ty}.{name} (local.get 0) ({ty}.const -5))"),
+            );
+        }
+        for name in ["load", "load8_s", "load8_u", "load16_s", "load16_u"] {
+            add("i32", ty, format!("({ty}.{name} offset=12 (local.get 0))"));
+        }
+        for name in ["store", "store8", "store16"] {
+            let body = format!("({ty}.{name} offset=12 (local.get 0) (local.get 1)) (local.get 1)");
+            add(&format!("i32 {ty}"), ty, body);
+        }
+        let body = "(select (local.get 0) (local.get 1) (local.get 2))".into();
+        add(&format!("{ty} {ty} i32"), ty, body);
+        let body = format!("(global.set ${ty} (local.tee 0 (global.get ${ty}))) (local.get 0)");
+        add(ty, ty, body);
+    }
+    add("i64", "i64", "(i64.extend32_s (local.get 0))".into());
+    for name in ["load32_s", "load32_u"] {
+        add("i32", "i64", format!("(i64.{name} (local.get 0))"));
+    }
+    add(
+        "i64",
+        "i64",
+        "(i64.store32 (i32.const 0) (local.get 0)) (local.get 0)".into(),
+    );
+    add("i64", "i32", "(i32.wrap_i64 (local.get 0))".into());
+    add("i32", "i64", "(i64.extend_i32_s (local.get 0))".into());
+    add("i32", "i64", "(i64.extend_i32_u (local.get 0))".into());
+    let text = format!(
+        r#"(module
+          (type $f (func (param i32 i64) (result i64)))
+          (memory (export "memory") 1 4) (table $t 4 8 funcref)
+          (global $i32 (mut i32) (i32.const 7)) (global $i64 (mut i64) (i64.const -7))
+          (data (i32.const 16) "active") (data $d "passive")
+          (elem (i32.const 1) func $leaf $tail) (elem $e func $leaf $indirect)
+          {functions}
+          (func $leaf (type $f) (local i32 i64 i64) (local.set 3 (local.get 1)) (local.get 3))
+          (func $calls (type $f) (i64.add (call $leaf (local.get 0) (local.get 1))
+            (call_indirect $t (type $f) (local.get 0) (local.get 1) (local.get 0))))
+          (func $tail (type $f) (return_call $calls (local.get 0) (local.get 1)))
+          (func $indirect (type $f)
+            (return_call_indirect $t (type $f) (local.get 0) (local.get 1) (i32.const 1)))
+          (func $flow (type $f)
+            (block $a (block $b (block $c
+              (br_table $a $b $c (local.get 0)))
+              (if (local.get 0) (then (br $a)) (else (return (local.get 1)))))
+              (loop $l (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+                (br_if $l (local.get 0))))
+            (block $r (result i64)
+              (drop (br_if $r (local.get 1) (local.get 0))) (i64.const 3)))
+          (func $bulk (param i32) (result i32)
+            (memory.fill (local.get 0) (i32.const 1) (i32.const 9))
+            (memory.copy (local.get 0) (i32.const 4) (i32.const 9))
+            (memory.init $d (local.get 0) (i32.const 0) (i32.const 3)) (data.drop $d)
+            (table.init $t $e (local.get 0) (i32.const 0) (i32.const 1)) (elem.drop $e)
+            (table.copy $t $t (local.get 0) (i32.const 0) (i32.const 1))
+            (table.set $t (i32.const 3) (table.get $t (i32.const 1)))
+            (table.fill $t (i32.const 0) (ref.null func) (i32.const 1))
+            (drop (table.grow $t (ref.null func) (i32.const 1))) (drop (table.size $t))
+            (i32.add (memory.grow (local.get 0)) (memory.size)))
+          (func (export "main") (unreachable)))"#
+    );
+    wat::parse_str(text).unwrap()
+}
+
+/// The number in a module stands for these very bytes. Where this digest changes, contracts compiled from
+/// now on differ from those that a chain has under the same number: add a [`RwasmVersion`], make it the
+/// default one, and only then change the digest. The nodes of a chain have to know the number first.
+#[test]
+#[cfg_attr(feature = "fpu", ignore = "the feature changes the output on purpose")]
+fn another_output_takes_another_version() {
+    let mut modules = corpus();
+    modules.push(("operators", operators_wasm()));
+    for (name, wasm) in [
+        (
+            "nitro",
+            &include_bytes!("assets/nitro-verifier-stack-ub.wasm")[..],
+        ),
+        ("panic", include_bytes!("assets/panic-stack-ub.wasm")),
+        (
+            "secp256k1",
+            include_bytes!("assets/secp256k1-stack-ub.wasm"),
+        ),
+        ("wide", include_bytes!("assets/wide-arithmetic-guest.wasm")),
+    ] {
+        modules.push((name, wasm.to_vec()));
+    }
+    let mut outcomes = String::new();
+    for (name, wasm) in modules {
+        let before = outcomes.len();
+        for (config, value) in matrix() {
+            outcomes.push_str(&format!(
+                "{name}/{config}={};",
+                compile_outcome(&value, &wasm)
+            ));
+        }
+        if name == "operators" {
+            assert!(
+                outcomes[before..].contains("compat_main=ok:"),
+                "{}",
+                &outcomes[before..]
+            );
+        }
+    }
+    assert_eq!(
+        (
+            RwasmVersion::default(),
+            keccak(outcomes.as_bytes()).as_str()
+        ),
+        (
+            RwasmVersion::V3,
+            "ace3ec780a33329abc9f1527037633a6068780b2f38fc0b85961cddc8c8e4e4d"
+        ),
+        "the compiler writes something else"
     );
 }
 
@@ -373,16 +543,17 @@ fn fuel_and_trap_are_deterministic_over_100_runs() {
                 );
                 // instantiation itself runs the module init section, so it can run out of fuel
                 // too; that outcome is just as consensus-visible as the call outcome
-                let outcome = match linker.instantiate(&mut store, ExecutionEngine::new(), module.clone()) {
-                    Err(trap) => format!("instantiate:{trap:?}"),
-                    Ok(instance) => {
-                        let mut result = result_template.clone();
-                        match instance.execute(&mut store, &[], &mut result) {
-                            Ok(()) => format!("ok:{result:?}"),
-                            Err(trap) => format!("{trap:?}"),
+                let outcome =
+                    match linker.instantiate(&mut store, ExecutionEngine::new(), module.clone()) {
+                        Err(trap) => format!("instantiate:{trap:?}"),
+                        Ok(instance) => {
+                            let mut result = result_template.clone();
+                            match instance.execute(&mut store, &[], &mut result) {
+                                Ok(()) => format!("ok:{result:?}"),
+                                Err(trap) => format!("{trap:?}"),
+                            }
                         }
-                    }
-                };
+                    };
                 seen.insert((outcome, store.remaining_fuel()));
             }
             assert_eq!(
@@ -436,5 +607,9 @@ fn codegen_is_identical_in_a_fresh_process() {
     };
     let a = run("a");
     assert!(!a.is_empty());
-    assert_eq!(a, run("b"), "codegen fingerprint differs between OS processes");
+    assert_eq!(
+        a,
+        run("b"),
+        "codegen fingerprint differs between OS processes"
+    );
 }

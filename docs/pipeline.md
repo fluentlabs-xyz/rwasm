@@ -45,7 +45,7 @@ It leaves `src == 0 && len == 0` unchanged and adds the segment's flattened-blob
 other input. The existing init instruction then checks dropped-segment state and destination bounds;
 even an empty copy executes that instruction. No segment-liveness query opcode is needed.
 
-These prologues use the existing opcode encodings and module wire version 1. They change the compiled
+These prologues use the existing opcode encodings and came with no version of their own. They change the compiled
 bytes and hashes while the codegen identity domain remains `rwasm.codegen-identity.v1`. That identity
 covers configuration and features, so compiler revisions must be pinned separately for reproducible
 artifacts. Previously compiled modules retain their old injected guards
