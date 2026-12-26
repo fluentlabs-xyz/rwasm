@@ -169,9 +169,12 @@ pub struct RwasmModuleInner {
 pub const RWASM_MAGIC_BYTE_0: u8 = 0xef;
 pub const RWASM_MAGIC_BYTE_1: u8 = 0x52;
 
+/// The version byte of the modules of all compilers up to 0.7.3.
+pub const RWASM_VERSION_V1: u8 = 0x01;
+
 /// The number of a compiler's output, the byte behind the magic of a module.
 ///
-/// The same Wasm and configuration give the same bytes with the same number. A compiler that writes
+/// The same Wasm and configuration give the same bytes with the same number, in a build without `fpu`. A compiler that writes
 /// anything else takes a new number, and every machine of a chain has to know a number before a
 /// compiler of that chain writes it: to one that does not, the module is malformed.
 ///
@@ -181,7 +184,7 @@ pub const RWASM_MAGIC_BYTE_1: u8 = 0x52;
 #[repr(u8)]
 pub enum RwasmVersion {
     /// All compilers up to 0.7.3, whose outputs differ among themselves.
-    V1 = 1,
+    V1 = RWASM_VERSION_V1,
     /// `StackCheck` counts the operand that `return_call_indirect` moves its arguments over.
     #[default]
     V3 = 3,
@@ -191,7 +194,7 @@ impl RwasmVersion {
     /// The version with this number, if this crate can run it.
     pub const fn from_byte(byte: u8) -> Option<Self> {
         match byte {
-            1 => Some(Self::V1),
+            RWASM_VERSION_V1 => Some(Self::V1),
             3 => Some(Self::V3),
             _ => None,
         }

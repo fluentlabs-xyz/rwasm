@@ -3,8 +3,8 @@
 All notable changes to rwasm, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Versions are `0.MINOR.PATCH` and describe rwasm **bytecode compatibility**, not the Rust API: the
-minor version moves only when the instruction set changes (a module compiled by the new compiler may
-not run on an older VM), the patch version for everything else. The rule and the release procedure
+minor version moves only when a module compiled by the new compiler may not run on an older VM (another
+instruction set or `RwasmVersion`), the patch version for everything else. The rule and the release procedure
 are in `.claude/skills/bump-version/SKILL.md`.
 
 ## [Unreleased]
@@ -27,7 +27,8 @@ are in `.claude/skills/bump-version/SKILL.md`.
   program that proves blocks has to run this release before a compiler of the chain does**: an older
   one refuses 3 as malformed. All module hashes of newly compiled contracts change. A test fails
   when the output changes under the same number. Code that builds a `RwasmModuleInner` names the
-  version or takes the rest from `Default`.
+  version or takes the rest from `Default`. The serde form of a module has the new field too: what
+  was stored with serde before (a prover's witness, not a node's database) does not decode.
 
 ### Fixed
 - `return_call_indirect` reserved one value-stack slot too few. The compiler dropped the function

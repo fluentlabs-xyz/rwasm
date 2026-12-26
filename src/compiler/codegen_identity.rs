@@ -9,8 +9,8 @@
 //!
 //! [`CompilationConfig::codegen_identity`] hashes those settings into a single 32-byte value.
 //! It also includes input-validation limits so cached modules cannot bypass a stricter policy.
-//! Compiler revisions are not hashed: [`RwasmVersion`](crate::RwasmVersion) in the module tells their
-//! outputs apart.
+//! Compiler revisions are not hashed and must be pinned separately for reproducible bytecode. From
+//! [`RwasmVersion::V3`](crate::RwasmVersion) on the version in a module tells their outputs apart.
 //! Hosts that distribute or address compiled modules by hash should pin this identity next to the
 //! bytecode and reject a module whose producer identity does not match the local one — a clean
 //! error instead of a silent behavioral difference.

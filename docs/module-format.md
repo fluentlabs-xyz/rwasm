@@ -12,8 +12,9 @@ Each encoded module starts with:
 2. Magic byte 1: `0x52` (`'R'`)
 3. Version, a `RwasmVersion`: `0x01` or `0x03`; `0x02` is the format of the register machine (`src/v2`)
 
-Decode fails on another magic or an unknown version. A module keeps its version: encoded again, it
-has the bytes that it was decoded from, so the hash of a stored contract holds.
+Decode fails on another magic or an unknown version. A module keeps its version
+byte when it is encoded again. A legacy blob without `source_pc` gets these four bytes then, so
+whoever needs the hash of a stored contract takes it over the stored bytes.
 
 ## Encoded payload order
 
@@ -42,7 +43,7 @@ After header, fields are encoded in this exact order:
 ## Codegen determinism
 
 The header version names the compiler's output: with one version, the same wasm and configuration
-give the same bytes. `0x01` is the exception, for all compilers up to 0.7.3 wrote it. The
+give the same bytes, in a build without `fpu`. `0x01` is the exception, for all compilers up to 0.7.3 wrote it. The
 configuration is not recorded, and neither is the build that produced the module.
 
 Inputs that change emitted bytecode:
@@ -72,7 +73,8 @@ identity in the header would change the bytes (and hashes) of every module.
 
 A change of the emitted bytes takes a new version, held by `another_output_takes_another_version` in
 `tests/codegen_determinism.rs`. Every node and every program that proves a block has to know the version
-before a compiler of the chain writes it: until then such a module is malformed to them.
+before a compiler of the chain writes it. Until then such a module is malformed to them: a node fails
+the deployment that the others accept, and does not read such a contract from its state.
 
 ## Constructor/custom-section note
 

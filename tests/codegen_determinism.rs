@@ -16,12 +16,14 @@
 //! The golden values are pinned for a build with the `fpu` feature **off**; `fpu` changes emitted
 //! bytes on purpose (see `codegen_feature_set`). They are unchanged by the `wasmtime`/`std`/
 //! `serde` host-side features. Update them only when codegen changes on purpose: for a contract
-//! addressed by its module hash, an unintentional change here is a consensus break.
+//! addressed by its module hash, an unintentional change here is a consensus break. A change on purpose
+//! takes a new `RwasmVersion` first.
 
 use rwasm::{
     always_failing_syscall_handler, CompilationConfig, ExecutionEngine, ImportLinker,
-    ImportLinkerEntity, ImportName, RwasmModule, RwasmStore, RwasmVersion, StateRouterConfig,
-    StoreTr, SyscallFuelParams, ValType, Value,
+    ImportLinkerEntity, ImportName, LinearFuelParams, Opcode, QuadraticFuelParams, RwasmModule,
+    RwasmModuleInner, RwasmStore, RwasmVersion, StateRouterConfig, StoreTr, SyscallFuelParams,
+    ValType, Value,
 };
 use std::sync::Arc;
 use tiny_keccak::{Hasher, Keccak};
@@ -61,7 +63,7 @@ fn import_wasm() -> Vec<u8> {
              (import "env" "imp_002" (func $c (param i64 i32) (result i64)))
              (import "env" "imp_003" (func $d (param i32) (result i32)))
              (func (export "main") (result i32)
-               i32.const 1 call $a call $b
+               i32.const 1 call $a drop call $b
                i64.const 2 i32.const 3 call $c drop
                i32.const 4 call $d))"#,
     )
@@ -100,6 +102,23 @@ fn compile_at_depth(depth: u32, config: &CompilationConfig, wasm: &[u8]) -> Stri
     }
 }
 
+fn linear_fuel() -> SyscallFuelParams {
+    SyscallFuelParams::LinearFuel(LinearFuelParams {
+        base_fuel: 30,
+        param_index: 1,
+        word_cost: 6,
+    })
+}
+
+fn quadratic_fuel() -> SyscallFuelParams {
+    SyscallFuelParams::QuadraticFuel(QuadraticFuelParams {
+        local_depth: 1,
+        word_cost: 3,
+        divisor: 512,
+        fuel_denom_rate: 20,
+    })
+}
+
 /// Creates equivalent import maps in opposite insertion orders to detect order-sensitive codegen.
 fn linker(order_reversed: bool) -> ImportLinker {
     let mut entries: Vec<(ImportName, ImportLinkerEntity)> = Vec::new();
@@ -109,11 +128,18 @@ fn linker(order_reversed: bool) -> ImportLinker {
             1 => (&[], &[]),
             _ => (&[ValType::I64, ValType::I32], &[ValType::I64]),
         };
+        // the imports of `import_wasm` have one of each kind
+        let fuel = match i {
+            0 => linear_fuel(),
+            2 => quadratic_fuel(),
+            3 => SyscallFuelParams::None,
+            _ => SyscallFuelParams::Const(u64::from(i) + 1),
+        };
         entries.push((
             ImportName::new("env", &format!("imp_{i:03}")),
             ImportLinkerEntity {
                 sys_func_idx: 100 + i,
-                syscall_fuel_param: SyscallFuelParams::Const(u64::from(i) + 1),
+                syscall_fuel_param: fuel,
                 params,
                 result,
                 intrinsic: None,
@@ -226,10 +252,7 @@ fn fingerprint() -> String {
 #[test]
 fn golden_bytecode_is_pinned() {
     let cfg = CompilationConfig::default_strategy_compatible().with_entrypoint_name("main".into());
-    let tiny = RwasmModule::compile(cfg.clone(), &tiny_wasm())
-        .unwrap()
-        .0
-        .serialize();
+    let tiny = RwasmModule::compile(cfg.clone(), &tiny_wasm()).unwrap().0.serialize();
     assert_eq!(tiny.len(), 147);
     assert_eq!(
         hex::encode(&tiny),
@@ -246,10 +269,7 @@ fn golden_bytecode_is_pinned() {
     );
 
     // snippet emission
-    let snip = RwasmModule::compile(cfg.clone(), &snippets_wasm())
-        .unwrap()
-        .0
-        .serialize();
+    let snip = RwasmModule::compile(cfg.clone(), &snippets_wasm()).unwrap().0.serialize();
     assert_eq!(
         keccak(&snip),
         "a46cba068ac5e2da84b7db65f6616fc78e8575b13e5c4016c2cb9541588947c5"
@@ -257,30 +277,22 @@ fn golden_bytecode_is_pinned() {
     let nosnip = CompilationConfig::default()
         .with_code_snippets(false)
         .with_entrypoint_name("main".into());
-    let no_snip_bytes = RwasmModule::compile(nosnip, &snippets_wasm())
-        .unwrap()
-        .0
-        .serialize();
+    let no_snip_bytes = RwasmModule::compile(nosnip, &snippets_wasm()).unwrap().0.serialize();
     assert_eq!(
         keccak(&no_snip_bytes),
         "bd2a148dd3aced9d77a70d1bbe109cd3a8ad191d7f58c5300add794cbe3bd9a8"
     );
-    assert_ne!(
-        snip, no_snip_bytes,
-        "code_snippets must change emitted bytes"
-    );
+    assert_ne!(snip, no_snip_bytes, "code_snippets must change emitted bytes");
     let rwasm_only_fuel = CompilationConfig::default().with_entrypoint_name("main".into());
-    let fuel_bytes = RwasmModule::compile(rwasm_only_fuel, &snippets_wasm())
-        .unwrap()
-        .0
-        .serialize();
+    let fuel_bytes = RwasmModule::compile(rwasm_only_fuel, &snippets_wasm()).unwrap().0.serialize();
     assert_eq!(
         keccak(&fuel_bytes),
         "8c929e44617358558d616bd68d9460462e29ea8e9709a9ffeb6b2cc34f6799a3"
     );
 }
 
-/// Every operator that lowers to operations, one function for each, and each way to call and to branch.
+/// Every operator that lowers to operations, one function for each, each way to call and to branch, and
+/// what becomes a trap: a float and an access beyond the most memory that the module can have.
 fn operators_wasm() -> Vec<u8> {
     let mut functions = String::new();
     let mut add = |inputs: &str, output: &str, body: String| {
@@ -378,19 +390,91 @@ fn operators_wasm() -> Vec<u8> {
             (table.fill $t (i32.const 0) (ref.null func) (i32.const 1))
             (drop (table.grow $t (ref.null func) (i32.const 1))) (drop (table.size $t))
             (i32.add (memory.grow (local.get 0)) (memory.size)))
+          (func $kept (type $f)
+            block $a (result i64) block $b (result i64)
+              i32.const 9 i64.const 4 local.get 0 br_table $a $b $b
+            end drop i64.const 1 end)
+          (func $wide (param i64 i64 i64 i64) (result i64 i64)
+            (i64.sub128 (local.get 0) (local.get 1) (local.get 2) (local.get 3)))
+          (func $floats (param f32 f64) (result i32)
+            (f64.store (i32.const 8) (f64.mul (local.get 1) (f64.promote_f32 (local.get 0))))
+            (i32.trunc_f32_s (f32.add (f32.load (i32.const 4)) (f32.const 1.5))))
+          (func $beyond (result i32) (i32.load offset=300000 (i32.const 0)))
           (func (export "main") (unreachable)))"#
     );
     wat::parse_str(text).unwrap()
 }
 
-/// The number in a module stands for these very bytes. Where this digest changes, contracts compiled from
-/// now on differ from those that a chain has under the same number: add a [`RwasmVersion`], make it the
+/// The configurations of a chain's contracts: those of users and those of system runtimes. Their linker
+/// has the imports of the contracts among the test's assets, with every kind of fuel.
+fn chain_configs() -> [(&'static str, CompilationConfig); 2] {
+    let mut linker = ImportLinker::default();
+    let none = SyscallFuelParams::None;
+    let words: &[ValType] = &[ValType::I32; 3];
+    for (name, number, params, result, fuel) in [
+        ("_debug_log", 70, &words[..2], &words[..0], none.clone()),
+        ("_input_size", 71, &[], &words[..1], none.clone()),
+        ("_output_size", 72, &[], &words[..1], none.clone()),
+        ("_read", 73, words, &[], quadratic_fuel()),
+        ("_write", 74, &words[..2], &[], linear_fuel()),
+        ("_exit", 75, &words[..1], &[], SyscallFuelParams::Const(5)),
+        ("_read_output", 76, words, &[], none),
+    ] {
+        let name = ImportName::new("fluentbase_v1preview", name);
+        linker.insert_function(name, number, fuel, params, result);
+    }
+    let user = CompilationConfig::default()
+        .with_state_router(StateRouterConfig {
+            states: Box::new([("deploy".into(), 2), ("main".into(), 1)]),
+            opcode: Some(Opcode::Call(33)),
+        })
+        .with_import_linker(linker.into())
+        .with_consume_fuel_for_bulk_ops(true)
+        .with_builtins_consume_fuel(true);
+    let system = user
+        .clone()
+        .with_consume_fuel(false)
+        .with_consume_fuel_for_bulk_ops(false)
+        .with_consume_fuel_for_params_and_locals(false)
+        .with_builtins_consume_fuel(false)
+        .with_allow_malformed_entrypoint_func_type(true);
+    [("user", user), ("system", system)]
+}
+
+/// The number in a module stands for this output. Where the digest changes, contracts compiled from now
+/// on differ from those that a chain has under the same number: add a [`RwasmVersion`], make it the
 /// default one, and only then change the digest. The nodes of a chain have to know the number first.
+///
+/// Only what is compiled counts, without the Wasm that a module carries along: neither the words of an
+/// error nor what the assembler of these tests writes is the compiler's output.
 #[test]
 #[cfg_attr(feature = "fpu", ignore = "the feature changes the output on purpose")]
 fn another_output_takes_another_version() {
-    let mut modules = corpus();
-    modules.push(("operators", operators_wasm()));
+    let mut outputs = String::new();
+    let mut hold = |name: &str, wasm: &[u8], configs: &[(&str, CompilationConfig)]| {
+        let before = outputs.len();
+        for (config, value) in configs {
+            if let Ok((module, _)) = RwasmModule::compile(value.clone(), wasm) {
+                let mut module = RwasmModuleInner::clone(&module);
+                module.hint_section.clear();
+                let digest = keccak(&RwasmModule::from(module).serialize());
+                outputs.push_str(&format!("{name}/{config}={digest};"));
+            }
+        }
+        (name.to_owned(), outputs[before..].matches(';').count())
+    };
+    let start = wat::parse_str(r#"(module (func $s) (start $s) (func (export "main")))"#).unwrap();
+    let mut compiled = vec![];
+    for (name, wasm) in corpus().into_iter().chain([
+        ("operators", operators_wasm()),
+        ("start", start),
+        (
+            "wide",
+            include_bytes!("assets/wide-arithmetic-guest.wasm").to_vec(),
+        ),
+    ]) {
+        compiled.push(hold(name, &wasm, &matrix()));
+    }
     for (name, wasm) in [
         (
             "nitro",
@@ -401,36 +485,28 @@ fn another_output_takes_another_version() {
             "secp256k1",
             include_bytes!("assets/secp256k1-stack-ub.wasm"),
         ),
-        ("wide", include_bytes!("assets/wide-arithmetic-guest.wasm")),
     ] {
-        modules.push((name, wasm.to_vec()));
+        compiled.push(hold(name, wasm, &chain_configs()));
     }
-    let mut outcomes = String::new();
-    for (name, wasm) in modules {
-        let before = outcomes.len();
-        for (config, value) in matrix() {
-            outcomes.push_str(&format!(
-                "{name}/{config}={};",
-                compile_outcome(&value, &wasm)
-            ));
-        }
-        if name == "operators" {
-            assert!(
-                outcomes[before..].contains("compat_main=ok:"),
-                "{}",
-                &outcomes[before..]
-            );
-        }
-    }
+    let expected = [
+        ("tiny", 8),
+        ("snippets", 8),
+        ("imports", 3),
+        ("operators", 9),
+        ("start", 1),
+        ("wide", 8),
+        ("nitro", 2),
+        ("panic", 2),
+        ("secp256k1", 2),
+    ];
+    let expected = expected.map(|(name, configs)| (name.to_owned(), configs));
     assert_eq!(
-        (
-            RwasmVersion::default(),
-            keccak(outcomes.as_bytes()).as_str()
-        ),
-        (
-            RwasmVersion::V3,
-            "ace3ec780a33329abc9f1527037633a6068780b2f38fc0b85961cddc8c8e4e4d"
-        ),
+        compiled, expected,
+        "in how many configurations each compiles"
+    );
+    assert_eq!(
+        (RwasmVersion::default(), keccak(outputs.as_bytes()).as_str()),
+        (RwasmVersion::V3, "8a12d7dc138fa38d4c2edba78f080f50f95ba23e695f3695d82a1be40f11d59e"),
         "the compiler writes something else"
     );
 }
@@ -543,17 +619,16 @@ fn fuel_and_trap_are_deterministic_over_100_runs() {
                 );
                 // instantiation itself runs the module init section, so it can run out of fuel
                 // too; that outcome is just as consensus-visible as the call outcome
-                let outcome =
-                    match linker.instantiate(&mut store, ExecutionEngine::new(), module.clone()) {
-                        Err(trap) => format!("instantiate:{trap:?}"),
-                        Ok(instance) => {
-                            let mut result = result_template.clone();
-                            match instance.execute(&mut store, &[], &mut result) {
-                                Ok(()) => format!("ok:{result:?}"),
-                                Err(trap) => format!("{trap:?}"),
-                            }
+                let outcome = match linker.instantiate(&mut store, ExecutionEngine::new(), module.clone()) {
+                    Err(trap) => format!("instantiate:{trap:?}"),
+                    Ok(instance) => {
+                        let mut result = result_template.clone();
+                        match instance.execute(&mut store, &[], &mut result) {
+                            Ok(()) => format!("ok:{result:?}"),
+                            Err(trap) => format!("{trap:?}"),
                         }
-                    };
+                    }
+                };
                 seen.insert((outcome, store.remaining_fuel()));
             }
             assert_eq!(
@@ -607,9 +682,5 @@ fn codegen_is_identical_in_a_fresh_process() {
     };
     let a = run("a");
     assert!(!a.is_empty());
-    assert_eq!(
-        a,
-        run("b"),
-        "codegen fingerprint differs between OS processes"
-    );
+    assert_eq!(a, run("b"), "codegen fingerprint differs between OS processes");
 }

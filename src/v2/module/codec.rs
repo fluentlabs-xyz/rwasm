@@ -36,7 +36,8 @@ use crate::{
 use alloc::vec::Vec;
 use num_traits::FromPrimitive;
 
-/// The version byte of a v2 module; v1's decoder accepts only `0x01`.
+/// The version byte of a v2 module. The decoder of the stack machine's modules refuses it, and no
+/// [`RwasmVersion`](crate::RwasmVersion) takes it.
 pub const RWASM_VERSION_V2: u8 = 0x02;
 
 const CONST: u16 = 0x0001;

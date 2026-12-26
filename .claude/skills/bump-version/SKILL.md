@@ -13,22 +13,20 @@ open the PR, and tag the merge commit so `publish.yml` publishes to crates.io.
 The version is `0.MINOR.PATCH`. It describes **rwasm bytecode compatibility**, not the Rust API.
 
 - **Major stays `0`.** It is not bumped to `1` for now, whatever changes.
-- **Minor** goes up only when the **instruction set changes**: a new opcode, a removed or
-  re-numbered opcode, a changed opcode encoding or immediate, a change to the module wire format,
-  or a proposal enabled in `CompilationConfig::wasm_features` that lowers to new instructions.
+- **Minor** goes up only when **an older VM may refuse a new module**: a new opcode, a removed or
+  re-numbered opcode, a changed opcode encoding or immediate, a change to the module wire format, a
+  new `RwasmVersion` (every change of the bytes that the compiler emits for the same wasm takes one:
+  `another_output_takes_another_version` in `tests/codegen_determinism.rs` holds them), or a proposal enabled in `CompilationConfig::wasm_features` that lowers to new instructions.
   After a minor bump a module compiled by the new compiler may not decode or run on an older VM.
   Examples: 0.5.0 (`I32And64`/`I32Or64`/`I32Xor64`, `I32Sub64`, `I64Const32S/U`), 0.7.0
   (`I64Add128`, `I64Sub128`, `I64MulWideS`, `I64MulWideU`).
 - **Patch** goes up for everything else: bug fixes in execution, compilation or validation that
   do not break compatibility of existing rwasm bytecode, performance work, fuel corrections,
-  audit follow-ups, dependency bumps, docs. A patch may change the bytes the compiler emits for
-  the same wasm (a different lowering, a new prologue) as long as every opcode already exists;
-  say so in the changelog, because module hashes move, and add a `RwasmVersion`:
-  `another_output_takes_another_version` in `tests/codegen_determinism.rs` fails until then.
+  audit follow-ups, dependency bumps, docs.
 - A Rust API change on its own does not drive the version. Record it under **Changed** in the
   changelog and name what downstreams (fluentbase, the wasmtime fork) must adapt.
 
-How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/compiler/config.rs`. Any new `Opcode` variant, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
+How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/compiler/config.rs`. Any new `Opcode` or `RwasmVersion` variant, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
 
 ## Procedure
 
