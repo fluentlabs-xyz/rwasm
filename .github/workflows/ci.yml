@@ -59,3 +59,8 @@ jobs:
       # build), which includes the fresh-versus-recycled equivalence tests.
       - name: Run tests (memory pool)
         run: cargo test --release --no-fail-fast --features memory-pool --manifest-path Cargo.toml
+
+      # `proved-interpreter` without `memory-pool`, which leaves its loop, its fused operations and its kept
+      # memories out.
+      - name: Run tests (proved interpreter)
+        run: cargo test --release --no-fail-fast --features proved-interpreter --manifest-path Cargo.toml

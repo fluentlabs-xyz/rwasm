@@ -103,6 +103,27 @@ impl<'s> Cells<'s> {
         Ok(())
     }
 
+    /// The local at `depth` as it is found once `value` lies on the stack, with room for both. The top
+    /// does not move.
+    #[inline(always)]
+    pub(crate) fn local_above(
+        &mut self,
+        value: UntypedValue,
+        depth: u32,
+    ) -> Result<UntypedValue, TrapCode> {
+        self.room::<2>()?;
+        // SAFETY: the window has two cells above the top. `raised` lives no longer than this call,
+        // and its top is within the window.
+        unsafe {
+            *self.top = value;
+            let raised = Cells {
+                top: self.top.add(1),
+                ..*self
+            };
+            raised.local(depth)
+        }
+    }
+
     /// Puts `count` zeros on the stack.
     #[inline(always)]
     pub(crate) fn push_zeros(&mut self, count: usize) -> Result<(), TrapCode> {

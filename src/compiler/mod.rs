@@ -9,6 +9,8 @@ mod drop_keep;
 mod error;
 mod func_builder;
 mod func_type_registry;
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub(crate) mod fuse;
 pub mod intrinsic;
 mod labels;
 mod locals_registry;

@@ -32,6 +32,8 @@ pub(super) enum Stack {
 pub(super) struct Program {
     pub(super) stored: RwasmModule,
     pub(super) ready: RwasmModule,
+    /// The height that the stack of its function has before each operation, helpers left out.
+    pub(super) heights: Vec<Option<u32>>,
 }
 
 /// The helpers of the 64-bit operators, which stand at the front of each program, and where each one
@@ -56,7 +58,7 @@ static HELPERS: LazyLock<(Vec<Opcode>, [u32; Snippet::ALL.len()])> = LazyLock::n
     (code.instr, starts)
 });
 
-fn word(random: &mut StdRng) -> u32 {
+pub(super) fn word(random: &mut StdRng) -> u32 {
     match random.random_range(0..10) {
         0 => 0,
         1 => 1,
@@ -235,7 +237,7 @@ impl Function<'_> {
                 self.need(2);
                 let operator = *[I32Ne, I32LtU].choose(self.random).unwrap();
                 self.op(operator, 2, 1);
-                self.op(BrIfNez(0.into()), 1, 0)
+                self.maybe(|function| function.op(BrIfNez(0.into()), 1, 0))
             }
             26 => {
                 self.need(3);
@@ -257,6 +259,11 @@ impl Function<'_> {
                 ];
                 self.need(2);
                 let operator = *operators.choose(self.random).unwrap();
+                if operator == I32DivS && self.below(4) == 0 {
+                    // the one division that overflows
+                    self.op(I32Const((1u32 << 31).into()), 0, 1);
+                    self.op(I32Const(u32::MAX.into()), 0, 1);
+                }
                 self.op(operator, 2, 1)
             }
             32 => {
@@ -482,6 +489,7 @@ impl Program {
         let (mut code, _) = HELPERS.clone();
         let mut starts = vec![];
         let mut calls = vec![];
+        let mut heights = vec![None; code.len()];
         for number in 0..=functions {
             let start = code.len();
             starts.push(start as u32);
@@ -545,6 +553,7 @@ impl Program {
                 loc: call.loc + start as u32,
             }));
             code.extend(function.code);
+            heights.extend(function.heights.into_iter().map(Some));
         }
         for operation in &mut code {
             if let CallInternal(function @ UNPLACED..) | ReturnCallInternal(function) = operation {
@@ -560,6 +569,7 @@ impl Program {
         Self {
             stored: module.clone().into(),
             ready: Compiled::new(module, calls).into_direct(),
+            heights,
         }
     }
 

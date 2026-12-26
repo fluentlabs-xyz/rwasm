@@ -1,17 +1,19 @@
 //! The loop in registers against the other one, which runs the module as it is stored.
 use super::*;
 use crate::{
-    compiled_anew,
+    always_failing_syscall_handler, compiled_anew,
+    compiler::fuse,
     v2::testgen::{self, corpus, host},
     vm::memory::drain_zero_buffers,
-    CompilationConfig, ExecutionEngine, ImportLinker, ImportName, RwasmModule, RwasmModuleInner,
-    RwasmStore, StoreTr, Stored, StrategyDefinition, SyscallFuelParams, SyscallHandler, Value,
-    N_MAX_ALLOWED_MEMORY_PAGES,
+    CallStack, CompilationConfig, ExecutionEngine, ImportLinker, ImportName,
+    Opcode::*,
+    RwasmModule, RwasmModuleInner, RwasmStore, StoreTr, Stored, StrategyDefinition,
+    SyscallFuelParams, SyscallHandler, Value, ValueStack, N_MAX_ALLOWED_MEMORY_PAGES,
 };
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 use programs::{Program, Stack, GLOBALS, HOST};
-use rand::Rng;
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use wasmparser::ValType;
 
 mod heap;
@@ -125,7 +127,18 @@ fn host_function(
     Ok(())
 }
 
+/// An operation to begin at, with what lies on the stack there.
+struct Start {
+    at: usize,
+    cells: Vec<Value>,
+}
+
 fn left_by(module: &RwasmModule, fuel: Option<u64>) -> Left {
+    left_from(module, fuel, None)
+}
+
+/// What the module leaves, run from its entry, or from `start` with a page of memory.
+fn left_from(module: &RwasmModule, fuel: Option<u64>, start: Option<&Start>) -> Left {
     let mut linker = ImportLinker::default();
     let name = ImportName::new("host", "function");
     let types = &[ValType::I32];
@@ -136,7 +149,17 @@ fn left_by(module: &RwasmModule, fuel: Option<u64>) -> Left {
         store = store.with_lasting_memory();
     }
     run(store, &GLOBALS, vec![], |store, results| {
-        ExecutionEngine::new().execute(store, module, &[], results)
+        let engine = ExecutionEngine::new();
+        let Some(start) = start else {
+            return engine.execute(store, module, &[], results);
+        };
+        let grow = [I32Const(1u32.into()), MemoryGrow, Drop, Return];
+        let mut module_to_grow = RwasmModuleInner::default();
+        module_to_grow.code_section.instr = grow.to_vec();
+        engine.execute(store, &module_to_grow.into(), &[], results)?;
+        let mut module = RwasmModuleInner::clone(module);
+        module.source_pc = start.at as u32;
+        engine.execute(store, &module.into(), &start.cells, results)
     })
     .0
 }
@@ -152,7 +175,7 @@ fn numbers(usual: u64) -> core::ops::Range<u64> {
 fn compare(stack: Stack, programs: u64) -> BTreeMap<String, u64> {
     let mut ends = BTreeMap::new();
     for number in numbers(programs) {
-        let (Program { stored, ready }, mut random) = Program::numbered(number, stack);
+        let (Program { stored, ready, .. }, mut random) = Program::numbered(number, stack);
         let fuel = [30, 300, 20_000][random.random_range(0..3)] + random.random_range(0..50);
         let mut check = |fuel| {
             // On a stack used anyhow the module that runs is the measure: the `StackCheck` of a
@@ -250,6 +273,60 @@ fn the_random_programs_run_each_operation() {
         .filter(|name| run.get(name).is_none_or(|count| *count < 20))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// Starts programs at each operation of each fused run, as a jump into the run does: the loop does
+/// from there what the other one does on the compiler's module.
+#[test]
+fn a_run_can_be_entered_at_each_of_its_operations() {
+    let mut entered = BTreeMap::new();
+    let runs = fuse::tests::runs();
+    let length = |fused: &Opcode| {
+        let is_of_kind = |run: &&(Opcode, Vec<Opcode>)| run.0.code() == fused.code();
+        runs.iter().find(is_of_kind).map(|run| run.1.len())
+    };
+    for number in numbers(150) {
+        let (program, mut random) = Program::numbered(number, Stack::Compiled);
+        for (at, fused) in program.ready.code_section.iter().enumerate() {
+            let Some(length) = length(fused) else {
+                continue;
+            };
+            for distance in 0..length {
+                let Some(Some(height)) = program.heights.get(at + distance) else {
+                    continue;
+                };
+                let cells: Vec<_> = (0..*height)
+                    .map(|_| Value::I32(programs::word(&mut random) as i32))
+                    .collect();
+                let start = Start {
+                    at: at + distance,
+                    cells,
+                };
+                let expected =
+                    with_the_other_loop(|| left_from(&program.stored, Some(2_000), Some(&start)));
+                let left = left_from(&program.ready, Some(2_000), Some(&start));
+                assert!(
+                    left == expected && drain_zero_buffers() && heap::is_whole(),
+                    "{fused:?} of program {number} entered at {distance}: {:?} for {:?}, \
+                     memory is the same: {}\nrepeat with FROM={number} PROGRAMS=1",
+                    left.ends,
+                    expected.ends,
+                    left.memory == expected.memory,
+                );
+                *entered.entry((fused.code(), distance)).or_insert(0) += 1;
+            }
+        }
+    }
+    println!("{entered:?}");
+    for (fused, run) in &runs {
+        for distance in 0..run.len() {
+            let times = entered.get(&(fused.code(), distance)).unwrap_or(&0);
+            assert!(
+                *times > 10,
+                "{fused:?} was entered {times} times at {distance}"
+            );
+        }
+    }
 }
 
 /// The names of the operations that have an arm in the loop.
@@ -398,6 +475,131 @@ fn direct_operators_end_as_their_helpers_near_the_deepest_call() {
     let last = |trap| traps.iter().filter(|it| it.0 == trap).map(|it| it.1).max();
     assert_eq!(last(Some(TrapCode::IntegerOverflow)), last(None));
     assert!(last(None) < last(Some(TrapCode::StackOverflow)));
+}
+
+/// The same where the value stack is almost full: the operator stands behind so many locals more or
+/// less than a caller's large frame leaves room for.
+#[test]
+fn direct_operators_end_as_their_helpers_near_the_fullest_stack() {
+    const BELOW: usize = 50;
+    for operator in ["lt_s", "add", "mul", "div_s", "rem_u", "rotl"] {
+        let mut ends = vec![];
+        for locals in (0..2 * (BELOW + SLOTS)).step_by(2) {
+            let program = Compiled::from_wat(&format!(
+                r#"(module
+                    (func $f {} (drop (i64.{operator} (i64.const -91) (i64.const 7))))
+                    (func (export "main") {} (call $f)))"#,
+                "(local i32)".repeat(locals),
+                "(local i32)".repeat(N_MAX_STACK_SIZE - BELOW),
+            ));
+            ends.push(program.check(operator, &[], None).end());
+        }
+        assert_eq!(ends[0], Ok(()), "{operator}");
+        let last = ends.last().unwrap();
+        assert_eq!(*last, Err(TrapCode::StackOverflow), "{operator}");
+    }
+}
+
+/// Each run, and each of its fused operations, on a window of the value stack with any few cells
+/// below the top and any few free: the end is that of the parts in their order, at the first of
+/// them that finds no cell, no memory or no fuel.
+#[test]
+fn a_run_ends_as_its_parts_on_the_smallest_stacks() {
+    let mut ends = BTreeMap::new();
+    for number in numbers(300) {
+        let mut random = StdRng::seed_from_u64(number);
+        for (fused, mut code) in fuse::tests::runs() {
+            for operation in &mut code {
+                match operation {
+                    LocalGet(depth) | LocalSet(depth) | LocalTee(depth) => {
+                        *depth = random.random_range(1..6)
+                    }
+                    I32Const(value) | I64Const32S(value) => {
+                        *value = programs::word(&mut random).into()
+                    }
+                    I32Load(offset) | I32Load8U(offset) | I32Store(offset) => {
+                        *offset = programs::word(&mut random)
+                    }
+                    ConsumeFuel(fuel) => *fuel = random.random_range(0..30),
+                    BrIfNez(offset) => *offset = random.random_range(1..9).into(),
+                    _ => {}
+                }
+            }
+            // where a branch arrives shows in the fuel; nothing here needs a free cell
+            code.extend([ConsumeFuel(1); 12]);
+            code.push(Return);
+            let mut ready = code.clone();
+            fuse::fuse(&mut ready);
+            assert_eq!(ready[0].code(), fused.code());
+            let cells: Vec<_> = (0..6).map(|_| programs::word(&mut random)).collect();
+            for height in 0..=6 {
+                for free in 0..=4 {
+                    let on_window = |code: &[Opcode]| on_window(code, &cells[..height], free);
+                    let expected = with_the_other_loop(|| on_window(&code));
+                    let left = on_window(&ready);
+                    assert_eq!(
+                        left, expected,
+                        "{fused:?} on {height} cells with {free} free, seed {number}: {code:?}\n\
+                         repeat with FROM={number} PROGRAMS=1"
+                    );
+                    assert!(drain_zero_buffers() && heap::is_whole());
+                    *ends
+                        .entry((fused.code(), format!("{:?}", left.0)))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for (fused, _) in fuse::tests::runs() {
+        for end in ["Ok(())", "Err(StackOverflow)"] {
+            assert!(ends[&(fused.code(), end.into())] > 100, "{fused:?} {end}");
+        }
+    }
+}
+
+/// The end of `code` on a stack that has `cells` and so many free ones and never gets more, the fuel
+/// used, the bytes of memory that changed but for a stack that overflows, and, where it ends well, the stack.
+type OnWindow = (Result<(), TrapCode>, u64, Vec<(usize, u8)>, Vec<u32>);
+
+fn on_window(code: &[Opcode], cells: &[u32], free: usize) -> OnWindow {
+    let mut module = RwasmModuleInner::default();
+    module.code_section.instr = code.to_vec();
+    let module = RwasmModule::from(module);
+    let mut store = RwasmStore::new(
+        Arc::new(ImportLinker::default()),
+        (),
+        always_failing_syscall_handler,
+        Some(20),
+        None,
+    );
+    store.global_memory.grow(1u16.into()).unwrap();
+    store.global_memory.write(0, &[0x5a; 65536]).unwrap();
+    let size = (cells.len() + free).max(1);
+    let mut value_stack = ValueStack::new(size, size);
+    for cell in cells {
+        value_stack.push((*cell).into());
+    }
+    let mut call_stack = CallStack::default();
+    let sp = value_stack.stack_ptr();
+    let ip = InstructionPtr::new(module.code_section.as_ptr());
+    let mut executor = RwasmExecutor::new(
+        &module,
+        &mut value_stack,
+        sp,
+        &mut call_stack,
+        ip,
+        &mut store,
+    );
+    let end = executor.run_the_chosen_loop();
+    let memory = store.memory_snapshot();
+    let changed = memory.into_iter().enumerate();
+    // on an empty stack the other loop stores what a stale cell says, and only then traps
+    let changed = changed.filter(|(_, byte)| *byte != 0x5a && end != Err(TrapCode::StackOverflow));
+    let mut stack = vec![];
+    if end.is_ok() {
+        stack.extend(value_stack.as_slice().iter().map(|cell| cell.to_bits()));
+    }
+    (end, store.fuel_consumed(), changed.collect(), stack)
 }
 
 /// Code for which the compiler once gave a `StackCheck` too small, or an operator more cells than

@@ -9,15 +9,22 @@ use alloc::{format, vec::Vec};
 use bincode::{Decode, Encode};
 
 const FPU_OPCODE_OFFSET: u32 = 1000;
-#[cfg(feature = "proved-interpreter")]
-const DIRECT_OPCODE_OFFSET: u32 = 2000;
 
+/// The operations of the VM, and behind them the sections of those that stand in a module only while
+/// it runs. The latter have no encoding: neither is there one to write nor does one decode to them.
 macro_rules! define_opcode_enum {
     (
         $(
             $(#[$meta:meta])*
             $(@ $kind:ident)?
             $variant:ident $(($($field:ident : $field_ty:ty),+ $(,)?))? => $code:expr,
+        )*
+        $(
+            ; only_in_memory if $condition:meta {
+                $(
+                    $memory_variant:ident $(($memory_field:ident : $memory_ty:ty))? => $memory_code:expr,
+                )*
+            }
         )*
     ) => {
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,6 +35,11 @@ macro_rules! define_opcode_enum {
                 $(#[$meta])*
                 $variant $(($($field_ty),+))?,
             )*
+            $($(
+                #[$condition]
+                #[cfg_attr(feature = "serde", serde(skip))]
+                $memory_variant $(($memory_ty))?,
+            )*)*
         }
 
         impl Opcode {
@@ -39,6 +51,12 @@ macro_rules! define_opcode_enum {
                             define_opcode_enum!(@code $($kind)? $code)
                         }
                     )*
+                    $($(
+                        #[$condition]
+                        Self::$memory_variant $((define_opcode_enum!(@ignore $memory_field)))? => {
+                            $memory_code
+                        }
+                    )*)*
                 }
             }
         }
@@ -61,6 +79,14 @@ macro_rules! define_opcode_enum {
                             Ok(())
                         }
                     )*
+                    $($(
+                        #[$condition]
+                        Self::$memory_variant $((define_opcode_enum!(@ignore $memory_field)))? => {
+                            Err(bincode::error::EncodeError::Other(
+                                "rwasm: an operation of a running module has no encoding",
+                            ))
+                        }
+                    )*)*
                 }
             }
         }
@@ -73,9 +99,7 @@ macro_rules! define_opcode_enum {
                 match code {
                     $(
                         $(#[$meta])*
-                        code if define_opcode_enum!(@stored $($kind)?)
-                            && code == define_opcode_enum!(@code $($kind)? $code) =>
-                        {
+                        code if code == define_opcode_enum!(@code $($kind)? $code) => {
                             Ok(Self::$variant $( ( $(<$field_ty as Decode<__Context>>::decode(decoder)?),+ ) )?)
                         }
                     )*
@@ -90,18 +114,8 @@ macro_rules! define_opcode_enum {
     (@code fpu $code:expr) => {
         FPU_OPCODE_OFFSET + $code
     };
-    (@code direct $code:expr) => {
-        DIRECT_OPCODE_OFFSET + $code
-    };
     (@code $code:expr) => {
         $code
-    };
-    // whether a module's encoding may hold the operation
-    (@stored direct) => {
-        false
-    };
-    (@stored $($kind:ident)?) => {
-        true
     };
 }
 
@@ -291,52 +305,58 @@ define_opcode_enum! {
     @fpu I64TruncSatF64S => 68u32,
     @fpu I64TruncSatF64U => 69u32,
 
-    // the calls of the compiler's 64-bit helpers as one operation each; they stand in a module
-    // only while it runs (`crate::compiler::anew`)
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Eq(helper: CompiledFunc) => 0u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Ne(helper: CompiledFunc) => 1u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64LtS(helper: CompiledFunc) => 2u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64LtU(helper: CompiledFunc) => 3u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64GtS(helper: CompiledFunc) => 4u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64GtU(helper: CompiledFunc) => 5u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64LeS(helper: CompiledFunc) => 6u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64LeU(helper: CompiledFunc) => 7u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64GeS(helper: CompiledFunc) => 8u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64GeU(helper: CompiledFunc) => 9u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Add(helper: CompiledFunc) => 10u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Sub(helper: CompiledFunc) => 11u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Mul(helper: CompiledFunc) => 12u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64DivS(helper: CompiledFunc) => 13u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64DivU(helper: CompiledFunc) => 14u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64RemS(helper: CompiledFunc) => 15u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64RemU(helper: CompiledFunc) => 16u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64Shl(helper: CompiledFunc) => 17u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64ShrS(helper: CompiledFunc) => 18u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64ShrU(helper: CompiledFunc) => 19u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64RotL(helper: CompiledFunc) => 20u32,
-    #[cfg(feature = "proved-interpreter")]
-    @direct DirectI64RotR(helper: CompiledFunc) => 21u32,
+    // The calls of the compiler's 64-bit helpers as one operation each (`crate::compiler::anew`).
+    ; only_in_memory if cfg(feature = "proved-interpreter") {
+        DirectI64Eq(helper: CompiledFunc) => 2000u32,
+        DirectI64Ne(helper: CompiledFunc) => 2001u32,
+        DirectI64LtS(helper: CompiledFunc) => 2002u32,
+        DirectI64LtU(helper: CompiledFunc) => 2003u32,
+        DirectI64GtS(helper: CompiledFunc) => 2004u32,
+        DirectI64GtU(helper: CompiledFunc) => 2005u32,
+        DirectI64LeS(helper: CompiledFunc) => 2006u32,
+        DirectI64LeU(helper: CompiledFunc) => 2007u32,
+        DirectI64GeS(helper: CompiledFunc) => 2008u32,
+        DirectI64GeU(helper: CompiledFunc) => 2009u32,
+        DirectI64Add(helper: CompiledFunc) => 2010u32,
+        DirectI64Sub(helper: CompiledFunc) => 2011u32,
+        DirectI64Mul(helper: CompiledFunc) => 2012u32,
+        DirectI64DivS(helper: CompiledFunc) => 2013u32,
+        DirectI64DivU(helper: CompiledFunc) => 2014u32,
+        DirectI64RemS(helper: CompiledFunc) => 2015u32,
+        DirectI64RemU(helper: CompiledFunc) => 2016u32,
+        DirectI64Shl(helper: CompiledFunc) => 2017u32,
+        DirectI64ShrS(helper: CompiledFunc) => 2018u32,
+        DirectI64ShrU(helper: CompiledFunc) => 2019u32,
+        DirectI64RotL(helper: CompiledFunc) => 2020u32,
+        DirectI64RotR(helper: CompiledFunc) => 2021u32,
+    }
+
+    // The common runs of operations as one operation each (`crate::compiler::fuse`), with the
+    // operand of the first operation of the run.
+    ; only_in_memory if cfg(all(feature = "proved-interpreter", not(feature = "memory-pool"))) {
+        FusedGetConstAdd(depth: LocalDepth) => 2022u32,
+        FusedGetConstAddSet(depth: LocalDepth) => 2023u32,
+        FusedGetConstAddTee(depth: LocalDepth) => 2024u32,
+        FusedGetConstAddLoad(depth: LocalDepth) => 2025u32,
+        FusedGetLoad(depth: LocalDepth) => 2026u32,
+        FusedGetLoadSet(depth: LocalDepth) => 2027u32,
+        FusedGetLoadGet(depth: LocalDepth) => 2028u32,
+        FusedGetLoad8(depth: LocalDepth) => 2029u32,
+        FusedGetGet(depth: LocalDepth) => 2030u32,
+        FusedGetGetStore(depth: LocalDepth) => 2031u32,
+        FusedGetGetAdd(depth: LocalDepth) => 2032u32,
+        FusedGetConst64(depth: LocalDepth) => 2033u32,
+        FusedConstAdd(value: UntypedValue) => 2034u32,
+        FusedConstAddSet(value: UntypedValue) => 2035u32,
+        FusedConstAddTee(value: UntypedValue) => 2036u32,
+        FusedConstAnd(value: UntypedValue) => 2037u32,
+        FusedSetGet(depth: LocalDepth) => 2038u32,
+        FusedTeeGet(depth: LocalDepth) => 2039u32,
+        FusedBrIfNezFuel(offset: BranchOffset) => 2040u32,
+        FusedNeBrIfNez => 2041u32,
+        FusedLtUBrIfNez => 2042u32,
+        FusedDropStore => 2043u32,
+    }
 }
 
 impl core::fmt::Display for Opcode {

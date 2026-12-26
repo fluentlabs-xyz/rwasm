@@ -55,9 +55,8 @@ impl Forms {
         let wasm = wat::parse_str(wasm).unwrap();
         let stored = RwasmModule::compile(config.clone(), &wasm).unwrap().0;
         let direct = compiled_anew(Stored::Module(&stored), [config]).unwrap();
-        let mut pairs = stored.code_section.iter().zip(direct.code_section.iter());
-        let at = pairs.position(|(stored, direct)| stored != direct).unwrap();
-        assert!(pairs.all(|(stored, direct)| stored == direct));
+        let is_direct = |operation: &Opcode| (2000..2022).contains(&operation.code());
+        let at = direct.code_section.iter().position(is_direct).unwrap();
         Self { stored, direct, at }
     }
 

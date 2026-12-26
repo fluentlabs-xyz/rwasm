@@ -6,6 +6,8 @@
 //! stack, the memory, the first global and the fuel. It does itself only the operations that touch
 //! nothing else. For any other it writes its state back, lets [`RwasmExecutor::step`] do the
 //! operation, and reads all of its state again; so an operation that is not named here is right too.
+//! The runs that `compiler::fuse` made one operation are done here alone; for `step` such an operation
+//! is the first one of its run.
 //!
 //! For code of the compiler both loops end alike: the result or trap, the fuel, the memory and the
 //! globals. The tests hold one against the other.
@@ -144,6 +146,35 @@ impl<T> RwasmExecutor<'_, T> {
                             None => break Pause::End(Err(TrapCode::OutOfFuel)),
                         }
                     };
+                }
+
+                /// The operand of an operation further on in a fused run.
+                macro_rules! operand {
+                    ($distance:literal) => {
+                        // SAFETY: `compiler::fuse` puts a fused operation only where the operations
+                        // of its run follow, and this one of them has an operand of 32 bits. If it
+                        // was fused itself since, it has the same one.
+                        unsafe { ip.operand($distance) }
+                    };
+                }
+
+                /// A comparison and the branch behind it that is taken where it holds.
+                macro_rules! compare_and_branch {
+                    (|$a:ident, $b:ident| $holds:expr) => {{
+                        let mut holds = false;
+                        get!(cells.replace(|[$a, $b]| {
+                            let ($a, $b) = ($a.to_bits(), $b.to_bits());
+                            holds = $holds;
+                            Ok([])
+                        }));
+                        if holds {
+                            let offset = operand!(1) as i32;
+                            ip.add(1);
+                            ip.offset(offset as isize)
+                        } else {
+                            ip.add(2)
+                        }
+                    }};
                 }
 
                 match ip.get() {
@@ -343,6 +374,170 @@ impl<T> RwasmExecutor<'_, T> {
                     Opcode::DirectI64ShrU(_) => direct!(shr_u, split),
                     Opcode::DirectI64RotL(_) => direct!(rot_l, split),
                     Opcode::DirectI64RotR(_) => direct!(rot_r, split),
+
+                    // The fused runs. Each asks for the room that its parts ask for, in their
+                    // order, and leaves what they leave below the top of the stack.
+
+                    // the sum is what `I32Add` makes of the two that were pushed
+                    Opcode::FusedGetConstAdd(depth) => {
+                        let value = get!(cells.local(depth));
+                        get!(cells.room::<2>());
+                        get!(cells.push([value.i32_add(operand!(1).into())]));
+                        ip.add(3)
+                    }
+                    // the set takes the sum off again, so its depth counts from the top as it was
+                    Opcode::FusedGetConstAddSet(depth) => {
+                        let value = get!(cells.local(depth));
+                        get!(cells.room::<2>());
+                        let sum = value.i32_add(operand!(1).into());
+                        get!(cells.set_local(operand!(3), sum));
+                        ip.add(4)
+                    }
+                    // the tee counts from the sum, which stays
+                    Opcode::FusedGetConstAddTee(depth) => {
+                        let value = get!(cells.local(depth));
+                        get!(cells.room::<2>());
+                        let sum = value.i32_add(operand!(1).into());
+                        get!(cells.push([sum]));
+                        get!(cells.set_local(operand!(3), sum));
+                        ip.add(4)
+                    }
+                    // the word takes the place of the sum, its address
+                    Opcode::FusedGetConstAddLoad(depth) => {
+                        let value = get!(cells.local(depth));
+                        get!(cells.room::<2>());
+                        let address = value.i32_add(operand!(1).into());
+                        let word = get!(memory.load(address, operand!(3)));
+                        get!(cells.push([word.into()]));
+                        ip.add(4)
+                    }
+                    // the word takes the place of the local's value, its address
+                    Opcode::FusedGetLoad(depth) => {
+                        let address = get!(cells.local(depth));
+                        get!(cells.room::<1>());
+                        let word = get!(memory.load(address, operand!(1)));
+                        get!(cells.push([word.into()]));
+                        ip.add(2)
+                    }
+                    // as above with a byte, which zeros extend
+                    Opcode::FusedGetLoad8(depth) => {
+                        let address = get!(cells.local(depth));
+                        get!(cells.room::<1>());
+                        let byte = get!(memory.load8(address, operand!(1)));
+                        get!(cells.push([byte.into()]));
+                        ip.add(2)
+                    }
+                    // the set takes the word off again, so its depth counts from the top as it was
+                    Opcode::FusedGetLoadSet(depth) => {
+                        let address = get!(cells.local(depth));
+                        get!(cells.room::<1>());
+                        let word = get!(memory.load(address, operand!(1)));
+                        get!(cells.set_local(operand!(2), word.into()));
+                        ip.add(3)
+                    }
+                    // the second local counts from the word, and may be the word; only it needs a
+                    // second free cell, so a load that traps comes first
+                    Opcode::FusedGetLoadGet(depth) => {
+                        let address = get!(cells.local(depth));
+                        get!(cells.room::<1>());
+                        let word = get!(memory.load(address, operand!(1))).into();
+                        let second = get!(cells.local_above(word, operand!(2)));
+                        get!(cells.push([word, second]));
+                        ip.add(3)
+                    }
+                    // the second local counts from the first one's value, and may be it
+                    Opcode::FusedGetGet(depth) => {
+                        let first = get!(cells.local(depth));
+                        let second = get!(cells.local_above(first, operand!(1)));
+                        get!(cells.push([first, second]));
+                        ip.add(2)
+                    }
+                    // as above, and the store takes both: the first is the address
+                    Opcode::FusedGetGetStore(depth) => {
+                        let address = get!(cells.local(depth));
+                        let value = get!(cells.local_above(address, operand!(1)));
+                        get!(memory.store(address, operand!(2), value));
+                        ip.add(3)
+                    }
+                    // as above, and the sum takes the place of both
+                    Opcode::FusedGetGetAdd(depth) => {
+                        let first = get!(cells.local(depth));
+                        let second = get!(cells.local_above(first, operand!(1)));
+                        get!(cells.push([first.i32_add(second)]));
+                        ip.add(3)
+                    }
+                    // the constant's two cells lie above the local's value
+                    Opcode::FusedGetConst64(depth) => {
+                        let value = get!(cells.local(depth));
+                        let [low, high] = sign_extended(operand!(1).into());
+                        get!(cells.push([value, low, high]));
+                        ip.add(2)
+                    }
+                    // the constant needs a free cell, and the sum takes the place of the value below
+                    Opcode::FusedConstAdd(constant) => {
+                        get!(cells.room::<1>());
+                        get!(cells.replace(|[value]| Ok([value.i32_add(constant)])));
+                        ip.add(2)
+                    }
+                    // the sum leaves the stack, and the depth counts from what is left
+                    Opcode::FusedConstAddSet(constant) => {
+                        get!(cells.room::<1>());
+                        let sum = get!(cells.pop()).i32_add(constant);
+                        get!(cells.set_local(operand!(2), sum));
+                        ip.add(3)
+                    }
+                    // the sum stays, and the depth counts from it
+                    Opcode::FusedConstAddTee(constant) => {
+                        get!(cells.room::<1>());
+                        let sum = get!(cells.local(1)).i32_add(constant);
+                        get!(cells.set_local(1, sum));
+                        get!(cells.set_local(operand!(2), sum));
+                        ip.add(3)
+                    }
+                    // as the sum
+                    Opcode::FusedConstAnd(constant) => {
+                        get!(cells.room::<1>());
+                        get!(cells.replace(|[value]| Ok([value.i32_and(constant)])));
+                        ip.add(2)
+                    }
+                    // the two parts one after the other: the local read may be the one just set
+                    Opcode::FusedSetGet(depth) => {
+                        let value = get!(cells.pop());
+                        get!(cells.set_local(depth, value));
+                        let next = get!(cells.local(operand!(1)));
+                        get!(cells.push([next]));
+                        ip.add(2)
+                    }
+                    // the two parts one after the other
+                    Opcode::FusedTeeGet(depth) => {
+                        let value = get!(cells.local(1));
+                        get!(cells.set_local(depth, value));
+                        let next = get!(cells.local(operand!(1)));
+                        get!(cells.push([next]));
+                        ip.add(2)
+                    }
+                    // the fuel is that of the way ahead: a branch that is taken does not pay it
+                    Opcode::FusedBrIfNezFuel(offset) => {
+                        if get!(cells.pop()).to_bits() != 0 {
+                            ip.offset(offset.to_i32() as isize)
+                        } else {
+                            consume!(operand!(1));
+                            ip.add(2)
+                        }
+                    }
+                    // the comparison leaves a number other than zero where it holds; the offset counts
+                    // from the branch
+                    Opcode::FusedNeBrIfNez => compare_and_branch!(|a, b| a != b),
+                    // as above, on the bits as an unsigned number
+                    Opcode::FusedLtUBrIfNez => compare_and_branch!(|a, b| a < b),
+                    // the store takes the two cells below the one that is dropped
+                    Opcode::FusedDropStore => {
+                        get!(cells.replace(|[address, value, _]| {
+                            memory.store(address, operand!(1), value)?;
+                            Ok([])
+                        }));
+                        ip.add(2)
+                    }
 
                     other => break Pause::Step(other),
                 }

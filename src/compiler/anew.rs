@@ -70,8 +70,8 @@ impl Compiled {
         }
     }
 
-    /// The module with each call of a helper as one operation. The helpers stay, for the operations
-    /// that find no room for them.
+    /// The module with each call of a helper and each common run as one operation. The helpers stay,
+    /// for the operations that find no room for them.
     pub(crate) fn into_direct(mut self) -> RwasmModule {
         for SnippetCall { snippet, loc } in self.calls {
             let place = &mut self.module.code_section[loc as usize];
@@ -80,6 +80,8 @@ impl Compiled {
             };
             *place = snippet.direct(helper);
         }
+        #[cfg(not(feature = "memory-pool"))]
+        super::fuse::fuse(&mut self.module.code_section.instr);
         self.module.into()
     }
 }
@@ -181,13 +183,17 @@ mod tests {
             for stored in [Stored::Bytes(&bytes), Stored::Module(&module)] {
                 let anew = compiled_anew(stored, configs()).unwrap();
                 assert_eq!(direct_operations(&anew), 3);
-                // but for those three it is the stored one
+                // but for those three and the runs it is the stored one
                 let mut inner = RwasmModuleInner::clone(&anew);
                 for (own, stored) in inner
                     .code_section
                     .iter_mut()
                     .zip(module.code_section.iter())
                 {
+                    #[cfg(not(feature = "memory-pool"))]
+                    {
+                        *own = own.unfused();
+                    }
                     if own != stored {
                         assert!(matches!(stored, Opcode::CallInternal(_)), "{stored:?}");
                         *own = *stored;
@@ -240,12 +246,33 @@ mod tests {
         }
     }
 
+    /// The codes of the operations that stand in a module only while it runs begin at 2000. None of
+    /// them is read, none that the compiler puts into a module is written, and so no module with one.
     #[test]
-    fn a_direct_operation_is_never_decoded() {
-        let direct = Opcode::DirectI64DivS(7);
-        let bytes = bincode::encode_to_vec(direct, config::legacy()).unwrap();
-        let decoded = bincode::decode_from_slice::<Opcode, _>(&bytes, config::legacy());
-        assert!(decoded.is_err());
+    fn an_operation_of_a_running_module_has_no_encoding() {
+        for code in 2000..2100u32 {
+            let bytes = [code.to_le_bytes(), [1, 0, 0, 0]].concat();
+            let decoded = bincode::decode_from_slice::<Opcode, _>(&bytes, config::legacy());
+            assert!(decoded.is_err(), "{code} is read as {decoded:?}");
+        }
+        let in_memory = crate::compiler::snippets::Snippet::ALL[..22]
+            .iter()
+            .map(|snippet| snippet.direct(7));
+        #[cfg(not(feature = "memory-pool"))]
+        let in_memory = in_memory.chain(
+            crate::compiler::fuse::tests::runs()
+                .into_iter()
+                .map(|(fused, _)| fused),
+        );
+        for operation in in_memory {
+            assert!(operation.code() >= 2000, "{operation:?}");
+            let encoded = bincode::encode_to_vec(operation, config::legacy());
+            assert!(encoded.is_err(), "{operation:?} is written as {encoded:?}");
+        }
+        for config in configs() {
+            let ready = compiled_anew(Stored::Module(&stored(config)), configs()).unwrap();
+            assert!(bincode::encode_to_vec(&*ready, config::legacy()).is_err());
+        }
         // 94 operations without floats, whose codes have no gap
         assert_eq!(operand_lengths().len(), 94);
     }

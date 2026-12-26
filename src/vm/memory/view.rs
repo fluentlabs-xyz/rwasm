@@ -51,7 +51,7 @@ impl View<'_> {
         // SAFETY: the marks cover the whole buffer, and it holds the bytes of the store.
         unsafe {
             *self.marks.add(at / MARKED) = 1;
-            if at % SIZE != 0 {
+            if !at.is_multiple_of(SIZE) {
                 *self.marks.add((at + SIZE - 1) / MARKED) = 1;
             }
         }
@@ -76,7 +76,7 @@ macro_rules! accesses {
                     // aligned as a word is, so an address divisible by `SIZE` is aligned.
                     let number = unsafe {
                         let place = self.base.add(at).cast::<$number>();
-                        if at % SIZE == 0 { place.read() } else { place.read_unaligned() }
+                        if at.is_multiple_of(SIZE) { place.read() } else { place.read_unaligned() }
                     };
                     Ok(<$number>::from_le(number))
                 }
@@ -95,7 +95,7 @@ macro_rules! accesses {
                     // SAFETY: as for the load; the view is the only way to the memory.
                     unsafe {
                         let place = self.base.add(at).cast::<$number>();
-                        if at % SIZE == 0 { place.write(number) } else { place.write_unaligned(number) }
+                        if at.is_multiple_of(SIZE) { place.write(number) } else { place.write_unaligned(number) }
                     }
                     Ok(())
                 }

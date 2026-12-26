@@ -268,6 +268,9 @@ impl<'a, T> RwasmExecutor<'a, T> {
     /// a host function would even turn the run into a success.
     #[inline(always)]
     pub(crate) fn step(&mut self, instr: Opcode) -> Result<bool, TrapCode> {
+        // the operation that begins a run does its own part, the next step that of the one behind it
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let instr = instr.unfused();
         let result = self.execute(instr);
         if self.sp.is_out_of_bounds() {
             return Err(TrapCode::StackOverflow);
