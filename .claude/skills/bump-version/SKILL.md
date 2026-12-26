@@ -1,6 +1,6 @@
 ---
 name: bump-version
-description: Bump the rwasm crate version and prepare a release (Cargo.toml, Cargo.lock, CHANGELOG.md, README proposal table, tag), following the rwasm versioning rule - major stays 0, minor only for instruction-set changes, patch for compatible fixes. Use when asked to bump, release, tag or publish rwasm.
+description: Bump the rwasm crate version and prepare a release (Cargo.toml, Cargo.lock, CHANGELOG.md, README proposal table, tag), following the rwasm versioning rule - major stays 0, minor when an older VM may refuse a new module, patch for compatible fixes. Use when asked to bump, release, tag or publish rwasm.
 ---
 
 # /bump-version
@@ -26,7 +26,7 @@ The version is `0.MINOR.PATCH`. It describes **rwasm bytecode compatibility**, n
 - A Rust API change on its own does not drive the version. Record it under **Changed** in the
   changelog and name what downstreams (fluentbase, the wasmtime fork) must adapt.
 
-How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/compiler/config.rs`. Any new `Opcode` or `RwasmVersion` variant, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
+How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/module/mod.rs src/compiler/config.rs`. Any new `Opcode` or `RwasmVersion` variant, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
 
 ## Procedure
 
@@ -38,7 +38,7 @@ How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcod
    ```bash
    PREV=$(git describe --tags --abbrev=0 origin/devel)
    git log --format='%s' $PREV..origin/devel
-   git diff --stat $PREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/compiler/config.rs
+   git diff --stat $PREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/module/mod.rs src/compiler/config.rs
    ```
 3. Set `version = "X.Y.Z"` in `Cargo.toml` (the only place the version lives; `e2e/`, `fuzz/`
    and `snippets/` use path dependencies) and refresh the lockfile, which the publish job needs
@@ -74,6 +74,6 @@ How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcod
 
 - Bump the version inside a feature PR; the bump is its own PR on top of `devel`.
 - Use a `-dev` suffix; the dev-tag era ended with 0.4.0.
-- Bump minor for a Rust API break or a lowering change that keeps the opcode set.
+- Bump minor for a Rust API break.
 - Tag before the bump PR is merged, or tag a commit whose `Cargo.toml` disagrees with the tag:
   the publish job refuses it.
