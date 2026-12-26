@@ -1,6 +1,14 @@
 use crate::types::{Pages, TrapCode};
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use core::ptr::NonNull;
+
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+mod kept;
+
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+use kept::Buffer;
+#[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+type Buffer = Vec<u8>;
 
 /// Shared linear memory backing store for a running module.
 /// Tracks current size in Wasm pages and provides bounds-checked read/write helpers.
@@ -10,16 +18,19 @@ use core::ptr::NonNull;
 /// [`GlobalMemory::pooled`]). Both are reached through the same base pointer and length, so the
 /// VM's access path does not branch on the backing.
 ///
+/// With the feature `proved-interpreter`, and without `memory-pool`, the `Vec` may be longer than the
+/// memory, all zeros behind it, and goes to a later memory when this one ends: see `kept`.
+///
 /// There is no way to obtain the whole memory mutably. Every write goes through a window the
 /// memory hands out for an exact range ([`GlobalMemory::tracked_mut`],
 /// [`GlobalMemory::store_window`], [`GlobalMemory::copy_within`], [`GlobalMemory::write`]), and
-/// handing it out is what marks the range dirty for a pooled slot. A write path that forgot to
-/// mark its pages would leave one instance's bytes in the slot the next instance leases, so the
-/// marking is not left to the callers.
+/// handing it out is what marks the range dirty for a pooled slot or a kept `Vec`. A write path that
+/// forgot to mark its pages would leave one instance's bytes for the next one, so the marking is not
+/// left to the callers.
 pub struct GlobalMemory {
     /// Owner of the bytes of a `Vec` memory; empty when the memory is pooled. Only `new` and
     /// `grow` touch it, and both refresh `base` and `len` afterwards.
-    buffer: Vec<u8>,
+    buffer: Buffer,
     /// First byte of the memory: the heap block of `buffer`, or the mapping of the leased slot.
     base: NonNull<u8>,
     /// Accessible bytes: `current_pages` in bytes.
@@ -31,6 +42,9 @@ pub struct GlobalMemory {
     /// The pooled slot backing the memory instead of `buffer`, when leased.
     #[cfg(all(feature = "memory-pool", unix))]
     lease: Option<crate::MemoryLease>,
+    /// Whether the memory takes no kept buffer, since it would hold it for too long.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    is_lasting: bool,
 }
 
 // SAFETY: `base` points into `buffer` or into the leased slot, both owned by the memory and
@@ -55,7 +69,10 @@ impl GlobalMemory {
         if initial_len > max_allowed_memory_pages.to_bytes().unwrap() {
             unreachable!("rwasm: initial memory size is greater than the maximum");
         }
-        let mut buffer = vec![0; initial_len];
+        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+        let mut buffer = alloc::vec![0; initial_len];
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let mut buffer = Buffer::zeroed(initial_len);
         Self {
             base: Self::base_of(&mut buffer),
             len: initial_len,
@@ -64,11 +81,34 @@ impl GlobalMemory {
             max_allowed_memory_pages,
             #[cfg(all(feature = "memory-pool", unix))]
             lease: None,
+            #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+            is_lasting: false,
+        }
+    }
+
+    /// A zero-page memory with the limit of this one, for an instance that lives as long.
+    pub(crate) fn successor(&self) -> Self {
+        #[allow(unused_mut)]
+        let mut next = Self::new(Pages::new_unchecked(0), self.max_allowed_memory_pages);
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        {
+            next.is_lasting = self.is_lasting;
+        }
+        next
+    }
+
+    /// Says that the memory, and those of the instances that follow on its store, stay for long
+    /// after their run. They leave the kept buffers to the memories that come and go. Without
+    /// kept buffers it says nothing.
+    pub(crate) fn set_lasting(&mut self) {
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        {
+            self.is_lasting = true;
         }
     }
 
     /// The address of a `Vec`'s heap block (dangling, but non-null and aligned, when empty).
-    fn base_of(buffer: &mut Vec<u8>) -> NonNull<u8> {
+    fn base_of(buffer: &mut Buffer) -> NonNull<u8> {
         NonNull::new(buffer.as_mut_ptr()).expect("rwasm: a Vec pointer is never null")
     }
 
@@ -114,15 +154,20 @@ impl GlobalMemory {
         None
     }
 
-    /// Marks the host pages of a write to `[offset, offset + len)` dirty; a no-op for a `Vec`
-    /// memory and in builds without the `memory-pool` feature.
+    /// Marks a write to `[offset, offset + len)`: the host pages of a pooled slot, or the pages of a
+    /// `Vec` that is kept. A no-op for a `Vec` that is not.
     #[inline(always)]
     fn mark_dirty(&mut self, offset: usize, len: usize) {
         #[cfg(all(feature = "memory-pool", unix))]
         if let Some(lease) = &mut self.lease {
             lease.slot_mut().mark_dirty(offset, len);
         }
-        #[cfg(not(all(feature = "memory-pool", unix)))]
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        self.buffer.mark(offset, len);
+        #[cfg(not(any(
+            all(feature = "memory-pool", unix),
+            all(feature = "proved-interpreter", not(feature = "memory-pool"))
+        )))]
         {
             let _ = (offset, len);
         }
@@ -170,8 +215,14 @@ impl GlobalMemory {
             self.current_pages = desired_pages;
             return Some(current_pages);
         }
-        let additional_bytes = new_size.checked_sub(self.buffer.len())?;
-        if self.buffer.try_reserve_exact(additional_bytes).is_err() {
+        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+        let room = self
+            .buffer
+            .try_reserve_exact(new_size.checked_sub(self.buffer.len())?)
+            .map(|()| self.buffer.resize(new_size, 0));
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let room = self.buffer.try_grow(new_size, !self.is_lasting);
+        if room.is_err() {
             // In a proved program the answer would say that the limit forbids what it allows. Only
             // the end of the program says nothing false.
             #[cfg(target_os = "zkvm")]
@@ -179,7 +230,6 @@ impl GlobalMemory {
             #[cfg(not(target_os = "zkvm"))]
             return None;
         }
-        self.buffer.resize(new_size, 0);
         // the block may have moved
         self.base = Self::base_of(&mut self.buffer);
         self.len = new_size;

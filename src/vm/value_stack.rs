@@ -122,7 +122,7 @@ impl ValueStack {
     }
 
     /// The most entries that the stack may hold.
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     pub(crate) fn maximum_len(&self) -> usize {
         self.maximum_len
     }

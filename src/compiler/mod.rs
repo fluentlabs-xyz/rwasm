@@ -1,4 +1,4 @@
-#[cfg(feature = "direct-i64")]
+#[cfg(feature = "proved-interpreter")]
 pub(crate) mod anew;
 pub(crate) mod block_fuel;
 mod codegen_identity;
@@ -20,7 +20,7 @@ mod type_stack;
 mod utils;
 mod value_stack;
 
-#[cfg(feature = "direct-i64")]
+#[cfg(feature = "proved-interpreter")]
 pub use self::anew::{compiled_anew, Stored};
 pub use self::{
     codegen_identity::{codegen_feature_set, CODEGEN_FEATURE_FPU},

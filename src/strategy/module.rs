@@ -100,9 +100,9 @@ impl StrategyDefinition {
         let mut parser = ModuleParser::new(compilation_config);
         parser.parse(wasm_binary.as_ref())?;
         let entrypoint_type = parser.entrypoint_type();
-        #[cfg(not(feature = "direct-i64"))]
+        #[cfg(not(feature = "proved-interpreter"))]
         let (module, _) = parser.finalize(wasm_binary.as_ref())?;
-        #[cfg(feature = "direct-i64")]
+        #[cfg(feature = "proved-interpreter")]
         let module = crate::compiler::anew::Compiled::from_parser(parser, wasm_binary.as_ref())?
             .into_direct();
         Ok(Self::Rwasm {
@@ -200,6 +200,26 @@ impl StrategyDefinition {
             fuel_limit,
             max_allowed_memory_pages,
             |store| store,
+        )
+    }
+
+    /// [`Self::create_executor`] for an instance that is held long after its run, as one that is
+    /// created once and called again; see [`RwasmStore::with_lasting_memory`].
+    pub fn create_lasting_executor<T>(
+        &self,
+        import_linker: Arc<ImportLinker>,
+        context: T,
+        syscall_handler: SyscallHandler<T>,
+        fuel_limit: Option<u64>,
+        max_allowed_memory_pages: Option<u32>,
+    ) -> Result<StrategyExecutor<T>, TrapCode> {
+        self.create_executor_on(
+            import_linker,
+            context,
+            syscall_handler,
+            fuel_limit,
+            max_allowed_memory_pages,
+            RwasmStore::with_lasting_memory,
         )
     }
 

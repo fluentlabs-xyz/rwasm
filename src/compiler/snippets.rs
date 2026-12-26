@@ -230,7 +230,7 @@ impl Snippet {
     }
 }
 
-#[cfg(feature = "direct-i64")]
+#[cfg(feature = "proved-interpreter")]
 impl Snippet {
     /// The operation of the VM that stands for a call of this snippet's function at `helper`.
     ///

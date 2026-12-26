@@ -173,6 +173,14 @@ impl<T: 'static> RwasmStore<T> {
         }
     }
 
+    /// Says that the instances created on this store stay for long after their run. With the feature
+    /// `proved-interpreter` their memories then leave the buffers of ended ones to instances that
+    /// come and go. No result, trap or fuel depends on it.
+    pub fn with_lasting_memory(mut self) -> Self {
+        self.global_memory.set_lasting();
+        self
+    }
+
     /// Backs the memory of every instance created on this store by a slot leased from `pool`.
     ///
     /// Each instantiation leases a fresh slot and returns the previous instance's slot to the
@@ -208,6 +216,7 @@ impl<T: 'static> RwasmStore<T> {
     /// host into a guest failure no other host sees, raised even for a module without a memory.
     /// The `Vec` memory then succeeds or fails exactly as on a store without a pool.
     fn fresh_memory(&self) -> GlobalMemory {
+        #[cfg(all(feature = "memory-pool", unix))]
         let max_allowed_memory_pages = self.global_memory.max_allowed_memory_pages;
         #[cfg(all(feature = "memory-pool", unix))]
         if let Some(lease) = self.memory_pool.as_ref().and_then(|pool| {
@@ -217,7 +226,7 @@ impl<T: 'static> RwasmStore<T> {
         }) {
             return GlobalMemory::pooled(lease, max_allowed_memory_pages);
         }
-        GlobalMemory::new(Pages::new_unchecked(0), max_allowed_memory_pages)
+        self.global_memory.successor()
     }
 
     /// Starts replacement with empty instance state, retaining the old allocations for rollback.

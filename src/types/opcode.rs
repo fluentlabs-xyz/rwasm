@@ -9,7 +9,7 @@ use alloc::{format, vec::Vec};
 use bincode::{Decode, Encode};
 
 const FPU_OPCODE_OFFSET: u32 = 1000;
-#[cfg(feature = "direct-i64")]
+#[cfg(feature = "proved-interpreter")]
 const DIRECT_OPCODE_OFFSET: u32 = 2000;
 
 macro_rules! define_opcode_enum {
@@ -293,49 +293,49 @@ define_opcode_enum! {
 
     // the calls of the compiler's 64-bit helpers as one operation each; they stand in a module
     // only while it runs (`crate::compiler::anew`)
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Eq(helper: CompiledFunc) => 0u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Ne(helper: CompiledFunc) => 1u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64LtS(helper: CompiledFunc) => 2u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64LtU(helper: CompiledFunc) => 3u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64GtS(helper: CompiledFunc) => 4u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64GtU(helper: CompiledFunc) => 5u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64LeS(helper: CompiledFunc) => 6u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64LeU(helper: CompiledFunc) => 7u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64GeS(helper: CompiledFunc) => 8u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64GeU(helper: CompiledFunc) => 9u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Add(helper: CompiledFunc) => 10u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Sub(helper: CompiledFunc) => 11u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Mul(helper: CompiledFunc) => 12u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64DivS(helper: CompiledFunc) => 13u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64DivU(helper: CompiledFunc) => 14u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64RemS(helper: CompiledFunc) => 15u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64RemU(helper: CompiledFunc) => 16u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64Shl(helper: CompiledFunc) => 17u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64ShrS(helper: CompiledFunc) => 18u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64ShrU(helper: CompiledFunc) => 19u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64RotL(helper: CompiledFunc) => 20u32,
-    #[cfg(feature = "direct-i64")]
+    #[cfg(feature = "proved-interpreter")]
     @direct DirectI64RotR(helper: CompiledFunc) => 21u32,
 }
 
