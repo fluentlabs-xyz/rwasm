@@ -304,7 +304,7 @@ fn code_lengths_beyond_the_bytes_end_the_decoding() {
     for lens in [
         [2, 1, 1, 1, 1, 1, 1, 1, 1],
         // nine more than 2^32
-        [u32::MAX, 2, 1, 1, 1, 1, 1, 1, 1],
+        [u32::MAX, 3, 1, 1, 1, 1, 1, 1, 1],
         // nine more than 2^29, which is 2^32 bytes
         [(1 << 29) + 1, 1, 1, 1, 1, 1, 1, 1, 1],
         [u32::MAX; 9],
