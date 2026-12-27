@@ -34,7 +34,7 @@ impl<'a> Both<'a> {
     /// The verdict on `bytes`, the same on both machines or noted.
     fn verdict(&mut self, bytes: &[u8]) -> Option<String> {
         self.count += 1;
-        if self.count % (1 << 18) == 0 {
+        if self.count.is_multiple_of(1 << 18) {
             self.started = self.guest.start();
             self.room = self.started.room(ROOM);
         }

@@ -110,6 +110,34 @@ pub unsafe extern "C" fn compile(bytes: *const u8, len: u32) -> u32 {
     module.encode().len() as u32
 }
 
+/// As [`compile`], with the compiler of registers that the release has. It runs that of version 1
+/// for each module, to end where that ends.
+///
+/// # Safety
+///
+/// `len` bytes are at `bytes`, which nothing changes meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn compile_released(bytes: *const u8, len: u32) -> u32 {
+    use rwasm_v1::v2::{Care, Entry, FuelConfig, Module};
+    // SAFETY: as the caller says.
+    let wasm = unsafe { given(bytes, len) };
+    let fuel = FuelConfig {
+        bulk_operations: true,
+        params_and_locals: true,
+        host_schedules: true,
+    };
+    let compiled = Module::compile(
+        wasm,
+        Entry::AnyOf(&["main", "deploy"]),
+        rwasm_v1::N_DEFAULT_MAX_MEMORY_PAGES,
+        rwasm_v1::N_DEFAULT_MAX_CODE_LEN,
+        &linker!(rwasm_v1, wasm),
+        Some(fuel),
+        Care::Careful,
+    );
+    compiled.expect("the Wasm is a contract").encode().len() as u32
+}
+
 /// As [`compile`], with the compiler of version 1.
 ///
 /// # Safety
