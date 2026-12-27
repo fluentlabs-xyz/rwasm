@@ -1,0 +1,14 @@
+# What rWasm does on a 32-bit machine: built for `wasm32-unknown-unknown` by the tests of the workspace.
+[package]
+name = "guest"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rwasm = { workspace = true, features = ["std"] }
+rwasm-v1 = { workspace = true, features = ["std"] }
+wasmparser = "0.248.0"

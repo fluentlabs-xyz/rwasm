@@ -1,0 +1,34 @@
+# rWasm held against its version 1, the release of the tag `v1-reference`. A workspace of its own, so
+# that nothing that depends on rWasm sees a second one.
+[workspace]
+members = ["guest"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+rwasm = { path = "..", default-features = false }
+rwasm-v1 = { package = "rwasm", git = "file:///home/djadjka/Work/rwasm", tag = "v1-reference", default-features = false }
+
+[package]
+name = "v1-reference"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rwasm = { workspace = true, features = ["std", "v2-testgen"] }
+rwasm-v1 = { workspace = true, features = ["std", "v2-testgen"] }
+# runs the guest, as rWasm's own strategy does
+wasmtime = { version = "45.0.0-rwasm.4", package = "wasmtime-rwasm" }
+wasmparser = "0.248.0"
+wat = "1.243.0"
+
+# Millions of modules pass both checks.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
