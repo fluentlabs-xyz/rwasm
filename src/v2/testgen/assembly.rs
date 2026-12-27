@@ -2,7 +2,7 @@
 
 use crate::v2::{
     module::{Body, Parts},
-    CheckError, Helpers, Instruction, Module, Signature,
+    Error, Instruction, Module, Reg, Signature,
     WasmType::I32,
 };
 use alloc::{vec, vec::Vec};
@@ -14,7 +14,7 @@ pub struct Assembly {
     pub locals: u16,
     pub results: u16,
     pub registers: u16,
-    pub code: Vec<Instruction>,
+    pub code: Vec<Instruction<Reg>>,
 }
 
 /// A module of functions with exactly the given code, the first its entry, for code that the
@@ -22,10 +22,10 @@ pub struct Assembly {
 ///
 /// # Errors
 ///
-/// What the module check says of the code.
-pub fn assemble(functions: Vec<Assembly>) -> Result<Module, CheckError> {
+/// What the module check says of the code. A register whose place does not fit its field is out of range.
+pub fn assemble(functions: Vec<Assembly>) -> Result<Module, Error> {
     let words = |count: u16| vec![I32; count.into()];
-    Module::from_parts(Parts {
+    Module::from_parts(&Parts {
         entries: vec![Some(0)],
         signatures: functions
             .iter()
@@ -37,9 +37,6 @@ pub fn assemble(functions: Vec<Assembly>) -> Result<Module, CheckError> {
                 signature,
                 locals: function.locals,
                 registers: function.registers,
-                // the least v1 takes for such a frame
-                room: function.params + function.locals,
-                helpers: Helpers::default(),
                 code: function.code,
             })
             .collect(),

@@ -12,13 +12,11 @@ mod tables;
 use super::{
     fuel::{locals_cost, operator_cost, params_cost, ENTRY_COST},
     operator::{classify, BlockTypes, Op},
-    register_type,
-    stacks::helper,
-    Declarations, HelperCalls,
+    register_type, Declarations,
 };
 use crate::v2::{
-    module::Body, BinaryOp, CmpOp, Error, Helpers, Instruction, Reg, Rhs, Target, UnaryOp,
-    UnaryOp64, ValueType, WasmType, WideOp, MAX_REGISTERS,
+    module::Body, BinaryOp, CmpOp, Error, Instruction, Reg, Rhs, Target, UnaryOp, UnaryOp64,
+    ValueType, WasmType, WideOp, MAX_STACK_SLOTS,
 };
 use alloc::vec::Vec;
 use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
@@ -94,6 +92,8 @@ struct Frame<'a> {
 
 pub(super) struct FunctionTranslator<'a> {
     declarations: &'a Declarations,
+    /// The index of the function in the Wasm module.
+    index: u32,
     signature: u16,
     /// The first register and the type of every param and declared local.
     locals: Vec<(Reg, ValueType)>,
@@ -101,14 +101,9 @@ pub(super) struct FunctionTranslator<'a> {
     local_words: usize,
     stack: Vec<Entry>,
     max_height: usize,
-    helpers: Helpers,
-    code: Vec<Instruction>,
+    code: Vec<Instruction<Reg>>,
     /// The instructions the module's limit leaves this function.
     code_left: usize,
-    /// How much of the code the limit does not count: what a careful module has beside the plain
-    /// one, and comparisons that a shorter function has joined to their branches. Both can put a
-    /// function past the reach of compare-branches in the careful module alone.
-    uncounted: usize,
     /// Whether a comparison and the branch on it are one instruction.
     joins: bool,
     frames: Vec<Frame<'a>>,
@@ -122,21 +117,21 @@ pub(super) struct FunctionTranslator<'a> {
 impl<'a> FunctionTranslator<'a> {
     pub(super) fn new(
         declarations: &'a Declarations,
+        index: u32,
         signature: u16,
         code_left: usize,
         joins: bool,
     ) -> Self {
         Self {
             declarations,
+            index,
             signature,
             locals: Vec::new(),
             local_words: 0,
             stack: Vec::new(),
             max_height: 0,
-            helpers: Helpers::default(),
             code: Vec::new(),
             code_left,
-            uncounted: 0,
             joins,
             frames: Vec::new(),
             mark: None,
@@ -145,12 +140,11 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    /// The function and how much of the module's limit it takes.
     pub(super) fn translate<R: WasmModuleResources>(
         mut self,
         validator: &mut FuncValidator<R>,
         body: &FunctionBody,
-    ) -> Result<(Body, usize), Error> {
+    ) -> Result<Body, Error> {
         let declarations = self.declarations;
         let signature = &declarations.signatures[self.signature as usize];
         for &ty in signature.params() {
@@ -201,28 +195,19 @@ impl<'a> FunctionTranslator<'a> {
             self.operator(op)?;
         }
         reader.finish()?;
-        let counted = self.code.len() - self.uncounted;
-        let body = Body {
+        Ok(Body {
             signature: self.signature,
-            // `declare_local` and `push` keep both counts at most `MAX_REGISTERS`
+            // `declare_local` and `reserve` keep both counts at most `MAX_STACK_SLOTS`
             locals: (self.local_words - params) as u16,
             registers: (self.local_words + self.max_height) as u16,
-            // v1's compiler gives it once the whole module is translated
-            room: 0,
-            helpers: self.helpers,
             code: self.code,
-        };
-        Ok((body, counted))
+        })
     }
 
     fn declare_local(&mut self, ty: ValueType) -> Result<(), Error> {
         let first = self.local_words;
         self.local_words += ty.words();
-        if self.local_words > MAX_REGISTERS {
-            return Err(Error::TooManyRegisters {
-                registers: self.local_words,
-            });
-        }
+        self.check_registers(self.local_words)?;
         self.locals.push((first as Reg, ty));
         Ok(())
     }
@@ -344,7 +329,8 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn slot(&self, height: usize) -> Reg {
-        // `push` keeps `local_words + max_height` at most `MAX_REGISTERS`
+        // `reserve` keeps `local_words + max_height` at most `MAX_STACK_SLOTS`, and a slot past those
+        // is refused before any instruction is encoded
         (self.local_words + height) as Reg
     }
 
@@ -363,9 +349,15 @@ impl<'a> FunctionTranslator<'a> {
     /// Makes the frame hold an operand stack of `height`.
     fn reserve(&mut self, height: usize) -> Result<(), Error> {
         self.max_height = self.max_height.max(height);
-        let registers = self.local_words + self.max_height;
-        if registers > MAX_REGISTERS {
-            return Err(Error::TooManyRegisters { registers });
+        self.check_registers(self.local_words + self.max_height)
+    }
+
+    fn check_registers(&self, registers: usize) -> Result<(), Error> {
+        if registers > MAX_STACK_SLOTS {
+            return Err(Error::TooManyRegisters {
+                function: self.index,
+                registers,
+            });
         }
         Ok(())
     }
@@ -384,9 +376,9 @@ impl<'a> FunctionTranslator<'a> {
             .expect("the validator checked the operand stack height")
     }
 
-    fn emit(&mut self, instruction: Instruction) -> Result<usize, Error> {
+    fn emit(&mut self, instruction: Instruction<Reg>) -> Result<usize, Error> {
         // Checked before each push: a few bytes of Wasm can carry a thousand values over a branch.
-        if self.code.len() >= self.code_left + self.uncounted {
+        if self.code.len() >= self.code_left {
             return Err(Error::ModuleTooLarge);
         }
         self.code.push(instruction);
@@ -435,7 +427,7 @@ impl<'a> FunctionTranslator<'a> {
     /// The target of the next instruction emitted.
     fn pin(&mut self) -> Target {
         self.mark = None;
-        // the module's limit is a `u32`, and at most half of the code is not counted
+        // the module's limit is a `u32`
         self.code.len() as Target
     }
 
@@ -566,17 +558,10 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn binary(&mut self, ty: ValueType, op: BinaryOp) -> Result<(), Error> {
-        let tested = self.note_helper(ty, op);
         let rhs = self.pop();
         let lhs = self.pop();
         let dst = self.slot(lhs.height);
-        let mut right = immediate(op, rhs);
-        // `DivSRoom` compares the operands of a division that can overflow
-        if tested.is_some() && op == BinaryOp::DivS && right == Some((op, -1)) {
-            right = None;
-            self.uncounted += rhs.ty.words();
-        }
-        let (instruction, lhs, rhs) = if let Some((form, imm)) = right {
+        let (instruction, lhs, rhs) = if let Some((form, imm)) = immediate(op, rhs) {
             let lhs = self.operand(lhs)?;
             (form.instruction_imm(ty, dst, lhs, imm), lhs, Rhs::Imm(imm))
         } else if let Some((form, imm)) = immediate(op, lhs).filter(|_| op.is_commutative()) {
@@ -587,42 +572,12 @@ impl<'a> FunctionTranslator<'a> {
             let rhs = self.operand(rhs)?;
             (op.instruction(ty, dst, lhs, rhs), lhs, Rhs::Reg(rhs))
         };
-        if let Some(Helpers { calls, slots }) = tested {
-            self.uncounted += 1;
-            self.emit(match (op, rhs) {
-                (BinaryOp::DivS, Rhs::Reg(rhs)) => Instruction::DivSRoom { lhs, rhs, slots },
-                (_, Rhs::Reg(_) | Rhs::Imm(_)) => Instruction::HelperRoom { calls, slots },
-            })?;
-        }
         let at = self.emit(instruction)?;
         let kind = match (op.comparison(), ty) {
             (Some(cmp), ValueType::I32) => MarkKind::Compare { cmp, lhs, rhs },
             (Some(_), ValueType::I64) | (None, _) => MarkKind::Other,
         };
         self.push_result(op.result(ty), at, kind)
-    }
-
-    /// Records what the helper v1 calls for `op` takes of its stacks, both operands being on ours,
-    /// and gives it where the code has to test for it.
-    // DANGER: calls or slots below v1's let a program run on where v1 overflows, plain and careful
-    // alike, and the zkVM would prove that run.
-    fn note_helper(&mut self, ty: ValueType, op: BinaryOp) -> Option<Helpers> {
-        let tested = match self.declarations.helper_calls {
-            HelperCalls::Untested => false,
-            HelperCalls::Tested => true,
-            #[cfg(any(test, feature = "v2-testgen"))]
-            HelperCalls::Inlined => return None,
-        };
-        let helper = helper(ty, op)?;
-        let slots = self.local_words + self.height() + helper.max_stack_height() as usize;
-        let needs = Helpers {
-            calls: 1 + u16::from(!helper.dependencies().is_empty()),
-            // v1 refuses a frame past a `u16`, whatever is said of it here
-            slots: u16::try_from(slots).unwrap_or(u16::MAX),
-        };
-        self.helpers.calls = self.helpers.calls.max(needs.calls);
-        self.helpers.slots = self.helpers.slots.max(needs.slots);
-        tested.then_some(needs)
     }
 
     /// Wasm `select`: the first value is put into the result slot, then `Select` overwrites

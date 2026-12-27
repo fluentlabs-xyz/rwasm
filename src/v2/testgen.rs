@@ -8,43 +8,22 @@
 //! bounds, bad indirect calls, errors of the host) are part of what is generated.
 
 mod assembly;
+mod broken;
 pub mod corpus;
 pub mod host;
 
 pub use assembly::{assemble, Assembly};
+#[cfg(test)]
+pub(crate) use broken::stage;
+pub use broken::{broken, Broken};
 
 use crate::{
-    v2::{
-        compiler::{compile, HelperCalls},
-        Entry, Error, FuelConfig,
-        ValueType::{self, I32, I64},
-    },
-    ImportLinker, ValType,
+    v2::ValueType::{self, I32, I64},
+    ValType,
 };
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use rand::{rngs::StdRng, Rng, SeedableRng};
-
-/// As [`Module::compile`](crate::v2::Module::compile), for the comparison with v1 under its
-/// `code_snippets` setting off: no i64 operator then needs more of v1's stacks than its function.
-pub fn compile_inlined<'a>(
-    wasm: &[u8],
-    entry: impl Into<Entry<'a>>,
-    page_limit: u32,
-    code_limit: u32,
-    import_linker: &ImportLinker,
-    fuel: Option<FuelConfig>,
-) -> Result<crate::v2::Module, Error> {
-    compile(
-        wasm,
-        entry.into(),
-        page_limit,
-        code_limit,
-        import_linker,
-        fuel,
-        HelperCalls::Inlined,
-    )
-}
 
 /// One generated program with the inputs to run it on.
 #[derive(Debug, Clone)]

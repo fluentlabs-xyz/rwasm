@@ -9,8 +9,7 @@ use rwasm_fuel_policy::{
     TABLE_ELEMS_PER_FUEL, TABLE_ELEMS_PER_FUEL_LOG2,
 };
 
-/// The most one charge takes. An implementation can keep the fuel left in a signed 32-bit word
-/// and refill it: what is left after a charge is then never below `i32::MIN`.
+/// The most one charge takes. An implementation can keep the fuel left in a 32-bit word and refill it.
 pub const MAX_CHARGE: u32 = 1 << 31;
 
 /// What a metered module charges for beside its Wasm operators, as the flags of v1's
@@ -169,25 +168,53 @@ pub(crate) fn pages_cost(pages: u32) -> u32 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FuelMeter {
     limit: Option<u64>,
-    remaining: u64,
+    /// The part of what is left that most charges take from: on a 32-bit machine each is then one
+    /// comparison and one subtraction.
+    near: u32,
+    /// What is left beside `near`.
+    far: u64,
 }
 
 impl FuelMeter {
     pub(crate) fn new(limit: Option<u64>) -> Self {
-        Self {
+        let mut meter = Self {
             limit,
-            remaining: limit.unwrap_or(u64::MAX),
-        }
+            near: 0,
+            far: 0,
+        };
+        meter.set(meter.full());
+        meter
+    }
+
+    fn set(&mut self, left: u64) {
+        self.near = left.min(MAX_CHARGE.into()) as u32;
+        self.far = left - u64::from(self.near);
+    }
+
+    fn left(&self) -> u64 {
+        self.far + u64::from(self.near)
     }
 
     /// Takes `cost`, or nothing and fails with [`TrapCode::OutOfFuel`].
     #[inline(always)]
-    pub(crate) fn charge(&mut self, cost: u64) -> Result<(), TrapCode> {
-        self.remaining = match self.remaining.checked_sub(cost) {
-            Some(remaining) => remaining,
+    pub(crate) fn charge(&mut self, cost: u32) -> Result<(), TrapCode> {
+        match self.near.checked_sub(cost) {
+            Some(near) => self.near = near,
+            None => self.charge_all(cost.into())?,
+        }
+        Ok(())
+    }
+
+    /// As [`Self::charge`], for a cost of any size.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn charge_all(&mut self, cost: u64) -> Result<(), TrapCode> {
+        let left = match self.left().checked_sub(cost) {
+            Some(left) => left,
             None if self.full() == u64::MAX => 0,
             None => return Err(TrapCode::OutOfFuel),
         };
+        self.set(left);
         Ok(())
     }
 
@@ -196,10 +223,10 @@ impl FuelMeter {
     }
 
     pub(crate) fn consumed(&self) -> u64 {
-        self.full() - self.remaining
+        self.full() - self.left()
     }
 
     pub(crate) fn remaining(&self) -> Option<u64> {
-        self.limit.map(|_| self.remaining)
+        self.limit.map(|_| self.left())
     }
 }

@@ -1,31 +1,33 @@
 mod check;
 mod codec;
+mod table;
 mod tables;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     v2::{
-        compiler::{compile, HelperCalls},
-        Access, CheckError, Error, Family, FuelConfig, HostSchedule, Instruction, Metering, Reg,
-        WasmType, MAX_CHARGE,
+        compiler::compile, instruction::REGISTER_BYTES, Access, CheckError, Error, Family,
+        FuelConfig, HostSchedule, Instruction, Metering, Reg, WasmType, MAX_CHARGE,
     },
     ImportLinker, SysFuncIdx, TrapCode, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
-    N_MAX_STACK_SIZE, N_STACK_TRAMPOLINE_HEADROOM,
 };
 use alloc::vec::Vec;
-use check::Context;
+use check::Code;
 pub use codec::RWASM_VERSION_V2;
 use core::ops::Range;
 pub(crate) use tables::reference;
 pub use tables::{Callee, Segment, Table};
 
-/// The most registers a function's frame holds: every register is named by a `u16` operand.
-pub const MAX_REGISTERS: usize = u16::MAX as usize;
+/// The registers of all open frames together: a function whose frame would end behind them traps with
+/// [`TrapCode::StackOverflow`] when it is entered. No function has more by itself.
+pub const MAX_STACK_SLOTS: usize = 8205;
 
-/// The slots of v1's value stack. A v2 frame starts at the register v1's starts at, so a call
-/// has room if its frame's start and [`Function::room`] together are no more than this.
-pub const MAX_STACK_SLOTS: usize = N_MAX_STACK_SIZE + N_STACK_TRAMPOLINE_HEADROOM;
+/// The most registers that the params or the results of a signature occupy.
+const MAX_SIGNATURE_WORDS: usize = u16::MAX as usize;
+
+// every distance in a frame, the one of its end included, fits a field of an instruction
+const _: () = assert!(MAX_STACK_SLOTS * REGISTER_BYTES as usize <= u16::MAX as usize);
 
 /// The type of a function: its parameters and results in order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -79,45 +81,19 @@ pub struct Import {
     pub params_cost: u32,
     /// What a call pays after that, before the host runs.
     pub schedule: HostSchedule,
-    /// As [`Function::room`], of the function v1 puts around the host call.
-    pub room: u16,
 }
 
-/// What a module does about the small helpers v1 calls for most i64 operators, which take room on
-/// v1's two stacks and overflow them near their ends.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Care {
-    /// Nothing: a run that comes to where a helper of an entered function might not fit ends with
-    /// [`Error::NeedsCare`], which is no outcome of the program.
-    #[default]
-    Plain,
-    /// It tests before each such operator, so every run ends as on v1.
-    Careful,
-}
-
-/// What the i64 operators of a function that v1 runs as calls of small helpers need of its two
-/// stacks: the most any one of them does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Helpers {
-    /// The nested calls: 0 without such an operator, 1, or 2 for a division or a remainder.
-    pub calls: u16,
-    /// The value-stack slots from the start of the function's frame to the end of the helper's.
-    pub slots: u16,
-}
-
-/// What a module holds of a function beside its signature.
-#[derive(Debug, Clone)]
+/// A function of a module that is being made: its registers go by number.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Body {
     pub(crate) signature: u16,
     pub(crate) locals: u16,
     pub(crate) registers: u16,
-    pub(crate) room: u16,
-    pub(crate) helpers: Helpers,
-    pub(crate) code: Vec<Instruction>,
+    pub(crate) code: Vec<Instruction<Reg>>,
 }
 
-/// One function of a v2 module: its signature, frame size and code. Parameters, results and
-/// locals are counted in registers, two for an i64.
+/// One function of a v2 module: its signature and frame size; [`Module::code`] has its code.
+/// Parameters, results and locals are counted in registers, two for an i64.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     signature: u16,
@@ -125,9 +101,10 @@ pub struct Function {
     results: u16,
     locals: u16,
     registers: u16,
-    room: u16,
-    helpers: Helpers,
-    code: Vec<Instruction>,
+    /// The index of its first instruction in the code of all functions.
+    start: usize,
+    /// The number of its instructions.
+    len: u32,
 }
 
 impl Function {
@@ -156,19 +133,10 @@ impl Function {
         self.registers
     }
 
-    /// The value-stack slots v1 demands from the start of the frame on when it enters the
-    /// function: its params and the height v1's compiler reserves. It can be less or more than
-    /// [`Function::registers`].
-    pub fn room(&self) -> u16 {
-        self.room
-    }
-
-    pub fn helpers(&self) -> Helpers {
-        self.helpers
-    }
-
-    pub fn code(&self) -> &[Instruction] {
-        &self.code
+    /// The place of its first instruction among those of the module.
+    #[inline(always)]
+    pub(crate) fn start(&self) -> usize {
+        self.start
     }
 }
 
@@ -189,15 +157,19 @@ pub struct DataSegment {
     pub bytes: Vec<u8>,
 }
 
+/// The params and results of a function by which a module is entered.
+pub type EntryType<'a> = (&'a [WasmType], &'a [WasmType]);
+
 /// The functions a module is entered by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entry<'a> {
-    /// The one exported under this name, which a module has to have.
+    /// The one exported under this name, which a module has to have. It takes and returns numbers.
     Named(&'a str),
-    /// Those exported under these names, of which a module can lack any, as v1's
-    /// [`StateRouterConfig`](crate::StateRouterConfig) has it: each takes and returns nothing, and a
-    /// state without a function ends once the module is instantiated.
+    /// Those exported under these names, of which a module can lack any: each takes and returns
+    /// nothing, and a state without a function ends once the module is instantiated.
     AnyOf(&'a [&'a str]),
+    /// As [`Self::AnyOf`], but each has one of the types beside its name.
+    Typed(&'a [(&'a str, &'a [EntryType<'a>])]),
 }
 
 impl<'a> From<&'a str> for Entry<'a> {
@@ -206,144 +178,58 @@ impl<'a> From<&'a str> for Entry<'a> {
     }
 }
 
-/// The parts of a module before the module check.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Parts {
+/// Whether a module holds the Wasm that it was made of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    LeftOut,
+    Included,
+}
+
+/// What [`Module::compile`] makes of a Wasm module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compiled {
+    pub module: Module,
+    /// The bytes of the custom section `input`, the last one of several, or none: what the deployment
+    /// of a contract hands to its constructor. They are no part of the module.
+    pub constructor_params: Vec<u8>,
+}
+
+/// The parts of a module: its functions with their code before the module check, their heads behind
+/// it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Parts<F = Body> {
     pub(crate) metering: Metering,
-    pub(crate) care: Care,
     pub(crate) entries: Vec<Option<u32>>,
     pub(crate) signatures: Vec<Signature>,
     pub(crate) imports: Vec<Import>,
-    pub(crate) functions: Vec<Body>,
+    pub(crate) functions: Vec<F>,
     pub(crate) memory: Memory,
     pub(crate) globals: Vec<u32>,
     pub(crate) tables: Vec<Table>,
     pub(crate) element_segments: Vec<Segment<u32>>,
     pub(crate) data_segments: Vec<Segment<u8>>,
     pub(crate) instantiation_trap: Option<TrapCode>,
+    /// The Wasm that the module was made of; empty where it is left out.
+    pub(crate) source: Vec<u8>,
 }
 
 /// A v2 module that has passed the module check.
 ///
 /// The check is what makes the executor's unchecked register access and fetch sound, so a
-/// `Module` can only come out of [`Module::compile`] or [`Module::decode`], both of which run
-/// it, and nothing outside this crate can change one. [`CheckError`] and [`FunctionRule`] list
-/// its rules.
+/// `Module` can only come out of [`Module::decode`], which runs it: [`Module::compile`] writes the
+/// bytes of a module and has them decoded too. Nothing outside this crate can change one.
+/// [`CheckError`] and [`FunctionRule`](crate::v2::FunctionRule) list its rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
-    metering: Metering,
-    care: Care,
-    entries: Vec<Option<u32>>,
-    signatures: Vec<Signature>,
-    imports: Vec<Import>,
-    functions: Vec<Function>,
-    memory: Memory,
-    globals: Vec<u32>,
-    tables: Vec<Table>,
-    element_segments: Vec<Segment<u32>>,
-    data_segments: Vec<Segment<u8>>,
-    instantiation_trap: Option<TrapCode>,
+    parts: Parts<Function>,
+    code: Code,
 }
 
 impl Module {
     /// Builds a module from its parts if they pass the module check.
-    pub(crate) fn from_parts(parts: Parts) -> Result<Self, CheckError> {
-        let Parts {
-            metering,
-            care,
-            entries,
-            signatures,
-            imports,
-            functions,
-            memory,
-            globals,
-            tables,
-            element_segments,
-            data_segments,
-            instantiation_trap,
-        } = parts;
-        let missing = |&entry: &u32| entry as usize >= functions.len();
-        if let Some(entry) = entries.iter().flatten().copied().find(missing) {
-            return Err(CheckError::EntryOutOfRange {
-                entry,
-                functions: functions.len(),
-            });
-        }
-        let too_large = |signature: &Signature| signature.window_words() > MAX_REGISTERS;
-        if let Some(signature) = signatures.iter().position(too_large) {
-            return Err(CheckError::SignatureTooLarge { signature });
-        }
-        let in_range = |import: &Import| (import.signature as usize) < signatures.len();
-        if let Some(import) = imports.iter().position(|import| !in_range(import)) {
-            return Err(CheckError::ImportSignatureOutOfRange { import });
-        }
-        let reference = |ty: &WasmType| match ty {
-            WasmType::I32 | WasmType::I64 | WasmType::F32 | WasmType::F64 => false,
-            WasmType::FuncRef | WasmType::ExternRef => true,
-        };
-        let takes_references = |import: &Import| {
-            let Signature { params, results } = &signatures[import.signature as usize];
-            params.iter().chain(results).any(reference)
-        };
-        if let Some(import) = imports.iter().position(takes_references) {
-            return Err(CheckError::ImportReference { import });
-        }
-        let payable = |import: &Import| {
-            let free = import.params_cost == 0 && import.schedule == HostSchedule::None;
-            let param_words = signatures[import.signature as usize].param_words();
-            free || metering.is_on()
-                && import.params_cost <= MAX_CHARGE
-                && import.schedule.is_valid(param_words)
-        };
-        if let Some(import) = imports.iter().position(|import| !payable(import)) {
-            return Err(CheckError::ImportFuel { import });
-        }
-        let too_high = |import: &Import| usize::from(import.room) > MAX_STACK_SLOTS;
-        if let Some(import) = imports.iter().position(too_high) {
-            return Err(CheckError::ImportRoom { import });
-        }
-        check_memory(&memory)?;
-        let by_a_segment = |code: &TrapCode| {
-            [TrapCode::MemoryOutOfBounds, TrapCode::TableOutOfBounds].contains(code)
-        };
-        if !instantiation_trap.iter().all(by_a_segment) {
-            return Err(CheckError::InstantiationTrap);
-        }
-        let callees = imports.len() + functions.len();
-        tables::check(&tables, &element_segments, &data_segments, callees)?;
-        let context = Context {
-            metering,
-            care,
-            signatures: &signatures,
-            imports: &imports,
-            functions: functions.iter().map(|body| body.signature).collect(),
-            globals: globals.len(),
-            tables: tables.len(),
-            element_segments: element_segments.len(),
-            data_segments: data_segments.len(),
-        };
-        let functions = (0u32..)
-            .zip(functions)
-            .map(|(function, body)| {
-                context
-                    .check(body)
-                    .map_err(|rule| CheckError::Function { function, rule })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            metering,
-            care,
-            entries,
-            signatures,
-            imports,
-            functions,
-            memory,
-            globals,
-            tables,
-            element_segments,
-            data_segments,
-            instantiation_trap,
-        })
+    pub(crate) fn from_parts(parts: &Parts) -> Result<Self, Error> {
+        Self::decode(&parts.encode()?)
     }
 
     /// Compiles the Wasm module `wasm`, to be run from `entry`; of several entries
@@ -355,11 +241,12 @@ impl Module {
     /// called with, and its type, as it does for v1; a module without imports takes an empty one.
     ///
     /// Its functions hold at most `code_limit` instructions together: compilation stops at the
-    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`]. What a careful module
-    /// has beside the plain one is not counted, so the limit admits both or neither.
+    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
     ///
     /// With a `fuel` the module charges for what it runs, for its operators and for what the
     /// config names beside them; without one it charges nothing and holds no `Fuel`.
+    ///
+    /// With its `source` the module is the same but for that.
     ///
     /// # Errors
     ///
@@ -368,11 +255,11 @@ impl Module {
     /// [`Error::UnknownImport`] or
     /// [`Error::ImportTypeMismatch`] for an imported function the linker does not know or knows
     /// with another type; [`Error::ImportSchedule`] for one whose schedule cannot be charged;
-    /// [`Error::MissingEntry`] if no function is exported as `entry`;
-    /// [`Error::TooManyRegisters`] for a function past the register bound;
+    /// [`Error::MissingEntry`] if no function is exported as [`Entry::Named`];
+    /// [`Error::EntryType`] for an entry of another type than `entry` lets it have;
+    /// [`Error::TooManyTypes`] for more than [`MAX_TYPES`](crate::v2::MAX_TYPES);
+    /// [`Error::TooManyRegisters`] for a function of more than [`MAX_STACK_SLOTS`];
     /// [`Error::ModuleTooLarge`] for a module past `code_limit`;
-    /// [`Error::V1`] for a module inside the subset that v1's compiler refuses: a frame of more
-    /// than [`crate::N_MAX_STACK_SIZE`] slots, or v1's own code past `code_limit`;
     /// [`Error::Check`] for a memory that starts above its page limit, or a charge that can exceed
     /// [`MAX_CHARGE`].
     ///
@@ -385,8 +272,8 @@ impl Module {
         code_limit: u32,
         import_linker: &ImportLinker,
         fuel: Option<FuelConfig>,
-        care: Care,
-    ) -> Result<Self, Error> {
+        source: Source,
+    ) -> Result<Compiled, Error> {
         compile(
             wasm,
             entry.into(),
@@ -394,66 +281,69 @@ impl Module {
             code_limit,
             import_linker,
             fuel,
-            match care {
-                Care::Plain => HelperCalls::Untested,
-                Care::Careful => HelperCalls::Tested,
-            },
+            source,
         )
     }
 
     pub fn metering(&self) -> Metering {
-        self.metering
-    }
-
-    pub fn care(&self) -> Care {
-        self.care
+        self.parts.metering
     }
 
     /// The function for each of the names that the module was compiled with, by its index, or
-    /// `None` where it exports none.
+    /// `None` where it exports none. [`Instance::execute`](crate::v2::Instance::execute) names one by its
+    /// place here.
     pub fn entries(&self) -> &[Option<u32>] {
-        &self.entries
-    }
-
-    /// The index of the function [`crate::v2::Instance`] runs, the first of [`Self::entries`]. A
-    /// module without one ends once it is instantiated.
-    pub fn entry(&self) -> Option<u32> {
-        self.entries.iter().copied().flatten().next()
-    }
-
-    pub fn entry_function(&self) -> Option<&Function> {
-        self.entry().map(|entry| &self.functions[entry as usize])
+        &self.parts.entries
     }
 
     /// The trap that ends the instantiation of the module, behind the charge for its initial
     /// memory: one of its active segments does not fit. No code of it ever runs.
     pub fn instantiation_trap(&self) -> Option<TrapCode> {
-        self.instantiation_trap
+        self.parts.instantiation_trap
     }
 
     /// The signatures `CallIndirect`, [`Function::signature`] and [`Import::signature`] name by
     /// index.
     pub fn signatures(&self) -> &[Signature] {
-        &self.signatures
+        &self.parts.signatures
     }
 
     /// The host functions `CallHost` names by index, in the order of the Wasm module's imports:
     /// two of them can have one id. They are not among [`Module::functions`].
     pub fn imports(&self) -> &[Import] {
-        &self.imports
+        &self.parts.imports
     }
 
     pub fn functions(&self) -> &[Function] {
-        &self.functions
+        &self.parts.functions
+    }
+
+    /// The code of `function`, one of this module's.
+    ///
+    /// # Panics
+    ///
+    /// If it is another module's and lies behind the end of the code of this one.
+    pub fn code(&self, function: &Function) -> &[Instruction] {
+        &self.instructions()[function.start..][..function.len as usize]
+    }
+
+    /// The code of all functions, one behind the other.
+    pub(crate) fn instructions(&self) -> &[Instruction] {
+        self.code.instructions()
+    }
+
+    /// The Wasm that the module was made of, where it holds it.
+    pub fn source(&self) -> Option<&[u8]> {
+        Some(&self.parts.source[..]).filter(|source| !source.is_empty())
     }
 
     pub fn memory(&self) -> &Memory {
-        &self.memory
+        &self.parts.memory
     }
 
     /// The initial values of the global cells `GlobalGet` and `GlobalSet` name by index.
     pub fn globals(&self) -> &[u32] {
-        &self.globals
+        &self.parts.globals
     }
 
     /// What `instruction`, one of this module's, does to the registers of its function: its
@@ -462,7 +352,7 @@ impl Module {
     /// any other register. One in two ranges is read before it is written or lost.
     pub fn accesses(&self, instruction: Instruction) -> impl Iterator<Item = (Range<Reg>, Access)> {
         let call = |signature: u16, base: Reg| {
-            let signature = &self.signatures[signature as usize];
+            let signature = &self.parts.signatures[signature as usize];
             // The module check bounds the window by the frame.
             let params_end = base + signature.param_words() as Reg;
             let results_end = base + signature.result_words() as Reg;
@@ -473,24 +363,24 @@ impl Module {
             ]
         };
         let handed_over = |signature: u16, base: Reg| {
-            let words = self.signatures[signature as usize].param_words() as Reg;
+            let words = self.parts.signatures[signature as usize].param_words() as Reg;
             [Some((base..base + words, Access::Read)), None, None]
         };
         let window = match instruction.family() {
-            Family::Call { func, base } => call(self.functions[func as usize].signature, base),
+            Family::Call { func, base } => call(self.parts.functions[func as usize].signature, base),
             Family::CallIndirect { sig, base, .. } | Family::CallTable { sig, base, .. } => {
                 call(sig, base)
             }
             Family::CallHost { import, base } => {
-                call(self.imports[import as usize].signature, base)
+                call(self.parts.imports[import as usize].signature, base)
             }
             Family::ReturnCall { func, base } => {
-                handed_over(self.functions[func as usize].signature, base)
+                handed_over(self.parts.functions[func as usize].signature, base)
             }
             Family::ReturnCallIndirect { sig, base, .. }
             | Family::ReturnCallTable { sig, base, .. } => handed_over(sig, base),
             Family::ReturnCallHost { import, base } => {
-                handed_over(self.imports[import as usize].signature, base)
+                handed_over(self.parts.imports[import as usize].signature, base)
             }
             Family::Return { base, count } => {
                 [Some((base..base + count, Access::Read)), None, None]
@@ -530,8 +420,6 @@ impl Module {
             | Family::BrNez { .. }
             | Family::BrCmp { .. }
             | Family::BrTable { .. }
-            | Family::HelperRoom { .. }
-            | Family::DivSRoom { .. }
             | Family::Fuel { .. }
             | Family::Trap { .. } => [None, None, None],
         };
@@ -539,6 +427,44 @@ impl Module {
             .operands()
             .map(|(reg, ty, access)| (reg..reg + ty.words() as Reg, access))
             .chain(window.into_iter().flatten())
+    }
+}
+
+/// Checks the signatures, and the imports, which name them.
+fn check_types(
+    metering: Metering,
+    signatures: &[Signature],
+    imports: &[Import],
+) -> Result<(), CheckError> {
+    let too_large = |signature: &Signature| signature.window_words() > MAX_SIGNATURE_WORDS;
+    if let Some(signature) = signatures.iter().position(too_large) {
+        return Err(CheckError::SignatureTooLarge { signature });
+    }
+    let in_range = |import: &Import| (import.signature as usize) < signatures.len();
+    if let Some(import) = imports.iter().position(|import| !in_range(import)) {
+        return Err(CheckError::ImportSignatureOutOfRange { import });
+    }
+    let reference = |ty: &WasmType| match ty {
+        WasmType::I32 | WasmType::I64 | WasmType::F32 | WasmType::F64 => false,
+        WasmType::FuncRef | WasmType::ExternRef => true,
+    };
+    let takes_references = |import: &Import| {
+        let Signature { params, results } = &signatures[import.signature as usize];
+        params.iter().chain(results).any(reference)
+    };
+    if let Some(import) = imports.iter().position(takes_references) {
+        return Err(CheckError::ImportReference { import });
+    }
+    let payable = |import: &Import| {
+        let free = import.params_cost == 0 && import.schedule == HostSchedule::None;
+        let param_words = signatures[import.signature as usize].param_words();
+        free || metering.is_on()
+            && import.params_cost <= MAX_CHARGE
+            && import.schedule.is_valid(param_words)
+    };
+    match imports.iter().position(|import| !payable(import)) {
+        Some(import) => Err(CheckError::ImportFuel { import }),
+        None => Ok(()),
     }
 }
 

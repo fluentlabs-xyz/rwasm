@@ -1,4 +1,4 @@
-use crate::{CompilationError, ImportName, TrapCode};
+use crate::{v2::MAX_STACK_SLOTS, ImportName, TrapCode};
 use alloc::string::String;
 use core::fmt::{self, Formatter};
 use wasmparser::BinaryReaderError;
@@ -22,14 +22,17 @@ pub enum Error {
     ImportSchedule(ImportName),
     /// No function is exported under the requested entry name.
     MissingEntry,
+    /// The function exported under this entry name has another type than such an entry.
+    EntryType(String),
+    /// The module declares more types than [`crate::v2::MAX_TYPES`].
+    TooManyTypes { types: u32 },
     /// The functions together need more instructions than the caller's limit.
     ModuleTooLarge,
-    /// A function needs more registers than a `u16` register operand names.
-    TooManyRegisters { registers: usize },
+    /// The function, by its index in the Wasm module, needs more registers than the
+    /// [`MAX_STACK_SLOTS`] that all open frames have together.
+    TooManyRegisters { function: u32, registers: usize },
     /// A comparison joined to its branch jumps farther than its `u16` target names.
     TargetOutOfReach { target: u32 },
-    /// v1's compiler, which says how much of its stacks each function takes, refuses the module.
-    V1(CompilationError),
     /// The bytes are not a v2 module encoding.
     Decode(DecodeError),
     /// A module failed the check every [`crate::v2::Module`] has passed.
@@ -38,38 +41,38 @@ pub enum Error {
     ParamCount { expected: u16, given: usize },
     /// The number of result words given differs from the entry function's.
     ResultCount { expected: u16, given: usize },
+    /// The number of words given as the results of a paused host call differs from the import's.
+    HostResultCount { expected: u16, given: usize },
+    /// The module was compiled without such an entry.
+    NoEntry { entry: usize },
+    /// A run of the instance waits to be resumed, so it cannot start another.
+    Paused,
+    /// No run of the instance waits to be resumed.
+    NotPaused,
     /// The module could not be instantiated: its initial memory costs more than the fuel limit, or
     /// one of its active segments does not fit. `consumed` is the fuel that it took before that.
     Instantiation { code: TrapCode, consumed: u64 },
     /// Execution trapped.
     Trap(TrapCode),
-    /// A run of a [plain](crate::v2::Care::Plain) module came to where v1's stacks might end inside
-    /// an i64 operator. It has no outcome: the [careful](crate::v2::Care::Careful) module has it.
-    /// `calls` and `slots` are how deep and how high an operator of the function it entered can
-    /// come on v1.
-    NeedsCare { calls: usize, slots: usize },
 }
 
 /// Why bytes do not decode as a v2 module.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     MagicMismatch,
+    /// A module of the stack form, version 1 or 3, which nothing here runs.
+    StackForm(u8),
     UnsupportedVersion(u8),
     UnexpectedEnd,
     TrailingBytes,
-    UnknownOpcode(u16),
-    UnknownTrapCode(u16),
+    /// The bytes that bring the code to a multiple of four are not zero.
+    NonzeroPadding,
     UnknownValueType(u8),
     UnknownMetering(u8),
-    UnknownCare(u8),
     /// Whether the module can be instantiated.
     UnknownInstantiation(u8),
     /// The kind of an import's fuel schedule.
     UnknownSchedule(u8),
-    /// A field the instruction does not use holds a nonzero value.
-    NonzeroUnusedField {
-        opcode: u16,
-    },
 }
 
 /// The rule of the module check a module breaks.
@@ -83,8 +86,6 @@ pub enum CheckError {
     SignatureTooLarge {
         signature: usize,
     },
-    /// The instantiation of the module ends with a trap that no segment causes.
-    InstantiationTrap,
     /// An import names no signature of the module.
     ImportSignatureOutOfRange {
         import: usize,
@@ -96,10 +97,6 @@ pub enum CheckError {
     /// What an import costs: it stands in a module that is not metered, can exceed
     /// [`crate::v2::MAX_CHARGE`], depends on no param word of the function or divides by zero.
     ImportFuel {
-        import: usize,
-    },
-    /// An import needs more slots than v1's value stack has.
-    ImportRoom {
         import: usize,
     },
     /// The page limit is above [`crate::N_MAX_ALLOWED_MEMORY_PAGES`].
@@ -147,12 +144,29 @@ pub enum FunctionRule {
         locals: u16,
         registers: u16,
     },
-    /// The function or a helper of its i64 operators needs more slots than v1's value stack has.
-    Room {
-        room: u16,
+    /// The function has more registers than the [`MAX_STACK_SLOTS`] of all open frames together.
+    FrameTooLarge {
+        registers: u16,
     },
     NoCode,
-    /// The operand `reg`, or the second register of its pair, lies outside the frame.
+    UnknownOpcode {
+        pc: usize,
+        opcode: u16,
+    },
+    UnknownTrapCode {
+        pc: usize,
+        code: u16,
+    },
+    /// A field that the instruction does not use is not zero.
+    UnusedField {
+        pc: usize,
+    },
+    /// A field that names a register, or the first one of a window, holds a distance between two.
+    UnalignedRegister {
+        pc: usize,
+        distance: u16,
+    },
+    /// The value whose first register is `reg` does not lie in the frame, or not all of it.
     RegisterOutOfRange {
         pc: usize,
         reg: u16,
@@ -230,11 +244,6 @@ pub enum FunctionRule {
     StrayObjects {
         pc: usize,
     },
-    /// A test for a helper stands in a module that is not careful, or asks for more than the
-    /// function's [`crate::v2::Helpers`] say.
-    Helper {
-        pc: usize,
-    },
     /// A `Fuel` stands in a module that is not metered, or takes more than
     /// [`crate::v2::MAX_CHARGE`].
     FuelCharge {
@@ -247,12 +256,6 @@ pub enum FunctionRule {
 impl From<BinaryReaderError> for Error {
     fn from(err: BinaryReaderError) -> Self {
         Self::Wasm(err)
-    }
-}
-
-impl From<CompilationError> for Error {
-    fn from(err: CompilationError) -> Self {
-        Self::V1(err)
     }
 }
 
@@ -288,16 +291,25 @@ impl fmt::Display for Error {
             }
             Self::MissingEntry => write!(f, "missing entrypoint"),
             Self::ModuleTooLarge => write!(f, "module needs more instructions than its limit"),
-            Self::TooManyRegisters { registers } => {
-                write!(f, "function needs {registers} registers, above 65535")
-            }
+            Self::EntryType(name) => write!(f, "entrypoint {name} has another type than its kind"),
+            Self::TooManyTypes { types } => write!(f, "module declares {types} types, above 4096"),
+            Self::TooManyRegisters {
+                function,
+                registers,
+            } => write!(
+                f,
+                "function {function} needs {registers} registers, above {MAX_STACK_SLOTS}"
+            ),
             Self::TargetOutOfReach { target } => {
                 write!(
                     f,
                     "a comparison branches to instruction {target}, above 65535"
                 )
             }
-            Self::V1(err) => write!(f, "rwasm v1 refuses the module: {err}"),
+            Self::Decode(DecodeError::StackForm(version)) => write!(
+                f,
+                "a module of the stack form, version {version}; deploy it again"
+            ),
             Self::Decode(err) => write!(f, "malformed rwasm v2 binary ({err:?})"),
             Self::Check(err) => write!(f, "rwasm v2 module fails the module check ({err:?})"),
             Self::ParamCount { expected, given } => {
@@ -306,13 +318,14 @@ impl fmt::Display for Error {
             Self::ResultCount { expected, given } => {
                 write!(f, "entry returns {expected} result words, {given} given")
             }
+            Self::HostResultCount { expected, given } => {
+                write!(f, "host call returns {expected} result words, {given} given")
+            }
+            Self::NoEntry { entry } => write!(f, "module compiled without an entry {entry}"),
+            Self::Paused => write!(f, "a run of the instance waits to be resumed"),
+            Self::NotPaused => write!(f, "no run of the instance waits to be resumed"),
             Self::Instantiation { code, .. } => write!(f, "instantiation failed: {code}"),
             Self::Trap(code) => write!(f, "{code}"),
-            Self::NeedsCare { calls, slots } => write!(
-                f,
-                "the run needs the careful module: it can come {calls} calls deep and {slots} \
-                 value-stack slots high"
-            ),
         }
     }
 }

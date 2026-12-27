@@ -64,10 +64,10 @@ impl Module {
     /// What `reference` names; `None` for null.
     pub fn callee(&self, reference: u32) -> Option<Callee> {
         let place = reference.checked_sub(1)?;
-        match place.checked_sub(self.imports.len() as u32) {
+        match place.checked_sub(self.parts.imports.len() as u32) {
             None => Some(Callee::Import(place)),
             Some(function) => {
-                ((function as usize) < self.functions.len()).then_some(Callee::Function(function))
+                ((function as usize) < self.parts.functions.len()).then_some(Callee::Function(function))
             }
         }
     }
@@ -75,24 +75,24 @@ impl Module {
     /// The index of the signature of `callee` in [`Module::signatures`].
     pub fn signature_of(&self, callee: Callee) -> u16 {
         match callee {
-            Callee::Import(import) => self.imports[import as usize].signature,
-            Callee::Function(function) => self.functions[function as usize].signature,
+            Callee::Import(import) => self.parts.imports[import as usize].signature,
+            Callee::Function(function) => self.parts.functions[function as usize].signature,
         }
     }
 
     /// The tables, which an instruction names by index.
     pub fn tables(&self) -> &[Table] {
-        &self.tables
+        &self.parts.tables
     }
 
     /// The segments that `TableInit` and `ElemDrop` name by index.
     pub fn element_segments(&self) -> &[Segment<u32>] {
-        &self.element_segments
+        &self.parts.element_segments
     }
 
     /// The segments that `MemoryInit` and `DataDrop` name by index.
     pub fn data_segments(&self) -> &[Segment<u8>] {
-        &self.data_segments
+        &self.parts.data_segments
     }
 }
 

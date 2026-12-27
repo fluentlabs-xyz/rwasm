@@ -13,7 +13,7 @@ pub enum WideOp {
 }
 
 impl WideOp {
-    pub fn instruction(self, dst: Reg, lhs: Reg, rhs: Reg) -> Instruction {
+    pub fn instruction<R>(self, dst: R, lhs: R, rhs: R) -> Instruction<R> {
         match self {
             Self::MulS => Instruction::I64MulWideS { dst, lhs, rhs },
             Self::MulU => Instruction::I64MulWideU { dst, lhs, rhs },
@@ -41,7 +41,8 @@ pub enum MemoryOffset {
 }
 
 /// An [`Instruction`] by its family: the arithmetic, memory and compare-branch instructions
-/// carry their operation instead of one variant per operation and form.
+/// carry their operation instead of one variant per operation and form, and a register is named by its
+/// number.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Family {
     Const {
@@ -241,15 +242,6 @@ pub enum Family {
     ReturnCallHost {
         import: u32,
         base: Reg,
-    },
-    HelperRoom {
-        calls: u16,
-        slots: u16,
-    },
-    DivSRoom {
-        lhs: Reg,
-        rhs: Reg,
-        slots: u16,
     },
     Fuel {
         cost: u32,

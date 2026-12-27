@@ -7,7 +7,7 @@
 use super::*;
 use crate::v2::{
     instruction::for_each_instruction_family, Access, DataSegment, Family, HostSchedule, Import,
-    Memory, Metering, Reg, Segment, Table,
+    Memory, Metering, Segment, Table,
 };
 use alloc::{boxed::Box, format};
 
@@ -67,7 +67,7 @@ macro_rules! define_forms {
         load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
         store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
     ) => {{
-        use Instruction::*;
+        use crate::v2::Instruction::*;
         let form = |name, operands, code: fn([Reg; 3]) -> Vec<Instruction>| Form {
             name,
             operands,
@@ -159,7 +159,7 @@ macro_rules! define_forms {
 
 /// What a run leaves that later code or the outside can tell apart.
 #[derive(PartialEq)]
-struct End<'m> {
+struct End {
     trap: Option<TrapCode>,
     /// The frame the instruction left, unless it trapped or returned from it.
     frame: Option<Vec<u32>>,
@@ -170,12 +170,12 @@ struct End<'m> {
     fuel: u64,
     counts: Counts,
     host: Vec<Vec<Value>>,
-    tables: Tables<'m>,
+    tables: Tables,
 }
 
 /// A module that runs one instruction on a frame.
 struct Subject {
-    module: Module,
+    module: Arc<Module>,
     instruction: Instruction,
     /// The words the instruction returns to a caller, if it leaves its frame.
     returns: Option<usize>,
@@ -201,16 +201,25 @@ fn host(
 }
 
 impl Subject {
-    fn run(&self, frame: &[u32; FRAME]) -> End<'_> {
+    fn run(&self, frame: &[u32; FRAME]) -> End {
         let mut instance =
-            Instance::with_fuel_limit(&self.module, Vec::new(), host, Some(1 << 40)).unwrap();
-        let params = frame.map(UntypedValue::from_bits);
-        let (result, counts) = instance.execute_counted(&params, &mut []);
-        let trap = result.err().map(|error| match error {
-            Error::Trap(code) => code,
-            error => panic!("{error}"),
-        });
-        let registers = |words: usize| instance.registers[..words].to_vec();
+            Instance::with_fuel_limit(self.module.clone(), Vec::new(), host, Some(1 << 40)).unwrap();
+        // below `execute`, which gives up the registers in the end
+        let mut counts = Counts {
+            executed: self.module.functions().iter().map(|it| vec![0; self.module.code(it).len()]).collect(),
+            entries: vec![0; self.module.functions().len()],
+        };
+        instance.registers.start(FRAME as u16);
+        let window = instance.registers.window(Position::START, FRAME);
+        window.copy_from_slice(frame);
+        let start = Caller {
+            function: 0,
+            pc: 0,
+            frame: Position::START,
+        };
+        // SAFETY: function 0 begins there, and its frame was just made.
+        let trap = unsafe { run(&mut instance, start, &mut counts) }.err();
+        let mut registers = |words: usize| instance.registers.window(Position::START, words).to_vec();
         End {
             trap,
             frame: (trap.is_none() && self.returns.is_none()).then(|| registers(FRAME)),
@@ -230,8 +239,6 @@ fn body(signature: u16, code: Vec<Instruction>) -> Body {
         signature,
         locals: 0,
         registers: FRAME as u16,
-        room: 0,
-        helpers: Helpers::default(),
         code,
     }
 }
@@ -244,8 +251,11 @@ fn import(signature: u16) -> Import {
         signature,
         params_cost: 2,
         schedule: HostSchedule::None,
-        room: 0,
     }
+}
+
+fn checked(parts: Parts) -> Arc<Module> {
+    Arc::new(Module::from_parts(&parts).unwrap())
 }
 
 fn words(count: usize) -> Vec<WasmType> {
@@ -356,7 +366,7 @@ impl Shown {
 fn list(subject: &Subject) -> Vec<(usize, Access)> {
     subject
         .module
-        .accesses(subject.instruction)
+        .accesses(subject.instruction.placed().unwrap())
         .flat_map(|(registers, access)| registers.map(move |register| (register.into(), access)))
         .filter(|&(register, _)| register < FRAME)
         .collect()
@@ -427,7 +437,7 @@ fn every_instruction_reads_and_writes_the_registers_it_lists() {
                 let instruction = code[0];
                 code.extend([NOTHING; 3]);
                 let subject = Subject {
-                    module: Module::from_parts(parts(touches_memory(instruction), code)).unwrap(),
+                    module: checked(parts(touches_memory(instruction), code)),
                     instruction,
                     returns: None,
                 };
@@ -499,8 +509,6 @@ fn callee(signature: u16, types: &Signature, registers: usize) -> Body {
         signature,
         locals: 0,
         registers: registers as u16,
-        room: 0,
-        helpers: Helpers::default(),
         code: params.chain(fill).chain([results]).collect(),
     }
 }
@@ -541,7 +549,7 @@ fn calls() -> Vec<Subject> {
                 parts.imports = vec![import(signature)];
                 parts.element_segments = vec![];
                 subjects.push(Subject {
-                    module: Module::from_parts(parts).unwrap(),
+                    module: checked(parts),
                     instruction,
                     returns: None,
                 });
@@ -562,7 +570,7 @@ fn returns() -> Vec<Subject> {
             parts.signatures.push(Signature::new(words(FRAME), results));
             parts.functions.push(body(1, vec![instruction]));
             Subject {
-                module: Module::from_parts(parts).unwrap(),
+                module: checked(parts),
                 instruction,
                 returns: Some(count.into()),
             }

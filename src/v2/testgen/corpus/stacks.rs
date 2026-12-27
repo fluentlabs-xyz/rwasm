@@ -1,5 +1,5 @@
-//! Where v1's two stacks end: the value stack at each of its last slots, and the depth of nested
-//! calls, for every kind of call and with each bound the first to fall.
+//! Where the stack ends: at each of the last registers of all frames together, and at the depth of
+//! nested calls, for every kind of call and with each bound the first to fall.
 
 use super::{tail, Case};
 use crate::v2::testgen::host::module;
@@ -10,8 +10,8 @@ pub(super) fn locals(count: usize) -> String {
 }
 
 /// Functions that lead to `op`, which reads the locals 0 and 1, `m` and `k`, and leaves an i32, in
-/// a frame at the end of v1's value stack: `$coarse(126, m, k)` called at the slot `s` of its
-/// frame calls through to a function that starts 8128 + `s` + 3 `m` slots up, with nothing on the
+/// a frame near the last register: `$coarse(126, m, k)` called at the register `s` of its
+/// frame calls through to a function that starts 8128 + `s` + 3 `m` registers up, with nothing on the
 /// stack but two params and a local. Its nested calls are 128 + `m`.
 pub fn at_the_end(op: &str) -> String {
     format!(
@@ -36,7 +36,7 @@ pub fn at_the_end(op: &str) -> String {
 /// The `m` of [`at_the_end`] around its end, the first ones on both sides of it.
 pub const NEAR_THE_END: [i32; 12] = [23, 18, 25, 14, 15, 16, 17, 19, 20, 21, 22, 24];
 
-/// `main(m, k)` with `op` as [`at_the_end`] has it: three programs, for every slot.
+/// `main(m, k)` with `op` as [`at_the_end`] has it: three programs, for every register.
 pub(super) fn ends(
     name: &str,
     helpers: &str,
@@ -46,7 +46,7 @@ pub(super) fn ends(
 ) -> Vec<Case> {
     (0..3)
         .map(|shift| Case {
-            name: format!("{name}, {shift} slots further up"),
+            name: format!("{name}, {shift} registers further up"),
             wat: module(&format!(
                 r#"(memory 1) {helpers} {}
                 (func (export "main") (param i32 i32) (result i32) (local {})
@@ -86,11 +86,11 @@ pub(super) fn deep(name: &str, helpers: &str, op: &str, ks: &[i32]) -> Case {
     }
 }
 
-/// `main(n)`: `n` nested calls of a function that takes `slots` slots each and holds a value of
+/// `main(n)`: `n` nested calls of a function that takes `slots` registers each and holds a value of
 /// its caller's across the call.
 fn recursion(slots: usize, inputs: &[i32]) -> Case {
     Case {
-        name: format!("recursion in frames of {slots} slots"),
+        name: format!("recursion in frames of {slots} registers"),
         wat: format!(
             r#"(module
               (func $down (param i32) (result i32) (local {locals})
@@ -106,7 +106,7 @@ fn recursion(slots: usize, inputs: &[i32]) -> Case {
 /// Programs without imports.
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = vec![
-        // the depth ends the first two, the value stack the others
+        // the depth ends the first two, the registers the others
         recursion(7, &[1024, 1023, 3000, 1022]),
         recursion(8, &[1024, 1022, 1023, 1020]),
         recursion(9, &[912, 910, 1024, 911, 909, 908, 900]),
@@ -122,7 +122,7 @@ pub(super) fn cases() -> Vec<Case> {
             inputs: [9, 7, 8, 6].map(|n| vec![n]).into(),
         },
     ];
-    // the frame of the entry function, which nothing tests, up to the 8,192 slots v1 compiles
+    // the frame of the entry function, which nothing tests, near the most that there is room for
     cases.extend(
         [8178, 8179, 8180, 8181, 8182, 8183, 8184].map(|count| Case {
             name: format!("a call from an entry function of {count} locals"),
@@ -157,7 +157,7 @@ pub(super) fn cases() -> Vec<Case> {
     cases
 }
 
-/// Every i64 operator that v1 runs as a call of a helper, where one of the stacks ends in it.
+/// Every i64 operator where one of the limits is near: none of them takes registers or calls.
 pub fn helper_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for op in [
@@ -182,7 +182,6 @@ pub fn helper_cases() -> Vec<Case> {
         );
         cases.push((format!("i64.{op}"), body, ks));
     }
-    // a division that overflows fails between the two calls of its helpers
     let by_param = format!(
         "i64.const {} local.get 1 i64.extend_i32_s i64.div_s i32.wrap_i64",
         i64::MIN
@@ -218,8 +217,7 @@ pub fn helper_cases() -> Vec<Case> {
     cases
 }
 
-/// Functions of more instructions than a compare-branch reaches across: the first one in a
-/// [careful](crate::v2::Care::Careful) module, the others in every one.
+/// Functions of more instructions than a compare-branch reaches across, but for the first.
 pub fn long_cases() -> Vec<Case> {
     let chain = |step: &str, count: usize| step.repeat(count);
     let additions = chain("i64.const 3 i64.add ", 40_000);
@@ -281,14 +279,31 @@ pub fn long_cases() -> Vec<Case> {
 
 /// Programs that import the functions of [`host`](crate::v2::testgen::host).
 pub(super) fn host_cases() -> Vec<Case> {
-    // a length past the most a schedule takes fails behind the test of the stack
-    let mut cases = ends(
+    let mut cases = Vec::new();
+    let functions = r#"(table 1 funcref) (elem (i32.const 0) $host_split)
+      (func $last (result i32) return_call $host_tick)"#;
+    for (name, op) in [
+        ("a host call", "call $host_tick"),
+        (
+            "a host call through a table",
+            "i64.const 3 i32.const 0 call_indirect (param i64) (result i32 i64)
+             i32.wrap_i64 i32.add",
+        ),
+        ("a host call that is the last thing of a function", "call $last"),
+    ] {
+        let mut case = deep(name, functions, op, &[0]);
+        case.wat = module(case.wat.strip_prefix("(module").unwrap().strip_suffix(')').unwrap());
+        cases.push(case);
+        cases.extend(ends(name, functions, op, &[0], module));
+    }
+    // a length past the most a schedule takes fails behind the calls that led there
+    cases.extend(ends(
         "a host call with a linear charge",
         "",
         "i32.const 0 local.get 1 call $host_hash",
         &[32, -1],
         module,
-    );
+    ));
     cases.extend(ends(
         "a host call with a quadratic charge",
         "",

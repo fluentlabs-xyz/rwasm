@@ -149,7 +149,7 @@ pub(super) fn cases() -> Vec<Case> {
     cases
 }
 
-/// A tail call of a function whose operator v1 runs as a call of a helper.
+/// A tail call of a function of an i64 operator.
 pub(super) fn helper_cases() -> Vec<Case> {
     let name = "a tail call of a function that divides";
     let divides = "(func $divides (param i32) (result i32)

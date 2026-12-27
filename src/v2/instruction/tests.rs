@@ -1,5 +1,7 @@
 use super::*;
 
+type Numbered = Instruction<Reg>;
+
 macro_rules! check_families {
     (
         unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
@@ -11,63 +13,63 @@ macro_rules! check_families {
     ) => {
         $(
             assert_eq!(
-                Instruction::$u_var { dst: 1, src: 2 }.family(),
+                Numbered::$u_var { dst: 1, src: 2 }.family(),
                 Family::Unary { op: UnaryOp::$u_op, dst: 1, src: 2 },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$w_var { dst: 1, src: 2 }.family(),
+                Numbered::$w_var { dst: 1, src: 2 }.family(),
                 Family::Unary64 { op: UnaryOp64::$w_op, dst: 1, src: 2 },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$q_var { dst: 1, lhs: 2, rhs: 3 }.family(),
+                Numbered::$q_var { dst: 1, lhs: 2, rhs: 3 }.family(),
                 Family::Binary64 { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Reg(3) },
             );
             assert_eq!(
-                Instruction::$qi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
+                Numbered::$qi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
                 Family::Binary64 { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Imm(-3) },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$l_var { dst: 1, base: 2, offset: 3 }.family(),
+                Numbered::$l_var { dst: 1, base: 2, offset: 3 }.family(),
                 Family::Load { op: LoadOp::$l_var, dst: 1, base: 2, offset: MemoryOffset::Short(3) },
             );
             assert_eq!(
-                Instruction::$ll_var { dst: 1, base: 2 }.family(),
+                Numbered::$ll_var { dst: 1, base: 2 }.family(),
                 Family::Load { op: LoadOp::$l_var, dst: 1, base: 2, offset: MemoryOffset::Long },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$s_var { src: 1, base: 2, offset: 3 }.family(),
+                Numbered::$s_var { src: 1, base: 2, offset: 3 }.family(),
                 Family::Store { op: StoreOp::$s_var, src: 1, base: 2, offset: MemoryOffset::Short(3) },
             );
             assert_eq!(
-                Instruction::$sl_var { src: 1, base: 2 }.family(),
+                Numbered::$sl_var { src: 1, base: 2 }.family(),
                 Family::Store { op: StoreOp::$s_var, src: 1, base: 2, offset: MemoryOffset::Long },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$b_var { dst: 1, lhs: 2, rhs: 3 }.family(),
+                Numbered::$b_var { dst: 1, lhs: 2, rhs: 3 }.family(),
                 Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Reg(3) },
             );
             assert_eq!(
-                Instruction::$bi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
+                Numbered::$bi_var { dst: 1, lhs: 2, rhs: -3 }.family(),
                 Family::Binary { op: BinaryOp::$b_op, dst: 1, lhs: 2, rhs: Rhs::Imm(-3) },
             );
         )*
         $(
             assert_eq!(
-                Instruction::$c_var { lhs: 1, rhs: 2, target: 3 }.family(),
+                Numbered::$c_var { lhs: 1, rhs: 2, target: 3 }.family(),
                 Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Reg(2), target: 3 },
             );
             assert_eq!(
-                Instruction::$ci_var { lhs: 1, rhs: -2, target: 3 }.family(),
+                Numbered::$ci_var { lhs: 1, rhs: -2, target: 3 }.family(),
                 Family::BrCmp { op: CmpOp::$c_op, lhs: 1, rhs: Rhs::Imm(-2), target: 3 },
             );
         )*
@@ -79,15 +81,15 @@ fn every_instruction_names_its_family_and_operation() {
     for_each_instruction_family!(check_families);
     for (instruction, family) in [
         (
-            Instruction::Const { dst: 1, value: 7 },
+            Numbered::Const { dst: 1, value: 7 },
             Family::Const { dst: 1, value: 7 },
         ),
         (
-            Instruction::Move { dst: 1, src: 2 },
+            Numbered::Move { dst: 1, src: 2 },
             Family::Move { dst: 1, src: 2 },
         ),
         (
-            Instruction::Select {
+            Numbered::Select {
                 dst: 1,
                 src: 2,
                 cond: 3,
@@ -99,11 +101,11 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::Move64 { dst: 1, src: 2 },
+            Numbered::Move64 { dst: 1, src: 2 },
             Family::Move64 { dst: 1, src: 2 },
         ),
         (
-            Instruction::Select64 {
+            Numbered::Select64 {
                 dst: 1,
                 src: 2,
                 cond: 3,
@@ -115,19 +117,19 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::Offset { value: 7 },
+            Numbered::Offset { value: 7 },
             Family::Offset { value: 7 },
         ),
         (
-            Instruction::MemorySize { dst: 1 },
+            Numbered::MemorySize { dst: 1 },
             Family::MemorySize { dst: 1 },
         ),
         (
-            Instruction::MemoryGrow { dst: 1, delta: 2 },
+            Numbered::MemoryGrow { dst: 1, delta: 2 },
             Family::MemoryGrow { dst: 1, delta: 2 },
         ),
         (
-            Instruction::MemoryCopy {
+            Numbered::MemoryCopy {
                 dst: 1,
                 src: 2,
                 len: 3,
@@ -139,7 +141,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::MemoryFill {
+            Numbered::MemoryFill {
                 dst: 1,
                 value: 2,
                 len: 3,
@@ -151,7 +153,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::MemoryInit {
+            Numbered::MemoryInit {
                 dst: 1,
                 src: 2,
                 len: 3,
@@ -163,7 +165,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableGet {
+            Numbered::TableGet {
                 dst: 1,
                 index: 2,
                 table: 3,
@@ -175,7 +177,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableSet {
+            Numbered::TableSet {
                 index: 1,
                 value: 2,
                 table: 3,
@@ -187,11 +189,11 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableSize { dst: 1, table: 2 },
+            Numbered::TableSize { dst: 1, table: 2 },
             Family::TableSize { dst: 1, table: 2 },
         ),
         (
-            Instruction::TableGrow {
+            Numbered::TableGrow {
                 dst: 1,
                 value: 2,
                 delta: 3,
@@ -203,7 +205,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableFill {
+            Numbered::TableFill {
                 dst: 1,
                 value: 2,
                 len: 3,
@@ -215,7 +217,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableCopy {
+            Numbered::TableCopy {
                 dst: 1,
                 src: 2,
                 len: 3,
@@ -227,7 +229,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::TableInit {
+            Numbered::TableInit {
                 dst: 1,
                 src: 2,
                 len: 3,
@@ -239,15 +241,15 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::ElemDrop { segment: 1 },
+            Numbered::ElemDrop { segment: 1 },
             Family::ElemDrop { segment: 1 },
         ),
         (
-            Instruction::DataDrop { segment: 1 },
+            Numbered::DataDrop { segment: 1 },
             Family::DataDrop { segment: 1 },
         ),
         (
-            Instruction::Objects {
+            Numbered::Objects {
                 table: 1,
                 source: 2,
             },
@@ -257,19 +259,19 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::GlobalGet { dst: 1, cell: 2 },
+            Numbered::GlobalGet { dst: 1, cell: 2 },
             Family::GlobalGet { dst: 1, cell: 2 },
         ),
         (
-            Instruction::GlobalSet { src: 1, cell: 2 },
+            Numbered::GlobalSet { src: 1, cell: 2 },
             Family::GlobalSet { src: 1, cell: 2 },
         ),
         (
-            Instruction::Call { func: 1, base: 2 },
+            Numbered::Call { func: 1, base: 2 },
             Family::Call { func: 1, base: 2 },
         ),
         (
-            Instruction::CallIndirect {
+            Numbered::CallIndirect {
                 sig: 1,
                 base: 2,
                 index: 3,
@@ -281,7 +283,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::CallTable {
+            Numbered::CallTable {
                 sig: 1,
                 base: 2,
                 index: 3,
@@ -293,15 +295,15 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::CallHost { import: 1, base: 2 },
+            Numbered::CallHost { import: 1, base: 2 },
             Family::CallHost { import: 1, base: 2 },
         ),
         (
-            Instruction::ReturnCall { func: 1, base: 2 },
+            Numbered::ReturnCall { func: 1, base: 2 },
             Family::ReturnCall { func: 1, base: 2 },
         ),
         (
-            Instruction::ReturnCallIndirect {
+            Numbered::ReturnCallIndirect {
                 sig: 1,
                 base: 2,
                 index: 3,
@@ -313,7 +315,7 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::ReturnCallTable {
+            Numbered::ReturnCallTable {
                 sig: 1,
                 base: 2,
                 index: 3,
@@ -325,45 +327,29 @@ fn every_instruction_names_its_family_and_operation() {
             },
         ),
         (
-            Instruction::ReturnCallHost { import: 1, base: 2 },
+            Numbered::ReturnCallHost { import: 1, base: 2 },
             Family::ReturnCallHost { import: 1, base: 2 },
         ),
+        (Numbered::Fuel { cost: 7 }, Family::Fuel { cost: 7 }),
+        (Numbered::Br { target: 4 }, Family::Br { target: 4 }),
         (
-            Instruction::HelperRoom { calls: 1, slots: 2 },
-            Family::HelperRoom { calls: 1, slots: 2 },
-        ),
-        (
-            Instruction::DivSRoom {
-                lhs: 1,
-                rhs: 2,
-                slots: 3,
-            },
-            Family::DivSRoom {
-                lhs: 1,
-                rhs: 2,
-                slots: 3,
-            },
-        ),
-        (Instruction::Fuel { cost: 7 }, Family::Fuel { cost: 7 }),
-        (Instruction::Br { target: 4 }, Family::Br { target: 4 }),
-        (
-            Instruction::BrEqz { cond: 1, target: 4 },
+            Numbered::BrEqz { cond: 1, target: 4 },
             Family::BrEqz { cond: 1, target: 4 },
         ),
         (
-            Instruction::BrNez { cond: 1, target: 4 },
+            Numbered::BrNez { cond: 1, target: 4 },
             Family::BrNez { cond: 1, target: 4 },
         ),
         (
-            Instruction::BrTable { index: 1, len: 3 },
+            Numbered::BrTable { index: 1, len: 3 },
             Family::BrTable { index: 1, len: 3 },
         ),
         (
-            Instruction::Return { base: 1, count: 2 },
+            Numbered::Return { base: 1, count: 2 },
             Family::Return { base: 1, count: 2 },
         ),
         (
-            Instruction::Trap {
+            Numbered::Trap {
                 code: TrapCode::UnreachableCodeReached,
             },
             Family::Trap {
@@ -380,6 +366,6 @@ fn every_instruction_names_its_family_and_operation() {
             lhs: 5,
             rhs: 9,
         };
-        assert_eq!(op.instruction(1, 5, 9).family(), family);
+        assert_eq!(op.instruction::<Reg>(1, 5, 9).family(), family);
     }
 }

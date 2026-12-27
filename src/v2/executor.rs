@@ -1,35 +1,68 @@
 mod host;
+mod registers;
+mod run;
 mod tables;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     v2::{
-        fuel::{bulk_cost, pages_cost, FuelMeter},
-        i64_ops,
-        instruction::for_each_instruction_family,
-        Callee, Care, Error, Function, Helpers, Instruction, Module, MAX_STACK_SLOTS,
+        fuel::{pages_cost, FuelMeter},
+        Error, Module,
     },
-    GlobalMemory, Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
+    GlobalMemory, Pages, StoreTr, TrapCode, UntypedValue,
 };
-use alloc::{vec, vec::Vec};
-use core::hint::unreachable_unchecked;
+use alloc::{sync::Arc, vec, vec::Vec};
 use host::Host;
 pub use host::{HostCaller, HostHandler};
+use registers::{Position, Registers};
+use run::{run, Caller, Observer, Uncounted};
 use tables::Tables;
 
 /// A module's state: its memory, its globals, its tables, its fuel and the host's data `T`, which persist
-/// from run to run, and the buffers its runs reuse.
-pub struct Instance<'m, T = ()> {
-    module: &'m Module,
+/// from run to run, and where a paused run goes on.
+///
+/// It shares its module, so whoever brought the bytes of one can drop them, also while a run waits.
+pub struct Instance<T = ()> {
+    module: Arc<Module>,
     host: Host<T>,
     memory: GlobalMemory,
     globals: Vec<u32>,
-    tables: Tables<'m>,
+    tables: Tables,
     fuel: FuelMeter,
-    /// [`MAX_STACK_SLOTS`] and the largest frame of the module: no frame starts above them.
-    registers: Vec<u32>,
+    registers: Registers,
+    /// At most [`N_MAX_RECURSION_DEPTH`](crate::N_MAX_RECURSION_DEPTH).
     calls: Vec<Caller>,
+    paused: Option<Pause>,
+}
+
+/// What an instance is made with beside its module and its host.
+#[derive(Default)]
+pub struct InstanceConfig<'a> {
+    /// The fuel for everything the instance does, its instantiation included; `None` is no limit. A
+    /// limit of `u64::MAX` never runs out.
+    pub fuel_limit: Option<u64>,
+    /// Whether the instance stays for long after its run. It then leaves the kept buffers of ended
+    /// memories, which only the feature `proved-interpreter` has, to those that come and go.
+    pub is_lasting: bool,
+    /// Where the memory comes from, if a slot of this pool can hold it. Without a pool, or where that
+    /// has no slot for it, the memory is one of its own; no result depends on it.
+    #[cfg(all(feature = "memory-pool", unix))]
+    pub memory_pool: Option<&'a crate::MemoryPool>,
+    #[cfg(not(all(feature = "memory-pool", unix)))]
+    #[doc(hidden)]
+    pub memory_pool: core::marker::PhantomData<&'a ()>,
+}
+
+/// How a run came back to the host without a trap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a paused run has no results yet"]
+pub enum Outcome {
+    /// The entry function returned.
+    Ended,
+    /// A host call failed with [`TrapCode::InterruptionCalled`]. The run waits for
+    /// [`Instance::resume`]; until then the host can read and write the memory and take fuel.
+    Paused,
 }
 
 /// What a counted run executed.
@@ -49,648 +82,38 @@ impl Counts {
     }
 }
 
-/// Where a `Return` continues: the caller, the instruction after the call and the caller's frame.
+/// A host call that has not returned yet. `calls` is as if a function had been entered in its place.
 #[derive(Debug, Clone, Copy)]
-struct Caller {
-    function: u32,
-    pc: u32,
-    frame: u32,
+struct Pause {
+    /// Where its results belong.
+    window: Position,
+    /// How many words they are.
+    results: u16,
 }
 
-/// Why a run ends before its entry function returns.
-enum Stop {
-    Trap(TrapCode),
-    /// See [`Error::NeedsCare`].
-    NeedsCare {
-        calls: usize,
-        slots: usize,
-    },
-}
-
-impl From<TrapCode> for Stop {
-    fn from(code: TrapCode) -> Self {
-        Self::Trap(code)
-    }
-}
-
-impl From<Stop> for Error {
-    fn from(stop: Stop) -> Self {
-        match stop {
-            Stop::Trap(code) => Self::Trap(code),
-            Stop::NeedsCare { calls, slots } => Self::NeedsCare { calls, slots },
-        }
-    }
-}
-
-/// Observes a run; the run loop is compiled once per implementation.
-trait Observer {
-    fn instruction(&mut self, function: usize, pc: usize);
-    fn entry(&mut self, function: usize);
-}
-
-/// The observer of a run that nobody counts.
-struct Uncounted;
-
-impl Observer for Uncounted {
-    #[inline(always)]
-    fn instruction(&mut self, _function: usize, _pc: usize) {}
-
-    #[inline(always)]
-    fn entry(&mut self, _function: usize) {}
-}
-
-impl Observer for Counts {
-    fn instruction(&mut self, function: usize, pc: usize) {
-        self.executed[function][pc] += 1;
-    }
-
-    fn entry(&mut self, function: usize) {
-        self.entries[function] += 1;
-    }
-}
-
-/// The low word of a pair is in its first register: on a little-endian host the pair is one `u64`.
-///
-/// # Safety
-///
-/// `pair` points at two initialized registers.
-#[inline(always)]
-unsafe fn read_pair(pair: *const u32) -> u64 {
-    // SAFETY: the caller vouches for both registers.
-    unsafe { pair.cast::<u64>().read_unaligned() }
-}
-
-/// # Safety
-///
-/// `pair` points at two writable registers.
-#[inline(always)]
-unsafe fn write_pair(pair: *mut u32, value: u64) {
-    // SAFETY: the caller vouches for both registers.
-    unsafe { pair.cast::<u64>().write_unaligned(value) }
-}
-
-macro_rules! binary_result {
-    (traps, $value:expr) => {
-        $value?
-    };
-    ($pure_or_compare:ident, $value:expr) => {
-        $value
-    };
-}
-
-macro_rules! define_run {
-    (
-        unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
-        unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
-        binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
-        compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
-        load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
-        store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
-    ) => {
-        /// Interprets the function `entry` of `module` until it returns or traps; its results are
-        /// then the first registers.
-        ///
-        /// # Safety
-        ///
-        /// `entry` is a function of `module`, whose tables `tables` are; `registers` holds
-        /// [`MAX_STACK_SLOTS`] and its largest frame, `globals` as many cells as it has, and `calls`
-        /// is empty.
-        #[allow(clippy::too_many_arguments)]
-        unsafe fn run<T, O: Observer>(
-            module: &Module,
-            entry: usize,
-            host: &mut Host<T>,
-            registers: &mut [u32],
-            calls: &mut Vec<Caller>,
-            memory: &mut GlobalMemory,
-            globals: &mut [u32],
-            tables: &mut Tables<'_>,
-            fuel: &mut FuelMeter,
-            observer: &mut O,
-        ) -> Result<(), Stop> {
-            let functions = module.functions();
-            let plain = module.care() == Care::Plain;
-            let charges_bulk = module.metering().charges_bulk();
-            let stack = registers.as_mut_ptr();
-            let mut function = entry;
-            let mut frame = 0usize;
-            let mut regs = stack;
-            let mut code = functions[function].code().as_ptr();
-            let mut pc = 0usize;
-            // SAFETY (for every use below): the module check bounds each register operand, pair
-            // and call window by the function's frame, each target, `BrTable`, `Offset` and `Objects`
-            // record by its code, each callee, import and global cell by the module, and ends the
-            // code with one that goes elsewhere, so the fetch never runs past it. A frame
-            // is entered only if it starts at most at `MAX_STACK_SLOTS`, so every frame lies
-            // inside `registers`.
-            macro_rules! get {
-                ($reg:expr) => {
-                    *regs.add($reg as usize)
-                };
-            }
-            macro_rules! get_value {
-                (i32, $reg:expr) => {
-                    get!($reg)
-                };
-                (i64, $reg:expr) => {
-                    read_pair(regs.add($reg as usize))
-                };
-            }
-            macro_rules! set {
-                ($reg:expr, $value:expr) => {{
-                    let value: u32 = $value;
-                    *regs.add($reg as usize) = value;
-                }};
-            }
-            macro_rules! set_value {
-                (i32, $reg:expr, $value:expr) => {
-                    set!($reg, $value as u32)
-                };
-                (i64, $reg:expr, $value:expr) => {{
-                    let value = $value as u64;
-                    write_pair(regs.add($reg as usize), value);
-                }};
-            }
-            macro_rules! get_i128 {
-                ($reg:expr) => {{
-                    let [low, high] = [$reg, $reg + 2].map(|reg| get_value!(i64, reg));
-                    u128::from(high) << 64 | u128::from(low)
-                }};
-            }
-            macro_rules! set_i128 {
-                ($reg:expr, $value:expr) => {{
-                    let value: u128 = $value;
-                    set_value!(i64, $reg, value);
-                    set_value!(i64, $reg + 2, value >> 64);
-                }};
-            }
-            macro_rules! set_binary64 {
-                (compare, $reg:expr, $value:expr) => {
-                    set_value!(i32, $reg, $value)
-                };
-                ($pure_or_traps:ident, $reg:expr, $value:expr) => {
-                    set_value!(i64, $reg, $value)
-                };
-            }
-            macro_rules! untyped {
-                ($reg:expr) => {
-                    UntypedValue::from_bits(get!($reg))
-                };
-            }
-            macro_rules! long_offset {
-                () => {
-                    match *code.add(pc + 1) {
-                        Instruction::Offset { value } => value,
-                        _ => unreachable_unchecked(),
-                    }
-                };
-            }
-            macro_rules! objects {
-                () => {
-                    match *code.add(pc + 1) {
-                        Instruction::Objects { table, source } => {
-                            (usize::from(table), source as usize)
-                        }
-                        _ => unreachable_unchecked(),
-                    }
-                };
-            }
-            macro_rules! load {
-                ($dst:expr, $base:expr, $offset:expr, $memory:ident, $value:ident) => {{
-                    let value =
-                        UntypedValue::load_typed::<$memory>(memory.data(), get!($base), $offset)?;
-                    set_value!($value, $dst, value as $value);
-                }};
-            }
-            macro_rules! store {
-                ($src:expr, $base:expr, $offset:expr, $memory:ident, $value:ident) => {{
-                    let value = get_value!($value, $src) as $memory;
-                    memory
-                        .store_window(get!($base), $offset, size_of::<$memory>())?
-                        .copy_from_slice(&value.to_le_bytes());
-                }};
-            }
-            // Enters `callee` in the frame at `start`, which its params are at the start of; `calls`
-            // has every active function but the callee.
-            macro_rules! enter {
-                ($callee:expr, $start:expr, $depth:expr, $before:block) => {{
-                    let callee = functions.get_unchecked($callee as usize);
-                    let start = $start;
-                    // The registers behind the largest start are why this test is no less a
-                    // matter of memory safety than of v1's outcome.
-                    if start + usize::from(callee.room()) > MAX_STACK_SLOTS {
-                        return Err(no_room(callee, fuel).into());
-                    }
-                    if plain {
-                        needs_care($depth, start, callee.helpers())?;
-                    }
-                    $before
-                    function = $callee as usize;
-                    frame = start;
-                    regs = stack.add(frame);
-                    regs.add(callee.params() as usize)
-                        .write_bytes(0, callee.locals() as usize);
-                    code = callee.code().as_ptr();
-                    pc = 0;
-                    observer.entry(function);
-                }};
-            }
-            macro_rules! enter_nested {
-                ($callee:expr, $base:expr) => {
-                    enter!($callee, frame + $base as usize, calls.len() + 1, {
-                        calls.push(Caller {
-                            function: function as u32,
-                            pc: pc as u32 + 1,
-                            frame: frame as u32,
-                        });
-                    })
-                };
-            }
-            // The callee takes over the frame, so it is as deep as the function it follows.
-            macro_rules! enter_in_place {
-                ($callee:expr, $base:expr) => {
-                    enter!($callee, frame, calls.len(), {
-                        let params = functions.get_unchecked($callee as usize).params();
-                        core::ptr::copy(regs.add($base as usize), regs, params as usize);
-                    })
-                };
-            }
-            // Calls the host with the params and results from `base` on.
-            macro_rules! call_host {
-                ($import:expr, $base:expr) => {{
-                    let import = module.imports().get_unchecked($import as usize);
-                    let signature = module.signatures().get_unchecked(import.signature as usize);
-                    let window = core::slice::from_raw_parts_mut(
-                        regs.add($base as usize),
-                        signature.window_words(),
-                    );
-                    fuel.charge(import.params_cost.into())?;
-                    let start = frame + $base as usize;
-                    if start + usize::from(import.room) > MAX_STACK_SLOTS {
-                        return Err(TrapCode::StackOverflow.into());
-                    }
-                    fuel.charge(import.schedule.cost(window)?.into())?;
-                    host.call(memory, fuel, import.id, signature, window)?;
-                }};
-            }
-            // Hands the params from `base` on to the host, and its results to the caller.
-            macro_rules! call_host_in_place {
-                ($import:expr, $base:expr) => {{
-                    let signature = module.imports().get_unchecked($import as usize).signature;
-                    let params = module.signatures().get_unchecked(signature as usize);
-                    core::ptr::copy(regs.add($base as usize), regs, params.param_words());
-                    call_host!($import, 0);
-                    leave!();
-                }};
-            }
-            // Calls entry `index` of `table`; `pc` is at the last record of the instruction.
-            macro_rules! call_indirect {
-                ($sig:expr, $base:expr, $table:expr, $index:expr) => {{
-                    let callee = tables.callee($table, get!($index))?;
-                    if calls.len() >= N_MAX_RECURSION_DEPTH {
-                        return Err(TrapCode::StackOverflow.into());
-                    }
-                    if module.signature_of(callee) != $sig {
-                        return Err(TrapCode::BadSignature.into());
-                    }
-                    match callee {
-                        Callee::Function(func) => {
-                            enter_nested!(func, $base);
-                            continue;
-                        }
-                        Callee::Import(import) => call_host!(import, $base),
-                    }
-                }};
-            }
-            macro_rules! tail_call_indirect {
-                ($sig:expr, $base:expr, $table:expr, $index:expr) => {{
-                    let callee = tables.callee($table, get!($index))?;
-                    if module.signature_of(callee) != $sig {
-                        return Err(TrapCode::BadSignature.into());
-                    }
-                    match callee {
-                        Callee::Function(func) => enter_in_place!(func, $base),
-                        Callee::Import(import) => call_host_in_place!(import, $base),
-                    }
-                }};
-            }
-            macro_rules! leave {
-                () => {{
-                    let Some(caller) = calls.pop() else {
-                        return Ok(());
-                    };
-                    function = caller.function as usize;
-                    frame = caller.frame as usize;
-                    regs = stack.add(frame);
-                    code = functions.get_unchecked(function).code().as_ptr();
-                    pc = caller.pc as usize;
-                }};
-            }
-            observer.entry(function);
-            loop {
-                observer.instruction(function, pc);
-                match *code.add(pc) {
-                    Instruction::Const { dst, value } => set!(dst, value),
-                    Instruction::Move { dst, src } => set!(dst, get!(src)),
-                    Instruction::Move64 { dst, src } => set_value!(i64, dst, get_value!(i64, src)),
-                    $( Instruction::$u_var { dst, src } => set!(dst, untyped!(src).$u_eval().to_bits()), )*
-                    $(
-                        Instruction::$w_var { dst, src } => {
-                            set_value!($w_dst, dst, i64_ops::$w_eval(get_value!($w_src, src)))
-                        }
-                    )*
-                    $(
-                        Instruction::$b_var { dst, lhs, rhs } => {
-                            set!(dst, binary_result!($b_kind, untyped!(lhs).$b_eval(untyped!(rhs))).to_bits())
-                        }
-                        Instruction::$bi_var { dst, lhs, rhs } => {
-                            let rhs = UntypedValue::from(rhs as i32);
-                            set!(dst, binary_result!($b_kind, untyped!(lhs).$b_eval(rhs)).to_bits())
-                        }
-                        Instruction::$q_var { dst, lhs, rhs } => {
-                            let (lhs, rhs) = (get_value!(i64, lhs), get_value!(i64, rhs));
-                            set_binary64!($b_kind, dst, binary_result!($b_kind, i64_ops::$q_eval(lhs, rhs)))
-                        }
-                        Instruction::$qi_var { dst, lhs, rhs } => {
-                            let (lhs, rhs) = (get_value!(i64, lhs), rhs as i64 as u64);
-                            set_binary64!($b_kind, dst, binary_result!($b_kind, i64_ops::$q_eval(lhs, rhs)))
-                        }
-                    )*
-                    Instruction::Select { dst, src, cond } => {
-                        if get!(cond) == 0 {
-                            set!(dst, get!(src));
-                        }
-                    }
-                    Instruction::Select64 { dst, src, cond } => {
-                        if get!(cond) == 0 {
-                            set_value!(i64, dst, get_value!(i64, src));
-                        }
-                    }
-                    $(
-                        Instruction::$l_var { dst, base, offset } => {
-                            load!(dst, base, u32::from(offset), $l_memory, $l_value)
-                        }
-                        Instruction::$ll_var { dst, base } => {
-                            load!(dst, base, long_offset!(), $l_memory, $l_value);
-                            pc += 1;
-                        }
-                    )*
-                    $(
-                        Instruction::$s_var { src, base, offset } => {
-                            store!(src, base, u32::from(offset), $s_memory, $s_value)
-                        }
-                        Instruction::$sl_var { src, base } => {
-                            store!(src, base, long_offset!(), $s_memory, $s_value);
-                            pc += 1;
-                        }
-                    )*
-                    // only ever read by the instruction before it, which steps over it
-                    Instruction::Offset { .. } | Instruction::Objects { .. } => {
-                        unreachable_unchecked()
-                    }
-                    Instruction::MemorySize { dst } => {
-                        set!(dst, u32::from(memory.current_pages()))
-                    }
-                    Instruction::MemoryGrow { dst, delta } => {
-                        let delta = get!(delta);
-                        // v1 does not charge where its own guard, a signed one, already fails
-                        let size = u32::from(memory.current_pages()).wrapping_add(delta);
-                        if charges_bulk && size as i32 <= module.memory().page_limit as i32 {
-                            fuel.charge(pages_cost(delta).into())?;
-                        }
-                        let old = Pages::new(delta).and_then(|delta| memory.grow(delta));
-                        set!(dst, old.map_or(u32::MAX, u32::from))
-                    }
-                    Instruction::MemoryCopy { dst, src, len } => {
-                        if charges_bulk {
-                            fuel.charge(bulk_cost(get!(len)).into())?;
-                        }
-                        memory.copy_within(get!(src) as usize, get!(dst) as usize, get!(len) as usize)?
-                    }
-                    Instruction::MemoryFill { dst, value, len } => {
-                        if charges_bulk {
-                            fuel.charge(bulk_cost(get!(len)).into())?;
-                        }
-                        memory
-                            .tracked_mut(get!(dst) as usize, get!(len) as usize)?
-                            .fill(get!(value) as u8)
-                    }
-                    Instruction::MemoryInit { dst, src, len } => {
-                        let (_, segment) = objects!();
-                        let (dst, src, len) = (get!(dst), get!(src), get!(len));
-                        let bytes = tables.data(segment, src, len, || {
-                            if charges_bulk {
-                                fuel.charge(bulk_cost(len).into())?;
-                            }
-                            Ok(())
-                        })?;
-                        memory.tracked_mut(dst as usize, len as usize)?.copy_from_slice(bytes);
-                        pc += 1;
-                    }
-                    Instruction::TableGet { dst, index, table } => {
-                        set!(dst, tables.get(table.into(), get!(index))?)
-                    }
-                    Instruction::TableSet { index, value, table } => {
-                        tables.set(table.into(), get!(index), get!(value))?
-                    }
-                    Instruction::TableSize { dst, table } => set!(dst, tables.size(table.into())),
-                    Instruction::TableGrow { dst, value, delta } => {
-                        let (table, _) = objects!();
-                        set!(dst, tables.grow(fuel, table, get!(value), get!(delta))?);
-                        pc += 1;
-                    }
-                    Instruction::TableFill { dst, value, len } => {
-                        let (table, _) = objects!();
-                        tables.fill(fuel, table, [get!(dst), get!(value), get!(len)])?;
-                        pc += 1;
-                    }
-                    Instruction::TableCopy { dst, src, len } => {
-                        let (to, from) = objects!();
-                        tables.copy(fuel, [to, from], [get!(dst), get!(src), get!(len)])?;
-                        pc += 1;
-                    }
-                    Instruction::TableInit { dst, src, len } => {
-                        let (table, segment) = objects!();
-                        tables.init(fuel, table, segment, [get!(dst), get!(src), get!(len)])?;
-                        pc += 1;
-                    }
-                    Instruction::ElemDrop { segment } => tables.drop_elements(segment as usize),
-                    Instruction::DataDrop { segment } => tables.drop_data(segment as usize),
-                    Instruction::I64MulWideS { dst, lhs, rhs } => {
-                        let (lhs, rhs) = (get_value!(i64, lhs) as i64, get_value!(i64, rhs) as i64);
-                        set_i128!(dst, (i128::from(lhs) * i128::from(rhs)) as u128)
-                    }
-                    Instruction::I64MulWideU { dst, lhs, rhs } => {
-                        let (lhs, rhs) = (get_value!(i64, lhs), get_value!(i64, rhs));
-                        set_i128!(dst, u128::from(lhs) * u128::from(rhs))
-                    }
-                    Instruction::I64Add128 { dst, lhs, rhs } => {
-                        set_i128!(dst, get_i128!(lhs).wrapping_add(get_i128!(rhs)))
-                    }
-                    Instruction::I64Sub128 { dst, lhs, rhs } => {
-                        set_i128!(dst, get_i128!(lhs).wrapping_sub(get_i128!(rhs)))
-                    }
-                    Instruction::GlobalGet { dst, cell } => {
-                        set!(dst, *globals.get_unchecked(cell as usize))
-                    }
-                    Instruction::GlobalSet { src, cell } => {
-                        *globals.get_unchecked_mut(cell as usize) = get!(src)
-                    }
-                    Instruction::Br { target } => {
-                        pc = target as usize;
-                        continue;
-                    }
-                    Instruction::BrEqz { cond, target } => {
-                        if get!(cond) == 0 {
-                            pc = target as usize;
-                            continue;
-                        }
-                    }
-                    Instruction::BrNez { cond, target } => {
-                        if get!(cond) != 0 {
-                            pc = target as usize;
-                            continue;
-                        }
-                    }
-                    $(
-                        Instruction::$c_var { lhs, rhs, target } => {
-                            if untyped!(lhs).$c_eval(untyped!(rhs)).to_bits() != 0 {
-                                pc = target as usize;
-                                continue;
-                            }
-                        }
-                        Instruction::$ci_var { lhs, rhs, target } => {
-                            if untyped!(lhs).$c_eval(UntypedValue::from(rhs as i32)).to_bits() != 0 {
-                                pc = target as usize;
-                                continue;
-                            }
-                        }
-                    )*
-                    Instruction::BrTable { index, len } => {
-                        let last = len as usize - 1;
-                        pc += 1 + (get!(index) as usize).min(last);
-                        continue;
-                    }
-                    Instruction::Call { func, base } => {
-                        if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                        enter_nested!(func, base);
-                        continue;
-                    }
-                    Instruction::CallIndirect { sig, base, index } => {
-                        call_indirect!(sig, base, 0, index)
-                    }
-                    Instruction::CallTable { sig, base, index } => {
-                        let (table, _) = objects!();
-                        pc += 1;
-                        call_indirect!(sig, base, table, index)
-                    }
-                    Instruction::ReturnCall { func, base } => {
-                        enter_in_place!(func, base);
-                        continue;
-                    }
-                    Instruction::ReturnCallIndirect { sig, base, index } => {
-                        tail_call_indirect!(sig, base, 0, index);
-                        continue;
-                    }
-                    Instruction::ReturnCallTable { sig, base, index } => {
-                        let (table, _) = objects!();
-                        tail_call_indirect!(sig, base, table, index);
-                        continue;
-                    }
-                    Instruction::ReturnCallHost { import, base } => {
-                        call_host_in_place!(import, base);
-                        continue;
-                    }
-                    Instruction::CallHost { import, base } => {
-                        if calls.len() >= N_MAX_RECURSION_DEPTH {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                        call_host!(import, base);
-                    }
-                    Instruction::HelperRoom { calls: nested, slots } => {
-                        let helper = Helpers { calls: nested, slots };
-                        if !has_room(calls.len(), frame, helper) {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                    }
-                    Instruction::DivSRoom { lhs, rhs, slots } => {
-                        // the operator itself traps between the two calls
-                        let overflows = get_value!(i64, lhs) == i64::MIN as u64
-                            && get_value!(i64, rhs) == u64::MAX;
-                        let helper = Helpers { calls: 2 - u16::from(overflows), slots };
-                        if !has_room(calls.len(), frame, helper) {
-                            return Err(TrapCode::StackOverflow.into());
-                        }
-                    }
-                    Instruction::Fuel { cost } => fuel.charge(cost.into())?,
-                    Instruction::Return { base, count } => {
-                        core::ptr::copy(regs.add(base as usize), regs, count as usize);
-                        leave!();
-                        continue;
-                    }
-                    Instruction::Trap { code } => return Err(code.into()),
-                }
-                pc += 1;
-            }
-        }
-    };
-}
-
-for_each_instruction_family!(define_run);
-
-/// Fails where v1 might not run one of the `helpers` of a function whose frame starts at `frame`,
-/// `calls` calls deep.
-fn needs_care(calls: usize, frame: usize, helpers: Helpers) -> Result<(), Stop> {
-    if has_room(calls, frame, helpers) {
-        return Ok(());
-    }
-    Err(Stop::NeedsCare {
-        calls: calls + usize::from(helpers.calls),
-        slots: frame + usize::from(helpers.slots),
-    })
-}
-
-/// Whether v1 runs `helper` as part of a function whose frame starts at `frame`, `calls` calls
-/// deep.
-fn has_room(calls: usize, frame: usize, helper: Helpers) -> bool {
-    calls + usize::from(helper.calls) <= N_MAX_RECURSION_DEPTH
-        && frame + usize::from(helper.slots) <= MAX_STACK_SLOTS
-}
-
-/// How a call ends whose callee does not fit the value stack: v1 tests that behind the callee's
-/// first charge.
-#[cold]
-fn no_room(callee: &Function, fuel: &mut FuelMeter) -> TrapCode {
-    if let Some(&Instruction::Fuel { cost }) = callee.code().first() {
-        if let Err(code) = fuel.charge(cost.into()) {
-            return code;
-        }
-    }
-    TrapCode::StackOverflow
-}
-
-impl<'m> Instance<'m> {
+impl Instance {
     /// Instantiates `module` without a host and without a fuel limit: a `CallHost` traps with
     /// [`TrapCode::UnknownExternalFunction`].
-    pub fn new(module: &'m Module) -> Self {
+    ///
+    /// # Panics
+    ///
+    /// As [`Instance::with_host`].
+    pub fn new(module: impl Into<Arc<Module>>) -> Self {
         Self::with_host(module, (), |_, _, _, _| {
             Err(TrapCode::UnknownExternalFunction)
         })
     }
 }
 
-impl<'m, T> Instance<'m, T> {
+impl<T> Instance<T> {
     /// Instantiates `module` without a fuel limit: its memory with the data segments in it, its
-    /// globals and tables, and room for every frame a run can reach. `handler` serves its host
-    /// calls and works on `data`.
+    /// globals and its tables. `handler` serves its host calls and works on `data`.
     ///
     /// # Panics
     ///
     /// If the module [traps](Module::instantiation_trap) when it is instantiated.
-    pub fn with_host(module: &'m Module, data: T, handler: HostHandler<T>) -> Self {
-        Self::with_fuel_limit(module, data, handler, None)
+    pub fn with_host(module: impl Into<Arc<Module>>, data: T, handler: HostHandler<T>) -> Self {
+        Self::with_config(module, data, handler, InstanceConfig::default())
             .unwrap_or_else(|error| panic!("{error}, and no charge fails without a fuel limit"))
     }
 
@@ -699,104 +122,139 @@ impl<'m, T> Instance<'m, T> {
     ///
     /// # Errors
     ///
-    /// [`Error::Instantiation`] when the initial memory costs more than the limit, or the module
-    /// [traps](Module::instantiation_trap) then.
+    /// As [`Instance::with_config`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Instance::with_config`].
     pub fn with_fuel_limit(
-        module: &'m Module,
+        module: impl Into<Arc<Module>>,
         data: T,
         handler: HostHandler<T>,
         fuel_limit: Option<u64>,
     ) -> Result<Self, Error> {
+        let config = InstanceConfig {
+            fuel_limit,
+            ..InstanceConfig::default()
+        };
+        Self::with_config(module, data, handler, config)
+    }
+
+    /// Instantiates `module` with what `config` says. `handler` serves its host calls and works on
+    /// `data`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Instantiation`] when the initial memory costs more than the limit, or the module
+    /// [traps](Module::instantiation_trap) then.
+    ///
+    /// # Panics
+    ///
+    /// If the machine has no room for the initial memory.
+    pub fn with_config(
+        module: impl Into<Arc<Module>>,
+        data: T,
+        handler: HostHandler<T>,
+        config: InstanceConfig<'_>,
+    ) -> Result<Self, Error> {
+        let module = module.into();
         let init = module.memory();
-        let mut fuel = FuelMeter::new(fuel_limit);
+        let mut fuel = FuelMeter::new(config.fuel_limit);
         if module.metering().charges_bulk() {
-            fuel.charge(pages_cost(init.initial_pages).into())
+            fuel.charge(pages_cost(init.initial_pages))
                 .map_err(|code| Error::Instantiation { code, consumed: 0 })?;
         }
         if let Some(code) = module.instantiation_trap() {
             let consumed = fuel.consumed();
             return Err(Error::Instantiation { code, consumed });
         }
-        let mut memory = GlobalMemory::new(
-            Pages::new_unchecked(init.initial_pages),
-            Pages::new_unchecked(init.page_limit),
-        );
+        let mut memory = empty_memory(Pages::new_unchecked(init.page_limit), &config);
+        // the module check holds the initial pages to the limit
+        if memory
+            .grow(Pages::new_unchecked(init.initial_pages))
+            .is_none()
+        {
+            panic!("no room for a memory of {} pages", init.initial_pages);
+        }
         for segment in &init.data {
             memory
                 .write(segment.offset as usize, &segment.bytes)
                 .expect("the module check bounds every segment by the initial memory");
         }
-        let frame = module
-            .functions()
-            .iter()
-            .map(|function| function.registers() as usize)
-            .max()
-            .unwrap_or(0);
         Ok(Self {
-            module,
             host: Host { data, handler },
             memory,
             globals: module.globals().to_vec(),
-            tables: Tables::new(module),
+            tables: Tables::new(&module),
             fuel,
-            registers: vec![0; MAX_STACK_SLOTS + frame],
-            calls: Vec::with_capacity(N_MAX_RECURSION_DEPTH),
+            registers: Registers::default(),
+            calls: Vec::new(),
+            paused: None,
+            module,
         })
     }
 
-    /// Runs the module's entry function on `params` and writes its results into `results`, both
-    /// as words: an i64 is two, the low one first.
+    /// Runs the function of `entry`, a place among [`Module::entries`], on `params` and writes its
+    /// results into `results`, both as words: an i64 is two, the low one first. Where the run pauses,
+    /// [`Instance::resume`] writes them.
     ///
     /// The memory, the globals, the tables, the fuel and the host's data are as the last run left
     /// them, a trapped one included; every register of the entry function but the params starts at
-    /// zero. A module without an entry function does nothing.
+    /// zero. An entry without a function does nothing.
     ///
     /// # Errors
     ///
-    /// [`Error::ParamCount`] or [`Error::ResultCount`] when the slices do not match the entry
-    /// function's signature, checked before anything runs; [`Error::Trap`] when execution traps
-    /// or a host call fails, with the handler's code; [`Error::NeedsCare`] when a plain module
-    /// cannot say how it ends.
+    /// [`Error::Paused`] while a run waits to be resumed; [`Error::NoEntry`] for an entry that the
+    /// module was not compiled with; [`Error::ParamCount`] or [`Error::ResultCount`] when the slices do
+    /// not match the entry function's signature. All these before anything runs. [`Error::Trap`] when
+    /// execution traps or a host call fails, with the handler's code.
     pub fn execute(
         &mut self,
+        entry: usize,
         params: &[UntypedValue],
         results: &mut [UntypedValue],
-    ) -> Result<(), Error> {
-        self.execute_observed(params, results, &mut Uncounted)
+    ) -> Result<Outcome, Error> {
+        self.execute_observed(entry, params, results, &mut Uncounted)
     }
 
     /// As [`Instance::execute`], on a slower run loop that counts what it executes; the counts
-    /// are returned whether the run traps or not.
+    /// are returned whether the run traps or not. Those of a run that pauses end there.
     ///
     /// # Errors
     ///
     /// As [`Instance::execute`].
     pub fn execute_counted(
         &mut self,
+        entry: usize,
         params: &[UntypedValue],
         results: &mut [UntypedValue],
-    ) -> (Result<(), Error>, Counts) {
+    ) -> (Result<Outcome, Error>, Counts) {
+        let functions = self.module.functions();
         let mut counts = Counts {
-            executed: self
-                .module
-                .functions()
+            executed: functions
                 .iter()
-                .map(|function| vec![0; function.code().len()])
+                .map(|function| vec![0; self.module.code(function).len()])
                 .collect(),
-            entries: vec![0; self.module.functions().len()],
+            entries: vec![0; functions.len()],
         };
-        let result = self.execute_observed(params, results, &mut counts);
+        let result = self.execute_observed(entry, params, results, &mut counts);
         (result, counts)
     }
 
     fn execute_observed(
         &mut self,
+        entry: usize,
         params: &[UntypedValue],
         results: &mut [UntypedValue],
         observer: &mut impl Observer,
-    ) -> Result<(), Error> {
-        let entry = self.module.entry_function();
-        let (expected, returned) = entry.map_or((0, 0), |entry| (entry.params(), entry.results()));
+    ) -> Result<Outcome, Error> {
+        if self.paused.is_some() {
+            return Err(Error::Paused);
+        }
+        let entries = self.module.entries();
+        let &index = entries.get(entry).ok_or(Error::NoEntry { entry })?;
+        let function = index.map(|index| &self.module.functions()[index as usize]);
+        let (expected, returned) = function.map_or((0, 0), |it| (it.params(), it.results()));
         if params.len() != usize::from(expected) {
             return Err(Error::ParamCount {
                 expected,
@@ -809,35 +267,106 @@ impl<'m, T> Instance<'m, T> {
                 given: results.len(),
             });
         }
-        let (Some(entry), Some(function)) = (self.module.entry(), entry) else {
-            return Ok(());
+        let (Some(index), Some(function)) = (index, function) else {
+            return Ok(Outcome::Ended);
         };
-        // a run that trapped left its callers behind
-        self.calls.clear();
-        self.registers[..function.registers() as usize].fill(0);
-        for (register, param) in self.registers.iter_mut().zip(params) {
+        self.registers.start(function.registers());
+        let window = self.registers.window(Position::START, params.len());
+        for (register, param) in window.iter_mut().zip(params) {
             *register = param.to_bits();
         }
-        // SAFETY: the instance's buffers and tables were made for this module, which has passed the
-        // module check, and never shrink; `calls` was just cleared.
-        unsafe {
-            run(
-                self.module,
-                entry as usize,
-                &mut self.host,
-                &mut self.registers,
-                &mut self.calls,
-                &mut self.memory,
-                &mut self.globals,
-                &mut self.tables,
-                &mut self.fuel,
-                observer,
-            )
-        }?;
-        for (result, &register) in results.iter_mut().zip(&self.registers) {
-            *result = UntypedValue::from_bits(register);
+        observer.entry(index as usize);
+        let start = Caller {
+            function: index,
+            pc: 0,
+            frame: Position::START,
+        };
+        // SAFETY: a function of the module begins there, its frame was just made, and no run that ended
+        // leaves a caller behind.
+        let outcome = unsafe { run(self, start, observer) };
+        self.finish(outcome, results)
+    }
+
+    /// Goes on with a paused run as if its host call had returned `returned`, words as those of
+    /// [`Instance::execute`], and writes the results of the entry function into `results` where it ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotPaused`] where no run waits; [`Error::HostResultCount`] or [`Error::ResultCount`] when
+    /// the slices do not match the signature of the import or of the entry function. The run then still
+    /// waits. [`Error::Trap`] as for [`Instance::execute`].
+    pub fn resume(
+        &mut self,
+        returned: &[UntypedValue],
+        results: &mut [UntypedValue],
+    ) -> Result<Outcome, Error> {
+        let pause = self.paused.ok_or(Error::NotPaused)?;
+        if returned.len() != usize::from(pause.results) {
+            return Err(Error::HostResultCount {
+                expected: pause.results,
+                given: returned.len(),
+            });
         }
-        Ok(())
+        let expected = self.entry_results(&pause);
+        if results.len() != usize::from(expected) {
+            return Err(Error::ResultCount {
+                expected,
+                given: results.len(),
+            });
+        }
+        self.paused = None;
+        let window = self.registers.window(pause.window, returned.len());
+        for (register, word) in window.iter_mut().zip(returned) {
+            *register = word.to_bits();
+        }
+        let outcome = match self.calls.pop() {
+            // the call was the last thing that the entry function did
+            None => Ok(Outcome::Ended),
+            // SAFETY: `run` put it on the list as where a call goes on, with everything below it, and
+            // neither the registers nor the module have changed since.
+            Some(caller) => unsafe { run(self, caller, &mut Uncounted) },
+        };
+        self.finish(outcome, results)
+    }
+
+    /// How many words the entry function of a paused run returns.
+    fn entry_results(&self, pause: &Pause) -> u16 {
+        // a function that a tail call put in the place of another returns as many
+        let first = self.calls.first();
+        first.map_or(pause.results, |entry| {
+            self.module.functions()[entry.function as usize].results()
+        })
+    }
+
+    /// Hands over the results of a run that ended. What it needed beside them is given up, unless it
+    /// paused.
+    fn finish(
+        &mut self,
+        outcome: Result<Outcome, TrapCode>,
+        results: &mut [UntypedValue],
+    ) -> Result<Outcome, Error> {
+        match outcome {
+            Ok(Outcome::Paused) => return Ok(Outcome::Paused),
+            Ok(Outcome::Ended) => {
+                let window = self.registers.window(Position::START, results.len());
+                for (result, &mut register) in results.iter_mut().zip(window) {
+                    *result = UntypedValue::from_bits(register);
+                }
+            }
+            Err(_) => {}
+        }
+        self.registers.clear();
+        self.calls.clear();
+        outcome.map_err(Error::Trap)
+    }
+
+    pub fn module(&self) -> &Arc<Module> {
+        &self.module
+    }
+
+    /// Whether a run waits for [`Instance::resume`].
+    pub fn is_paused(&self) -> bool {
+        self.paused.is_some()
     }
 
     /// The linear memory as the last run left it.
@@ -875,4 +404,65 @@ impl<'m, T> Instance<'m, T> {
     pub fn globals(&self) -> &[u32] {
         &self.globals
     }
+
+    /// What a host function reaches of the instance.
+    fn caller(&mut self) -> HostCaller<'_, T> {
+        HostCaller {
+            memory: &mut self.memory,
+            fuel: &mut self.fuel,
+            data: &mut self.host.data,
+        }
+    }
+}
+
+/// What the host does to an instance between two runs and while one waits.
+impl<T> StoreTr<T> for Instance<T> {
+    fn memory_read(&mut self, offset: usize, buffer: &mut [u8]) -> Result<(), TrapCode> {
+        self.caller().memory_read(offset, buffer)
+    }
+
+    fn memory_read_into_vec(&mut self, offset: usize, length: usize) -> Result<Vec<u8>, TrapCode> {
+        self.caller().memory_read_into_vec(offset, length)
+    }
+
+    fn memory_write(&mut self, offset: usize, buffer: &[u8]) -> Result<(), TrapCode> {
+        self.caller().memory_write(offset, buffer)
+    }
+
+    fn data_mut(&mut self) -> &mut T {
+        &mut self.host.data
+    }
+
+    fn data(&self) -> &T {
+        &self.host.data
+    }
+
+    fn try_consume_fuel(&mut self, delta: u64) -> Result<(), TrapCode> {
+        self.caller().try_consume_fuel(delta)
+    }
+
+    fn remaining_fuel(&self) -> Option<u64> {
+        self.fuel.remaining()
+    }
+
+    fn reset_fuel(&mut self, new_fuel_limit: u64) {
+        self.caller().reset_fuel(new_fuel_limit);
+    }
+}
+
+/// A memory without pages. Whoever grows it from there gets a buffer that an ended memory left, where
+/// such are kept.
+fn empty_memory(limit: Pages, config: &InstanceConfig<'_>) -> GlobalMemory {
+    #[cfg(all(feature = "memory-pool", unix))]
+    if let Some(lease) = config
+        .memory_pool
+        .and_then(|pool| pool.lease_for(limit.into()).ok().flatten())
+    {
+        return GlobalMemory::pooled(lease, limit);
+    }
+    let mut memory = GlobalMemory::new(Pages::new_unchecked(0), limit);
+    if config.is_lasting {
+        memory.set_lasting();
+    }
+    memory
 }

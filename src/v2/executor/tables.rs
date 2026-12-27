@@ -7,8 +7,7 @@ use crate::{
 use alloc::{vec, vec::Vec};
 
 #[cfg_attr(test, derive(Clone, PartialEq))]
-pub(super) struct Tables<'m> {
-    module: &'m Module,
+pub(super) struct Tables {
     tables: Vec<Vec<u32>>,
     dropped_elements: Vec<bool>,
     dropped_data: Vec<bool>,
@@ -30,6 +29,14 @@ fn is_declared<T>(segment: &Segment<T>, start: u32, len: u32) -> bool {
     left.is_some_and(|left| len <= left)
 }
 
+/// Takes the fuel for an instruction on `len` entries.
+fn charge(module: &Module, fuel: &mut FuelMeter, len: u32) -> Result<(), TrapCode> {
+    if module.metering().charges_bulk() {
+        fuel.charge(entries_cost(len))?;
+    }
+    Ok(())
+}
+
 /// The items that a segment still has.
 fn items<T>(segment: &Segment<T>, dropped: bool) -> &[T] {
     if dropped {
@@ -39,11 +46,11 @@ fn items<T>(segment: &Segment<T>, dropped: bool) -> &[T] {
     }
 }
 
-impl<'m> Tables<'m> {
-    pub(super) fn new(module: &'m Module) -> Self {
+/// The module that each of these takes is the one that the tables were made for.
+impl Tables {
+    pub(super) fn new(module: &Module) -> Self {
         let tables = module.tables().iter();
         Self {
-            module,
             tables: tables.map(|table| table.entries.clone()).collect(),
             dropped_elements: vec![false; module.element_segments().len()],
             dropped_data: vec![false; module.data_segments().len()],
@@ -58,11 +65,14 @@ impl<'m> Tables<'m> {
 
     /// The function that an indirect call through entry `index` calls.
     #[inline(always)]
-    pub(super) fn callee(&self, table: usize, index: u32) -> Result<Callee, TrapCode> {
+    pub(super) fn callee(
+        &self,
+        module: &Module,
+        table: usize,
+        index: u32,
+    ) -> Result<Callee, TrapCode> {
         let reference = self.get(table, index)?;
-        self.module
-            .callee(reference)
-            .ok_or(TrapCode::IndirectCallToNull)
+        module.callee(reference).ok_or(TrapCode::IndirectCallToNull)
     }
 
     pub(super) fn set(&mut self, table: usize, index: u32, value: u32) -> Result<(), TrapCode> {
@@ -75,38 +85,33 @@ impl<'m> Tables<'m> {
         self.tables[table].len() as u32
     }
 
-    fn charge(&self, fuel: &mut FuelMeter, len: u32) -> Result<(), TrapCode> {
-        if self.module.metering().charges_bulk() {
-            fuel.charge(entries_cost(len).into())?;
-        }
-        Ok(())
-    }
-
     /// Grows the table and gives its old size, or `u32::MAX` and no charge past its limit.
     pub(super) fn grow(
         &mut self,
+        module: &Module,
         fuel: &mut FuelMeter,
         table: usize,
         value: u32,
         delta: u32,
     ) -> Result<u32, TrapCode> {
         let old = self.size(table);
-        let limit = self.module.tables()[table].limit;
+        let limit = module.tables()[table].limit;
         let Some(size) = old.checked_add(delta).filter(|&size| size <= limit) else {
             return Ok(u32::MAX);
         };
-        self.charge(fuel, delta)?;
+        charge(module, fuel, delta)?;
         self.tables[table].resize(size as usize, value);
         Ok(old)
     }
 
     pub(super) fn fill(
         &mut self,
+        module: &Module,
         fuel: &mut FuelMeter,
         table: usize,
         [dst, value, len]: [u32; 3],
     ) -> Result<(), TrapCode> {
-        self.charge(fuel, len)?;
+        charge(module, fuel, len)?;
         part_mut(&mut self.tables[table], dst, len)
             .ok_or(TrapCode::TableOutOfBounds)?
             .fill(value);
@@ -115,11 +120,12 @@ impl<'m> Tables<'m> {
 
     pub(super) fn copy(
         &mut self,
+        module: &Module,
         fuel: &mut FuelMeter,
         [to, from]: [usize; 2],
         [dst, src, len]: [u32; 3],
     ) -> Result<(), TrapCode> {
-        self.charge(fuel, len)?;
+        charge(module, fuel, len)?;
         let from = part(&self.tables[from], src, len).ok_or(TrapCode::TableOutOfBounds)?;
         let moved = from.to_vec();
         part_mut(&mut self.tables[to], dst, len)
@@ -130,16 +136,17 @@ impl<'m> Tables<'m> {
 
     pub(super) fn init(
         &mut self,
+        module: &Module,
         fuel: &mut FuelMeter,
         table: usize,
         segment: usize,
         [dst, src, len]: [u32; 3],
     ) -> Result<(), TrapCode> {
-        let from = &self.module.element_segments()[segment];
+        let from = &module.element_segments()[segment];
         if !is_declared(from, src, len) {
             return Err(TrapCode::TableOutOfBounds);
         }
-        self.charge(fuel, len)?;
+        charge(module, fuel, len)?;
         let from = part(items(from, self.dropped_elements[segment]), src, len);
         let to = part_mut(&mut self.tables[table], dst, len);
         let (Some(from), Some(to)) = (from, to) else {
@@ -150,14 +157,15 @@ impl<'m> Tables<'m> {
     }
 
     /// The bytes that `memory.init` copies, once `charge` has taken what `len` of them cost.
-    pub(super) fn data(
+    pub(super) fn data<'m>(
         &self,
+        module: &'m Module,
         segment: usize,
         src: u32,
         len: u32,
         charge: impl FnOnce() -> Result<(), TrapCode>,
     ) -> Result<&'m [u8], TrapCode> {
-        let from = &self.module.data_segments()[segment];
+        let from = &module.data_segments()[segment];
         if !is_declared(from, src, len) {
             return Err(TrapCode::MemoryOutOfBounds);
         }

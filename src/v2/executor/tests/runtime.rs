@@ -19,78 +19,35 @@ const RUNTIME: &str = r#"(module
     (if (i32.and (global.get $sum) (i32.const 1)) (then unreachable))
     (i32.add (global.get $sum) (local.get $new))))"#;
 
-fn runtime() -> Pair {
-    Pair::compile(&wat::parse_str(RUNTIME).unwrap(), 1, None, Helping::Plain).unwrap()
+fn runtime() -> Instance<Host> {
+    hosted(&compile_wat(RUNTIME))
 }
 
-/// What one call leaves: its end, the memory, the globals, the fuel consumed and left and the
-/// calls the host saw.
-type Left = (
-    Outcome,
-    Vec<u32>,
-    u64,
-    Option<u64>,
-    Vec<(crate::SysFuncIdx, Vec<Value>)>,
-);
-
-/// Enters one instance of v1 and one of v2 for each call, with its own fuel limit and a new host.
-fn calls(pair: &Pair, calls: &[([i32; 3], u64)]) -> Vec<(Left, Left)> {
-    let mut v1 = pair.instantiate_v1(Some(0)).unwrap();
-    let mut v2 = instantiate_v2(&pair.v2);
-    calls
-        .iter()
-        .map(|(input, limit)| {
-            *v1.data_mut() = Host::default();
-            v1.reset_fuel(*limit);
-            let end = run_v1(&mut v1, input, 1);
-            let expected = (
-                end,
-                mutable_globals_v1(&v1, &pair.wasm),
-                fuel_consumed_v1(&v1),
-                v1.remaining_fuel(),
-                v1.data().calls.clone(),
-            );
-            *v2.data_mut() = Host::default();
-            v2.reset_fuel(*limit);
-            let result = run_v2(&mut v2, input);
-            let found = (
-                (result, v2.memory().to_vec()),
-                v2.globals().to_vec(),
-                v2.fuel_consumed(),
-                v2.fuel_remaining(),
-                v2.data().calls.clone(),
-            );
-            (expected, found)
-        })
-        .collect()
+/// Enters `instance` with a fuel limit of its own and a new host.
+fn enter(instance: &mut Instance<Host>, input: &[i32], limit: u64) -> Result<Vec<i32>, TrapCode> {
+    *instance.data_mut() = Host::default();
+    Instance::reset_fuel(instance, limit);
+    let end = run_v2(instance, input);
+    assert_eq!(instance.data().calls.len(), 1);
+    end
 }
 
 #[test]
 fn a_later_call_keeps_memory_and_globals_and_has_its_own_fuel_and_host() {
-    let pair = runtime();
-    let left = calls(
-        &pair,
-        &[
-            ([1, 10, 0], 100),
-            ([1, 0, 0], 7),
-            ([1, 7, 0], 7),
-            ([2, 8, 0], 7),
-            ([2, 3, 0], 50),
-        ],
-    );
-    for (call, (expected, found)) in left.iter().enumerate() {
-        assert_eq!(found, expected, "call {call}");
-    }
-    let ends: Vec<_> = left
-        .iter()
-        .map(
-            |(_, ((result, memory), globals, consumed, remaining, host))| {
-                assert_eq!(host.len(), 1);
-                let word = u32::from_le_bytes(memory[65532..].try_into().unwrap());
-                (result.clone(), word, globals[0], *consumed, *remaining)
-            },
-        )
-        .collect();
+    let mut instance = runtime();
+    let ends = [
+        ([1, 10, 0], 100),
+        ([1, 0, 0], 7),
+        ([1, 7, 0], 7),
+        ([2, 8, 0], 7),
+        ([2, 3, 0], 50),
+    ]
+    .map(|(input, limit)| {
+        let end = enter(&mut instance, &input, limit);
+        let word = u32::from_le_bytes(instance.memory()[65532..].try_into().unwrap());
+        let (consumed, left) = (instance.fuel_consumed(), instance.fuel_remaining());
+        (end, word, instance.globals()[0], consumed, left)
+    });
     let trap = TrapCode::UnreachableCodeReached;
     assert_eq!(
         ends,
@@ -106,8 +63,8 @@ fn a_later_call_keeps_memory_and_globals_and_has_its_own_fuel_and_host() {
 }
 
 #[test]
-fn a_host_charge_takes_any_amount_up_to_what_is_left_as_on_v1() {
-    let pair = runtime();
+fn a_host_charge_takes_any_amount_up_to_what_is_left() {
+    let mut instance = runtime();
     let amounts = [
         0,
         1,
@@ -136,20 +93,39 @@ fn a_host_charge_takes_any_amount_up_to_what_is_left_as_on_v1() {
     }
     // an even addend keeps the sum odd, so make it even first
     entries.insert(0, ([1, 0, 0], 0));
-    for ((expected, found), (input, limit)) in calls(&pair, &entries).iter().zip(&entries).skip(1) {
-        assert_eq!(found, expected, "{input:?} under {limit}");
+    for (input, limit) in &entries {
+        let end = enter(&mut instance, input, *limit);
         let amount = u64::from(input[1] as u32) | u64::from(input[2] as u32) << 32;
-        let taken = amount <= *limit || *limit == u64::MAX;
-        assert_eq!(found.0 .0.is_ok(), taken, "{input:?} under {limit}");
+        // a limit of the largest number never runs out, which none of these is
+        let taken = amount <= *limit;
+        assert_eq!(end.is_ok(), taken, "{input:?} under {limit}");
         let consumed = if taken { amount } else { 0 };
-        assert_eq!(found.2, consumed, "{input:?} under {limit}");
+        assert_eq!(instance.fuel_consumed(), consumed, "{input:?} under {limit}");
     }
 }
 
-/// Two gibibytes on each VM, one after the other. The memories stay untouched, but for the last
-/// byte of each.
+/// At a limit of the largest number a charge above what is left takes the rest.
 #[test]
-fn growth_ends_at_the_page_limit_as_on_v1() {
+fn a_limit_of_the_largest_number_never_runs_out() {
+    let module = compile_wat(
+        r#"(module (import "host" "burn" (func $burn (param i64)))
+          (func (export "main") (param i32) (result i32)
+            i64.const -10 call $burn i64.const 100 call $burn local.get 0))"#,
+    );
+    let run = |limit| {
+        let mut instance = hosted(&module);
+        Instance::reset_fuel(&mut instance, limit);
+        let end = run_v2(&mut instance, &[5]);
+        (end, instance.fuel_remaining(), instance.fuel_consumed())
+    };
+    assert_eq!(run(u64::MAX), (Ok(vec![5]), Some(0), u64::MAX));
+    let out_of_fuel = Err(TrapCode::OutOfFuel);
+    assert_eq!(run(u64::MAX - 1), (out_of_fuel, Some(8), u64::MAX - 9));
+}
+
+/// Two gibibytes, of which nothing but the last byte of each size is touched.
+#[test]
+fn growth_ends_at_the_page_limit() {
     let limit = crate::N_MAX_ALLOWED_MEMORY_PAGES;
     let wasm = wat::parse_str(
         r#"(module (memory 1)
@@ -160,7 +136,9 @@ fn growth_ends_at_the_page_limit_as_on_v1() {
             (local.get $old)))"#,
     )
     .unwrap();
-    let pair = Pair::compile(&wasm, limit, None, Helping::Plain).unwrap();
+    let linker = ImportLinker::default();
+    let compiled = Module::compile(&wasm, "main", limit, 99, &linker, None, Source::LeftOut);
+    let mut instance = Instance::new(compiled.unwrap().module);
     let deltas = [
         limit as i32,
         1022,
@@ -173,17 +151,7 @@ fn growth_ends_at_the_page_limit_as_on_v1() {
     ];
     let expected = [-1, 1, 1023, 1024, -1, limit as i32, -1, -1];
 
-    let mut v1 = pair.instantiate_v1(None).unwrap();
-    let on_v1 = deltas.map(|delta| {
-        let mut out = [Value::I32(0)];
-        v1.execute("main", &[Value::I32(delta)], &mut out).unwrap();
-        out[0].i32().unwrap()
-    });
-    drop(v1);
-    assert_eq!(on_v1, expected);
-
-    let mut v2 = instantiate_v2(&pair.v2);
-    let on_v2 = deltas.map(|delta| run_v2(&mut v2, &[delta]).unwrap()[0]);
-    assert_eq!(on_v2, expected);
-    assert_eq!(v2.memory().len(), limit as usize * 65_536);
+    let grown = deltas.map(|delta| run_v2(&mut instance, &[delta]).unwrap()[0]);
+    assert_eq!(grown, expected);
+    assert_eq!(instance.memory().len(), limit as usize * 65_536);
 }

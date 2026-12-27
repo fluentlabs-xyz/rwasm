@@ -2,16 +2,32 @@ use crate::{
     intrinsic::Intrinsic,
     v2::{
         testgen::{
-            corpus::{self, ARITH_LOOP, COLLATZ, FIB},
+            corpus::{ARITH_LOOP, COLLATZ, FIB},
             host,
         },
-        Callee, Care, CheckError, Entry, Error, Family, FuelConfig, Helpers, HostSchedule, Import,
-        Instruction::{self, *},
-        Module, Segment, Table,
+        Callee, CheckError, Compiled, Entry, Error, FuelConfig, Function, HostSchedule, Import,
+        Instruction::*,
+        Module, Reg, Segment, Source, Table,
+        WasmType::{self, I32},
+        MAX_TYPES,
     },
-    CompilationError, ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams,
-    SyscallFuelParams, TrapCode, ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
+    ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams, SyscallFuelParams, TrapCode,
+    ValType, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
 };
+
+/// An instruction as the tests write it, with registers by number.
+type Instruction = crate::v2::Instruction<Reg>;
+
+fn main(module: &Module) -> &Function {
+    let index = module.entries()[0].expect("the module has its first entry");
+    &module.functions()[index as usize]
+}
+
+/// The code of a function of `module`, as the tests write it.
+fn code(module: &Module, function: &Function) -> Vec<Instruction> {
+    let code = module.code(function).iter();
+    code.map(|instruction| instruction.numbered()).collect()
+}
 
 fn compile(wat: &str) -> Result<Module, Error> {
     compile_with(&host::import_linker(), wat)
@@ -25,14 +41,15 @@ fn compile_with(import_linker: &ImportLinker, wat: &str) -> Result<Module, Error
         N_DEFAULT_MAX_CODE_LEN,
         import_linker,
         None,
-        Care::Plain,
+        Source::LeftOut,
     )
+    .map(|compiled| compiled.module)
 }
 
 fn assert_listing(wat: &str, registers: u16, expected: &[Instruction]) {
     let module = compile(wat).unwrap();
-    let function = module.entry_function().unwrap();
-    assert_eq!(function.code(), expected);
+    let function = main(&module);
+    assert_eq!(code(&module, function), expected);
     assert_eq!(function.registers(), registers);
 }
 
@@ -435,7 +452,10 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
         ],
     );
     let module = compile(wat).unwrap();
-    assert_eq!((module.entry(), module.functions().len()), (Some(1), 2));
+    assert_eq!(
+        (module.entries(), module.functions().len()),
+        (&[Some(1)][..], 2)
+    );
     assert_eq!(
         module.imports(),
         [
@@ -444,14 +464,12 @@ fn a_host_call_has_the_window_of_a_call_and_own_functions_keep_their_indices() {
                 signature: 0,
                 params_cost: 0,
                 schedule: HostSchedule::None,
-                room: 3,
             },
             Import {
                 id: 0x0708,
                 signature: 1,
                 params_cost: 0,
                 schedule: HostSchedule::None,
-                room: 5,
             },
         ]
     );
@@ -610,7 +628,7 @@ fn rejects_an_import_the_linker_does_not_serve() {
     }
     assert!(matches!(
         compile(r#""env" "reference" (func (param externref))"#),
-        Err(Error::V1(_))
+        Err(Error::Check(CheckError::ImportReference { .. }))
     ));
     assert!(matches!(
         compile(r#""env" "intrinsic" (func)"#),
@@ -618,7 +636,7 @@ fn rejects_an_import_the_linker_does_not_serve() {
     ));
 }
 
-/// v1 refuses a memory that starts above its limit, and takes a segment that does not fit: the
+/// A memory that starts above its limit is refused, and a segment that does not fit is taken: the
 /// module then traps when it is instantiated, with the first segment that does not fit, an element
 /// segment before any data segment.
 #[test]
@@ -628,7 +646,7 @@ fn a_segment_that_does_not_fit_traps_at_the_instantiation() {
     assert!(compile("(memory 1024)").is_ok());
     assert!(matches!(
         compile("(memory 1025)"),
-        Err(Error::V1(CompilationError::MaxReadonlyDataReached))
+        Err(Error::Check(CheckError::MemoryAboveLimit { .. }))
     ));
     let (memory, table) = (TrapCode::MemoryOutOfBounds, TrapCode::TableOutOfBounds);
     let data = r#"(memory 1) (data (i32.const 65535) "ab")"#;
@@ -841,12 +859,17 @@ fn an_import_as_the_entry_is_called_in_place_of_a_function_around_it() {
             (func) (export "main" (func $split)))"#,
     )
     .unwrap();
-    assert_eq!((module.entry(), module.functions().len()), (Some(1), 2));
+    assert_eq!(
+        (module.entries(), module.functions().len()),
+        (&[Some(1)][..], 2)
+    );
     let around = &module.functions()[1];
-    assert_eq!(around.code(), [ReturnCallHost { import: 0, base: 0 }]);
+    assert_eq!(
+        code(&module, around),
+        [ReturnCallHost { import: 0, base: 0 }]
+    );
     assert_eq!((around.params(), around.results()), (2, 3));
     assert_eq!(around.registers(), 3);
-    assert_eq!(around.room(), module.imports()[0].room);
 }
 
 #[test]
@@ -860,20 +883,21 @@ fn a_module_has_the_entries_it_exports_of_those_asked_for() {
             N_DEFAULT_MAX_CODE_LEN,
             &ImportLinker::default(),
             None,
-            Care::Plain,
+            Source::LeftOut,
         )
-        .unwrap();
-        (module.entries().to_vec(), module.entry())
+        .unwrap()
+        .module;
+        module.entries().to_vec()
     };
     let (main, deploy) = (
         r#"(export "main" (func $g))"#,
         r#"(export "deploy" (func $f))"#,
     );
-    assert_eq!(entries(""), (vec![None, None], None));
-    assert_eq!(entries(main), (vec![Some(1), None], Some(1)));
-    assert_eq!(entries(deploy), (vec![None, Some(0)], Some(0)));
+    assert_eq!(entries(""), [None, None]);
+    assert_eq!(entries(main), [Some(1), None]);
+    assert_eq!(entries(deploy), [None, Some(0)]);
     let both = format!("{main} {deploy}");
-    assert_eq!(entries(&both), (vec![Some(1), Some(0)], Some(1)));
+    assert_eq!(entries(&both), [Some(1), Some(0)]);
 }
 
 #[test]
@@ -887,8 +911,9 @@ fn a_module_can_have_no_function_at_all() {
             N_DEFAULT_MAX_CODE_LEN,
             &ImportLinker::default(),
             None,
-            Care::Plain,
+            Source::LeftOut,
         )
+        .map(|compiled| compiled.module)
     };
     let module = compile(Entry::AnyOf(&["main", "deploy"])).unwrap();
     assert_eq!(module.functions(), []);
@@ -907,9 +932,8 @@ fn indices_have_32_bits() {
         "(func)".repeat(1 << 16)
     ))
     .unwrap();
-    let main = module.entry_function().unwrap();
     assert_eq!(
-        main.code()[0],
+        code(&module, main(&module))[0],
         Call {
             func: 1 << 16,
             base: 0
@@ -923,7 +947,7 @@ fn indices_have_32_bits() {
     ))
     .unwrap();
     assert_eq!(
-        module.entry_function().unwrap().code()[0],
+        code(&module, main(&module))[0],
         GlobalGet {
             dst: 0,
             cell: 1 << 16
@@ -939,7 +963,7 @@ fn indices_have_32_bits() {
     )
     .unwrap();
     assert_eq!(
-        module.entry_function().unwrap().code()[0],
+        code(&module, main(&module))[0],
         CallHost {
             import: 1 << 16,
             base: 0
@@ -978,20 +1002,32 @@ fn bounds_the_instructions_of_all_functions_together() {
             code_limit,
             &ImportLinker::default(),
             None,
-            Care::Plain,
+            Source::LeftOut,
         )
+        .map(|compiled| compiled.module)
     };
     let module = compile(N_DEFAULT_MAX_CODE_LEN).unwrap();
-    let needed: usize = module.functions().iter().map(|f| f.code().len()).sum();
-    // the limit holds v1's code too, which is longer here
-    assert!(matches!(
-        compile(needed as u32),
-        Err(Error::V1(CompilationError::CodeSizeExceeded { .. }))
-    ));
+    let functions = module.functions().iter();
+    let needed: usize = functions.map(|f| module.code(f).len()).sum();
+    assert_eq!(compile(needed as u32).unwrap(), module);
     assert!(matches!(
         compile(needed as u32 - 1),
         Err(Error::ModuleTooLarge)
     ));
+}
+
+/// The function around an imported entry counts too.
+#[test]
+fn bounds_the_functions_around_imports_as_well() {
+    let wasm = wat::parse_str(
+        r#"(module (import "host" "tick" (func $tick (result i32))) (func)
+            (export "main" (func $tick)))"#,
+    )
+    .unwrap();
+    let linker = host::import_linker();
+    let compile = |limit| Module::compile(&wasm, "main", 1, limit, &linker, None, Source::LeftOut);
+    assert!(compile(2).is_ok());
+    assert!(matches!(compile(1), Err(Error::ModuleTooLarge)));
 }
 
 #[test]
@@ -1010,138 +1046,26 @@ fn stops_at_the_limit_where_branches_carry_many_values() {
     assert!(matches!(compile(&wat), Err(Error::ModuleTooLarge)));
 }
 
-/// How `module` is compiled with `care` under `limit` instructions.
-fn compile_careful(wat: &str, care: Care, limit: u32) -> Result<Module, Error> {
-    Module::compile(
-        &wat::parse_str(wat).unwrap(),
-        "main",
-        N_DEFAULT_MAX_MEMORY_PAGES,
-        limit,
-        &host::import_linker(),
-        None,
-        care,
-    )
-}
-
-fn is_room(instruction: &Instruction) -> bool {
-    matches!(instruction, HelperRoom { .. } | DivSRoom { .. })
-}
-
-/// The careful code is the plain one with a test before each operator that v1 runs as a helper.
-#[test]
-fn a_careful_module_adds_a_test_per_helper_and_nothing_else() {
-    let wat = r#"(module (func (export "main") (param i64 i64) (result i64)
-        local.get 0 local.get 1 i64.add i64.const 3 i64.mul
-        local.get 1 i64.div_s local.get 0 i64.xor local.get 1 i64.rem_u i64.const 5 i64.div_s))"#;
-    let limit = N_DEFAULT_MAX_CODE_LEN;
-    let plain = compile_careful(wat, Care::Plain, limit).unwrap();
-    let careful = compile_careful(wat, Care::Careful, limit).unwrap();
-    assert_eq!((plain.care(), careful.care()), (Care::Plain, Care::Careful));
-    let [plain, careful] = [&plain, &careful].map(|module| module.entry_function().unwrap());
-    assert!(!plain.code().iter().any(is_room));
-    let (rooms, code): (Vec<_>, Vec<_>) = careful.code().iter().copied().partition(is_room);
-    assert_eq!(code, plain.code());
-    // params of four slots, both operands and what the helper reserves
-    assert_eq!(
-        rooms,
-        [
-            HelperRoom {
-                calls: 1,
-                slots: 4 + 4 + 4
-            },
-            HelperRoom {
-                calls: 1,
-                slots: 4 + 4 + 5
-            },
-            DivSRoom {
-                lhs: 4,
-                rhs: 2,
-                slots: 4 + 4 + 13
-            },
-            HelperRoom {
-                calls: 2,
-                slots: 4 + 4 + 8
-            },
-            HelperRoom {
-                calls: 2,
-                slots: 4 + 4 + 13
-            },
-        ]
-    );
-    assert_eq!(careful.helpers(), plain.helpers());
-    assert_eq!(
-        careful.helpers(),
-        Helpers {
-            calls: 2,
-            slots: 21
-        }
-    );
-}
-
-/// The code limit admits a careful module exactly where it admits the plain one, also where only
-/// the careful one is too long for compare-branches.
-#[test]
-fn the_code_limit_does_not_count_what_a_careful_module_adds() {
-    let mut wats: Vec<String> = corpus::long_cases()
-        .into_iter()
-        .map(|case| case.wat)
-        .collect();
-    wats.push(format!(
-        r#"(module (func (export "main") (result i64) i64.const {} i64.const -1 i64.div_s))"#,
-        i64::MIN
-    ));
-    for wat in &wats {
-        let compile = |care, limit| compile_careful(wat, care, limit);
-        let refused = |care, limit| matches!(compile(care, limit), Err(Error::ModuleTooLarge));
-        let (mut low, mut high) = (0, N_DEFAULT_MAX_CODE_LEN);
-        while high - low > 1 {
-            let limit = (low + high) / 2;
-            if refused(Care::Plain, limit) {
-                low = limit;
-            } else {
-                high = limit;
-            }
-        }
-        assert!(refused(Care::Careful, low), "{low}");
-        assert!(!refused(Care::Careful, high), "{high}");
-    }
-    let split = |care, wat| {
-        let module = compile_careful(wat, care, N_DEFAULT_MAX_CODE_LEN).unwrap();
-        module.functions().iter().any(|function| {
-            let mut code = function.code().iter();
-            function.code().len() > 1 << 16
-                && !code.any(|instruction| matches!(instruction.family(), Family::BrCmp { .. }))
-        })
-    };
-    // 40,000 additions, and 70,000 steps
-    assert!(!split(Care::Plain, &wats[0]) && split(Care::Careful, &wats[0]));
-    assert!(split(Care::Plain, &wats[1]));
-}
-
 /// The longest function whose comparisons are joined to their branches has a target of 65,535.
 #[test]
 fn a_comparison_is_joined_to_its_branch_as_far_as_its_target_reaches() {
-    let code = |steps| {
+    let main_code = |steps| {
         let steps = "local.get 0 i32.const 3 i32.add local.set 0 ".repeat(steps);
         let wat = format!(
             r#"(module (func (export "main") (param i32) (result i32)
               block local.get 0 i32.const 100 i32.gt_s br_if 0 {steps} end local.get 0))"#
         );
-        compile(&wat)
-            .unwrap()
-            .entry_function()
-            .unwrap()
-            .code()
-            .to_vec()
+        let module = compile(&wat).unwrap();
+        code(&module, main(&module))
     };
-    let near = code(65_534);
+    let near = main_code(65_534);
     let mut joined = BrGtSImm {
         lhs: 0,
         rhs: 100,
         target: 65_535,
     };
     assert_eq!((near.len(), near[0]), (65_536, joined));
-    let far = code(65_535);
+    let far = main_code(65_535);
     let compares = I32GtSImm {
         dst: 1,
         lhs: 0,
@@ -1159,19 +1083,140 @@ fn a_comparison_is_joined_to_its_branch_as_far_as_its_target_reaches() {
     );
 }
 
+/// No function has more registers than all open frames have together: 8,192 and thirteen.
 #[test]
 fn rejects_a_function_past_the_register_bound() {
-    // 50,000 locals, the validator's limit, plus an operand stack 15,536 high
-    let pushes = "local.get 0 ".repeat(15_536);
-    let drops = "drop ".repeat(15_536);
-    let result = compile(&format!(
-        r#"(module (func (export "main") (local i32) (local {}) {pushes} {drops}))"#,
-        "i32 ".repeat(49_999)
-    ));
+    let locals = |count: usize| {
+        let locals = " i32".repeat(count);
+        compile(&format!(
+            r#"(module (func) (func (export "main") (local{locals})))"#
+        ))
+    };
+    let registers = |module: &Module| main(module).registers();
+    assert_eq!(registers(&locals(8205).unwrap()), 8205);
+    let refused = |result: Result<Module, Error>, function, registers| match result {
+        Err(Error::TooManyRegisters {
+            function: found,
+            registers: needed,
+        }) => assert_eq!((found, needed), (function, registers)),
+        other => panic!("{other:?}"),
+    };
+    refused(locals(8206), 1, 8206);
+    // 50,000 is the most that the validator takes
+    refused(locals(50_000), 1, 8206);
+    let operands = |height: usize| {
+        let (pushes, drops) = ("local.get 0 ".repeat(height), "drop ".repeat(height));
+        compile(&format!(
+            r#"(module (func (export "main") (param i64) {pushes} {drops}))"#
+        ))
+    };
+    // the param and each value are two registers
+    assert_eq!(registers(&operands(4101).unwrap()), 8204);
+    refused(operands(4102), 0, 8206);
+}
+
+/// Names of the entries that a chain asks for: the types of each go by its kind.
+#[test]
+fn an_entry_has_a_type_of_its_kind() {
+    let compile = |wat: &str, entry: Entry| {
+        let wasm = wat::parse_str(wat).unwrap();
+        let linker = host::import_linker();
+        Module::compile(&wasm, entry, 1, 100, &linker, None, Source::LeftOut)
+    };
+    let takes = |ty: &str, entry: Entry| {
+        let wat = format!(r#"(module (table 1 funcref) (func (export "main") {ty} unreachable))"#);
+        match compile(&wat, entry) {
+            Ok(_) => true,
+            Err(Error::EntryType(name)) if name == "main" => false,
+            Err(other) => panic!("{other}"),
+        }
+    };
+    const NOTHING: &[(&[WasmType], &[WasmType])] = &[(&[], &[]), (&[], &[I32])];
+    let typed = &[
+        ("main", &[(&[I32, I32][..], &[I32][..])][..]),
+        ("deploy", NOTHING),
+    ];
+    for (ty, named, contract, runtime) in [
+        ("", true, true, false),
+        ("(param i32 i32) (result i32)", true, false, true),
+        ("(param i32 i64) (result i32)", true, false, false),
+        ("(param i32 i32)", true, false, false),
+        ("(result i32)", true, false, false),
+        ("(param i64 f32) (result f64 i32)", true, false, false),
+        ("(param funcref)", false, false, false),
+        ("(result externref)", false, false, false),
+    ] {
+        assert_eq!(takes(ty, Entry::Named("main")), named, "{ty}");
+        assert_eq!(
+            takes(ty, Entry::AnyOf(&["main", "deploy"])),
+            contract,
+            "{ty}"
+        );
+        assert_eq!(takes(ty, Entry::Typed(typed)), runtime, "{ty}");
+    }
+    let deploy = |ty: &str| {
+        let wat = format!(r#"(module (func (export "deploy") {ty} unreachable))"#);
+        compile(&wat, Entry::Typed(typed))
+    };
+    for ty in ["", "(result i32)"] {
+        assert_eq!(deploy(ty).unwrap().module.entries(), [None, Some(0)]);
+    }
+    let error = deploy("(param i32)").unwrap_err();
     assert!(
-        matches!(result, Err(Error::TooManyRegisters { registers: 65536 })),
-        "{result:?}"
+        matches!(&error, Error::EntryType(name) if name == "deploy"),
+        "{error}"
     );
+    // an import as an entry is held to the same
+    let import = r#"(module (import "host" "split" (func $split (param i64) (result i32 i64)))
+        (export "main" (func $split)))"#;
+    assert!(matches!(
+        compile(import, Entry::Typed(typed)),
+        Err(Error::EntryType(_))
+    ));
+}
+
+/// Equal types count each, as they stand in the Wasm.
+#[test]
+fn rejects_a_module_past_the_bound_on_types() {
+    let types = |count: u32| {
+        // with that of `main`
+        let types = "(type (func))".repeat(count as usize - 1);
+        compile(&format!(
+            r#"(module {types} (type $main (func (param i32))) (func (export "main") (type $main)))"#
+        ))
+    };
+    assert_eq!(types(MAX_TYPES).unwrap().signatures().len(), 2);
+    let error = types(MAX_TYPES + 1).unwrap_err();
+    assert!(
+        matches!(error, Error::TooManyTypes { types: 4097 }),
+        "{error}"
+    );
+}
+
+/// The last section of the name counts, also an empty one; a section behind the code is one too.
+#[test]
+fn the_constructor_params_are_those_of_the_last_input_section() {
+    let compile = |before: &str, behind: &str| -> Compiled {
+        let wat = format!(r#"(module {before} (func (export "main")) {behind})"#);
+        let wasm = wat::parse_str(wat).unwrap();
+        let linker = ImportLinker::default();
+        Module::compile(&wasm, "main", 1, 9, &linker, None, Source::LeftOut).unwrap()
+    };
+    let section = |name: &str, bytes: &str| format!(r#"(@custom "{name}" (after last) "{bytes}")"#);
+    let first = r#"(@custom "input" (before first) "first")"#;
+    let none = compile("", "");
+    assert!(none.constructor_params.is_empty());
+    let other = section("inputs", "x");
+    for (before, behind, params) in [
+        ("", other.clone(), ""),
+        (first, String::new(), "first"),
+        (first, section("input", "last") + &other, "last"),
+        (first, section("input", ""), ""),
+    ] {
+        let compiled = compile(before, &behind);
+        assert_eq!(compiled.constructor_params, params.as_bytes());
+        assert_eq!(compiled.module, none.module);
+    }
 }
 
 const EVERY_CHARGE: FuelConfig = FuelConfig {
@@ -1192,13 +1237,14 @@ fn compile_metered(
         N_DEFAULT_MAX_CODE_LEN,
         import_linker,
         Some(fuel),
-        Care::Plain,
+        Source::LeftOut,
     )
+    .map(|compiled| compiled.module)
 }
 
 fn assert_metered_listing(wat: &str, expected: &[Instruction]) {
     let module = compile_metered(&host::import_linker(), wat, EVERY_CHARGE).unwrap();
-    assert_eq!(module.entry_function().unwrap().code(), expected);
+    assert_eq!(code(&module, main(&module)), expected);
 }
 
 #[test]
@@ -1297,13 +1343,13 @@ fn what_v1_charges_nothing_for_is_not_charged() {
     let operators_only = FuelConfig::default();
     let wat = r#"(module (func (export "main") (param i64) (local i64 i32)
         block nop end block return end))"#;
-    let code = |fuel| {
+    let charged = |fuel| {
         let module = compile_metered(&ImportLinker::default(), wat, fuel).unwrap();
-        module.entry_function().unwrap().code().to_vec()
+        code(&module, main(&module))
     };
     let end = Return { base: 5, count: 0 };
-    assert_eq!(code(EVERY_CHARGE), [Fuel { cost: 1 + 2 + 2 }, end]);
-    assert_eq!(code(operators_only), [Fuel { cost: 1 }, end]);
+    assert_eq!(charged(EVERY_CHARGE), [Fuel { cost: 1 + 2 + 2 }, end]);
+    assert_eq!(charged(operators_only), [Fuel { cost: 1 }, end]);
 }
 
 #[test]
@@ -1330,11 +1376,8 @@ fn an_access_no_memory_can_hold_is_a_trap_that_ends_its_path() {
         ("1", "i32.load8_u offset=0xffffffff"),
         ("1 60000", "i32.load offset=0xe0000000"),
     ] {
-        let code = compile(&module(memory, access)).unwrap();
-        assert!(
-            !code.entry_function().unwrap().code().contains(&trap),
-            "{access}"
-        );
+        let module = compile(&module(memory, access)).unwrap();
+        assert!(!code(&module, main(&module)).contains(&trap), "{access}");
     }
 }
 
@@ -1366,17 +1409,16 @@ fn an_import_carries_the_charges_of_its_calls() {
     let import = |schedule: &SyscallFuelParams, fuel| {
         let module = compile_metered(&linker(schedule.clone()), IMPORTS_F, fuel).unwrap();
         let import = module.imports()[0];
-        (import.params_cost, import.schedule, import.room)
+        (import.params_cost, import.schedule)
     };
-    // the param's place counts words: an i64 before it takes two; v1 computes a schedule on its
-    // value stack, above the four param words
+    // the param's place counts words: an i64 before it takes two
     let linear_on = |param| HostSchedule::Linear {
         param,
         word_cost: 500,
         base: 400,
     };
-    assert_eq!(import(&linear(1), EVERY_CHARGE), (4, linear_on(3), 6));
-    assert_eq!(import(&linear(3), EVERY_CHARGE), (4, linear_on(0), 6));
+    assert_eq!(import(&linear(1), EVERY_CHARGE), (4, linear_on(3)));
+    assert_eq!(import(&linear(3), EVERY_CHARGE), (4, linear_on(0)));
     assert_eq!(
         import(&quadratic, EVERY_CHARGE),
         (
@@ -1387,65 +1429,15 @@ fn an_import_carries_the_charges_of_its_calls() {
                 divisor: 512,
                 rate: 20
             },
-            8
         )
     );
     assert_eq!(
         import(&SyscallFuelParams::Const(9), EVERY_CHARGE),
-        (4, HostSchedule::Const(9), 4)
+        (4, HostSchedule::Const(9))
     );
     assert_eq!(
         import(&linear(1), FuelConfig::default()),
-        (0, HostSchedule::None, 4)
-    );
-}
-
-#[test]
-fn a_function_carries_what_it_takes_of_v1s_stacks() {
-    let of = |body: &str| {
-        let wat = format!(r#"(module (func (export "main") (param i64 i32) (local i64) {body}))"#);
-        let module = compile(&wat).unwrap();
-        let function = module.entry_function().unwrap();
-        let Helpers { calls, slots } = function.helpers();
-        (function.room(), calls, slots)
-    };
-    // five words of params and locals, and the most values on the stack at once
-    assert_eq!(of("local.get 2 local.get 1 drop drop"), (8, 0, 0));
-    // operators v1 has instructions for
-    assert_eq!(
-        of("local.get 0 local.get 0 i64.and i64.eqz drop"),
-        (9, 0, 0)
-    );
-    // a helper stands above both operands: one call and 5 slots of its own for a product
-    assert_eq!(of("local.get 0 local.get 0 i64.mul drop"), (9, 1, 14));
-    // a division calls another; the most slots of any helper count, here above a third value
-    let body = "local.get 0 local.get 0 i64.div_s drop
-        local.get 1 local.get 0 local.get 0 i64.rem_s drop drop
-        local.get 0 local.get 0 i64.eq drop";
-    assert_eq!(of(body), (10, 2, 23));
-    // code that is never reached calls none
-    assert_eq!(of("return local.get 0 local.get 0 i64.mul drop").1, 0);
-}
-
-#[test]
-fn rejects_what_v1s_compiler_does_not_take() {
-    let locals = |count: usize| {
-        let locals = " i32".repeat(count);
-        compile(&format!(
-            r#"(module (func (export "main") (local{locals})))"#
-        ))
-    };
-    assert_eq!(locals(8192).unwrap().entry_function().unwrap().room(), 8192);
-    let error = locals(8193).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::V1(CompilationError::StackHeightExceeded {
-                height: 8193,
-                limit: 8192
-            })
-        ),
-        "{error}"
+        (0, HostSchedule::None)
     );
 }
 

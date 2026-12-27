@@ -6,7 +6,7 @@ use crate::v2::Entry;
 /// Under every limit around the charge for the initial memory: first the fuel runs out, then the
 /// segment traps, and the trap has consumed that charge and no more.
 #[test]
-fn a_segment_that_does_not_fit_ends_the_instantiation_as_on_v1() {
+fn a_segment_that_does_not_fit_ends_the_instantiation() {
     let every_charge = FuelConfig {
         bulk_operations: true,
         params_and_locals: true,
@@ -15,22 +15,18 @@ fn a_segment_that_does_not_fit_ends_the_instantiation_as_on_v1() {
     for case in corpus::that_do_not_instantiate() {
         let wasm = wat::parse_str(&case.wat).unwrap();
         for fuel in [None, Some(FuelConfig::default()), Some(every_charge)] {
-            let pair =
-                Pair::compile(&wasm, N_DEFAULT_MAX_MEMORY_PAGES, fuel, Helping::Plain).unwrap();
+            let module = compile_with(&wasm, fuel);
             let instantiate = |limit| {
                 let handler: HostHandler<Host> =
                     |caller, id, params, results| host::handler(caller, id, params, results);
-                let v2 = Instance::with_fuel_limit(&pair.v2, Host::default(), handler, limit);
-                let Err(Error::Instantiation { code, consumed }) = v2 else {
-                    panic!("{}: instantiated under {limit:?}", case.name);
-                };
-                let v1 = pair.instantiate_v1(limit).err();
-                assert_eq!(Some(code), v1, "{} under {limit:?}", case.name);
-                (code, consumed)
+                match Instance::with_fuel_limit(module.clone(), Host::default(), handler, limit) {
+                    Err(Error::Instantiation { code, consumed }) => (code, consumed),
+                    _ => panic!("{}: instantiated under {limit:?}", case.name),
+                }
             };
             let (trap, consumed) = instantiate(None);
             assert_ne!(trap, TrapCode::OutOfFuel, "{}", case.name);
-            let pays = fuel == Some(every_charge) && pair.v2.memory().initial_pages > 0;
+            let pays = fuel == Some(every_charge) && module.memory().initial_pages > 0;
             assert_eq!(consumed > 0, pays, "{}", case.name);
             assert_eq!(instantiate(Some(consumed)), (trap, consumed));
             if pays {
@@ -54,16 +50,21 @@ fn a_module_without_an_entry_runs_nothing() {
         N_DEFAULT_MAX_CODE_LEN,
         &ImportLinker::default(),
         None,
-        Care::Plain,
+        Source::LeftOut,
     )
-    .unwrap();
-    let mut instance = Instance::new(&module);
-    let (result, counts) = instance.execute_counted(&[], &mut []);
-    assert!(result.is_ok());
-    assert_eq!(counts.entries, [0]);
+    .unwrap()
+    .module;
+    let mut instance = Instance::new(module);
+    for entry in 0..2 {
+        let (result, counts) = instance.execute_counted(entry, &[], &mut []);
+        assert!(matches!(result, Ok(Outcome::Ended)));
+        assert_eq!(counts.entries, [0]);
+    }
+    let beyond = instance.execute(2, &[], &mut []);
+    assert!(matches!(beyond, Err(Error::NoEntry { entry: 2 })));
     assert_eq!(instance.memory()[7], b'a');
     assert!(matches!(
-        instance.execute(&[UntypedValue::from(1)], &mut []),
+        instance.execute(0, &[UntypedValue::from(1)], &mut []),
         Err(Error::ParamCount {
             expected: 0,
             given: 1
@@ -78,7 +79,28 @@ fn an_import_as_the_entry_gives_its_results() {
         r#"(module (import "host" "split" (func $split (param i64) (result i32 i64)))
             (export "main" (func $split)))"#,
     );
-    let mut instance = instantiate_v2(&module);
+    let mut instance = hosted(&module);
     assert_eq!(run_v2(&mut instance, &[5, 6]), Ok(vec![5, 6, 0]));
     assert_eq!(instance.data().calls.len(), 1);
+}
+
+/// Each entry runs its own function, on what the other left.
+#[test]
+fn the_host_chooses_the_entry() {
+    let wasm = wat::parse_str(
+        r#"(module (memory 1)
+          (func (export "deploy") i32.const 0 i32.const 7 i32.store)
+          (func (export "main") (param i32) (result i32) i32.const 0 i32.load local.get 0 i32.add))"#,
+    )
+    .unwrap();
+    let entries = Entry::Typed(&[("main", &[(&[WasmType::I32], &[WasmType::I32])]), ("deploy", &[(&[], &[])])]);
+    let linker = ImportLinker::default();
+    let compiled = Module::compile(&wasm, entries, 1, 99, &linker, None, Source::LeftOut);
+    let mut instance = Instance::new(compiled.unwrap().module);
+    let mut one = [UntypedValue::default()];
+    assert_eq!(instance.execute(0, &untyped(&[1]), &mut one).unwrap(), Outcome::Ended);
+    assert_eq!(typed(&one), [1]);
+    assert_eq!(instance.execute(1, &[], &mut []).unwrap(), Outcome::Ended);
+    assert_eq!(instance.execute(0, &untyped(&[1]), &mut one).unwrap(), Outcome::Ended);
+    assert_eq!(typed(&one), [8]);
 }

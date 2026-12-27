@@ -1,7 +1,7 @@
 //! Structured control flow: the frames of blocks and the branches to their ends and heads.
 
 use super::{Entry, Frame, FrameKind, FunctionTranslator, MarkKind, Value};
-use crate::v2::{compiler::operator::BlockTypes, Error, Instruction, Rhs, WasmType};
+use crate::v2::{compiler::operator::BlockTypes, Error, Instruction, Reg, Rhs, WasmType};
 use alloc::vec::Vec;
 
 impl<'a> FunctionTranslator<'a> {
@@ -59,10 +59,7 @@ impl<'a> FunctionTranslator<'a> {
         let mark = self.mark.take();
         let cond = self.pop();
         let fused = match mark.map(|mark| mark.kind) {
-            Some(MarkKind::Compare { .. }) if !self.joins => {
-                self.uncounted += 1;
-                None
-            }
+            Some(MarkKind::Compare { .. }) if !self.joins => None,
             Some(kind @ (MarkKind::Compare { .. } | MarkKind::Eqz { .. })) => {
                 self.code.pop();
                 Some(kind)
@@ -80,7 +77,7 @@ impl<'a> FunctionTranslator<'a> {
         cond: Entry,
         fused: Option<MarkKind>,
         when_zero: bool,
-    ) -> Result<Instruction, Error> {
+    ) -> Result<Instruction<Reg>, Error> {
         Ok(match fused {
             Some(MarkKind::Compare { cmp, lhs, rhs }) => {
                 let cmp = if when_zero { cmp.inverse() } else { cmp };
@@ -232,7 +229,7 @@ impl<'a> FunctionTranslator<'a> {
     fn emit_branch_to_label(
         &mut self,
         index: usize,
-        mut instruction: Instruction,
+        mut instruction: Instruction<Reg>,
     ) -> Result<(), Error> {
         if let FrameKind::Loop { head } = self.frames[index].kind {
             instruction.set_target(head)?;

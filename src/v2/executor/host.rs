@@ -9,16 +9,18 @@ use smallvec::SmallVec;
 /// [`SyscallHandler`](crate::SyscallHandler), over a [`HostCaller`].
 ///
 /// It gets the host's function id, the params, and one zero of its type per result, which it
-/// overwrites. An error ends the run with that code.
+/// overwrites. An error ends the run with that code, but for [`TrapCode::InterruptionCalled`]: that one
+/// [pauses](crate::v2::Outcome::Paused) it, and [`Instance::resume`](crate::v2::Instance::resume) takes the
+/// results of the call.
 pub type HostHandler<T> =
     fn(&mut HostCaller<'_, T>, SysFuncIdx, &[Value], &mut [Value]) -> Result<(), TrapCode>;
 
 /// What a host function reaches of the instance that called it: the guest's memory, its fuel and
 /// the host's data.
 pub struct HostCaller<'a, T> {
-    memory: &'a mut GlobalMemory,
-    fuel: &'a mut FuelMeter,
-    data: &'a mut T,
+    pub(super) memory: &'a mut GlobalMemory,
+    pub(super) fuel: &'a mut FuelMeter,
+    pub(super) data: &'a mut T,
 }
 
 impl<T> StoreTr<T> for HostCaller<'_, T> {
@@ -43,7 +45,7 @@ impl<T> StoreTr<T> for HostCaller<'_, T> {
     }
 
     fn try_consume_fuel(&mut self, delta: u64) -> Result<(), TrapCode> {
-        self.fuel.charge(delta)
+        self.fuel.charge_all(delta)
     }
 
     fn remaining_fuel(&self) -> Option<u64> {

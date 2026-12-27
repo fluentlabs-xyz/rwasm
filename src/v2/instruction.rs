@@ -1,14 +1,55 @@
 mod family;
+mod list;
 #[cfg(test)]
 mod tests;
 
 use crate::{v2::Error, TrapCode};
-use core::mem::size_of;
+use core::{
+    convert::Infallible,
+    mem::{align_of, size_of},
+};
 pub use family::{Family, MemoryOffset, Rhs, WideOp};
+pub(crate) use list::{flat_list, for_each_instruction, for_each_instruction_family};
 
-/// A register of a function's frame: `r0..r(params-1)` are the parameters, then the declared
-/// locals, then one register per operand-stack height.
+/// A register of a function's frame by its number: `r0..r(params-1)` are the parameters, then the
+/// declared locals, then one register per operand-stack height.
 pub type Reg = u16;
+
+/// The bytes of a register.
+pub(crate) const REGISTER_BYTES: u16 = size_of::<u32>() as u16;
+
+/// A register of a function's frame by its distance in bytes from the start of the frame, which is
+/// how the module's code names it.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Place(u16);
+
+impl Place {
+    /// The place of register `reg`, or `None` where its distance is more than a field holds.
+    pub const fn new(reg: Reg) -> Option<Self> {
+        match reg.checked_mul(REGISTER_BYTES) {
+            Some(bytes) => Some(Self(bytes)),
+            None => None,
+        }
+    }
+
+    /// The number of the register.
+    pub const fn register(self) -> Reg {
+        self.0 / REGISTER_BYTES
+    }
+
+    /// The distance from the start of the frame.
+    pub const fn bytes(self) -> u16 {
+        self.0
+    }
+}
+
+impl From<Place> for Reg {
+    #[inline]
+    fn from(place: Place) -> Self {
+        place.register()
+    }
+}
 
 /// An instruction index inside the function, absolute.
 pub type Target = u32;
@@ -81,109 +122,6 @@ impl Access {
     }
 }
 
-/// Lists every instruction family with its members and hands the list to `$callback`.
-///
-/// Each member carries its record opcodes, its variant names, the name of its operation in
-/// [`UnaryOp`], [`UnaryOp64`], [`BinaryOp`] or [`CmpOp`] and what evaluates it: the `UntypedValue`
-/// method for i32, the function of `i64_ops` for i64.
-///
-/// - `unary64`: the types of the source and of the result.
-/// - `binary`: the i32 register and immediate forms, the i64 ones, then whether the operation is
-///   `pure`, `traps`, or is a `compare`, whose result is an i32 at either width.
-/// - `compare`: the register and the immediate form.
-/// - `load`, `store`: the short and the long form, the type in memory, the type of the value.
-///
-/// The instruction enum, the operation enums, the codec, the module check and the executor are
-/// all generated from this one list, so they cannot drift apart.
-macro_rules! for_each_instruction_family {
-    ($callback:ident) => {
-        $callback! {
-            unary {
-                0x0010 I32Eqz Eqz i32_eqz,
-                0x0011 I32Clz Clz i32_clz,
-                0x0012 I32Ctz Ctz i32_ctz,
-                0x0013 I32Popcnt Popcnt i32_popcnt,
-                0x0014 I32Extend8S Extend8S i32_extend8_s,
-                0x0015 I32Extend16S Extend16S i32_extend16_s,
-            }
-            unary64 {
-                0x0090 I64Eqz Eqz eqz i64 i32,
-                0x0091 I64Clz Clz clz i64 i64,
-                0x0092 I64Ctz Ctz ctz i64 i64,
-                0x0093 I64Popcnt Popcnt popcnt i64 i64,
-                0x0094 I64Extend8S Extend8S extend8_s i64 i64,
-                0x0095 I64Extend16S Extend16S extend16_s i64 i64,
-                0x0096 I64Extend32S Extend32S extend32_s i64 i64,
-                0x0097 I64ExtendI32S ExtendI32S extend_i32_s i32 i64,
-                0x0098 I64ExtendI32U ExtendI32U extend_i32_u i32 i64,
-            }
-            binary {
-                0x0020 0x0040 0x00a0 0x00c0 I32Add I32AddImm I64Add I64AddImm Add i32_add add pure,
-                0x0021 0x0041 0x00a1 0x00c1 I32Sub I32SubImm I64Sub I64SubImm Sub i32_sub sub pure,
-                0x0022 0x0042 0x00a2 0x00c2 I32Mul I32MulImm I64Mul I64MulImm Mul i32_mul mul pure,
-                0x0023 0x0043 0x00a3 0x00c3 I32DivS I32DivSImm I64DivS I64DivSImm DivS i32_div_s div_s traps,
-                0x0024 0x0044 0x00a4 0x00c4 I32DivU I32DivUImm I64DivU I64DivUImm DivU i32_div_u div_u traps,
-                0x0025 0x0045 0x00a5 0x00c5 I32RemS I32RemSImm I64RemS I64RemSImm RemS i32_rem_s rem_s traps,
-                0x0026 0x0046 0x00a6 0x00c6 I32RemU I32RemUImm I64RemU I64RemUImm RemU i32_rem_u rem_u traps,
-                0x0027 0x0047 0x00a7 0x00c7 I32And I32AndImm I64And I64AndImm And i32_and and pure,
-                0x0028 0x0048 0x00a8 0x00c8 I32Or I32OrImm I64Or I64OrImm Or i32_or or pure,
-                0x0029 0x0049 0x00a9 0x00c9 I32Xor I32XorImm I64Xor I64XorImm Xor i32_xor xor pure,
-                0x002a 0x004a 0x00aa 0x00ca I32Shl I32ShlImm I64Shl I64ShlImm Shl i32_shl shl pure,
-                0x002b 0x004b 0x00ab 0x00cb I32ShrS I32ShrSImm I64ShrS I64ShrSImm ShrS i32_shr_s shr_s pure,
-                0x002c 0x004c 0x00ac 0x00cc I32ShrU I32ShrUImm I64ShrU I64ShrUImm ShrU i32_shr_u shr_u pure,
-                0x002d 0x004d 0x00ad 0x00cd I32Rotl I32RotlImm I64Rotl I64RotlImm Rotl i32_rotl rotl pure,
-                0x002e 0x004e 0x00ae 0x00ce I32Rotr I32RotrImm I64Rotr I64RotrImm Rotr i32_rotr rotr pure,
-                0x002f 0x004f 0x00af 0x00cf I32Eq I32EqImm I64Eq I64EqImm Eq i32_eq eq compare,
-                0x0030 0x0050 0x00b0 0x00d0 I32Ne I32NeImm I64Ne I64NeImm Ne i32_ne ne compare,
-                0x0031 0x0051 0x00b1 0x00d1 I32LtS I32LtSImm I64LtS I64LtSImm LtS i32_lt_s lt_s compare,
-                0x0032 0x0052 0x00b2 0x00d2 I32LtU I32LtUImm I64LtU I64LtUImm LtU i32_lt_u lt_u compare,
-                0x0033 0x0053 0x00b3 0x00d3 I32GtS I32GtSImm I64GtS I64GtSImm GtS i32_gt_s gt_s compare,
-                0x0034 0x0054 0x00b4 0x00d4 I32GtU I32GtUImm I64GtU I64GtUImm GtU i32_gt_u gt_u compare,
-                0x0035 0x0055 0x00b5 0x00d5 I32LeS I32LeSImm I64LeS I64LeSImm LeS i32_le_s le_s compare,
-                0x0036 0x0056 0x00b6 0x00d6 I32LeU I32LeUImm I64LeU I64LeUImm LeU i32_le_u le_u compare,
-                0x0037 0x0057 0x00b7 0x00d7 I32GeS I32GeSImm I64GeS I64GeSImm GeS i32_ge_s ge_s compare,
-                0x0038 0x0058 0x00b8 0x00d8 I32GeU I32GeUImm I64GeU I64GeUImm GeU i32_ge_u ge_u compare,
-            }
-            compare {
-                0x0060 0x0070 BrEq BrEqImm Eq i32_eq,
-                0x0061 0x0071 BrNe BrNeImm Ne i32_ne,
-                0x0062 0x0072 BrLtS BrLtSImm LtS i32_lt_s,
-                0x0063 0x0073 BrLtU BrLtUImm LtU i32_lt_u,
-                0x0064 0x0074 BrGtS BrGtSImm GtS i32_gt_s,
-                0x0065 0x0075 BrGtU BrGtUImm GtU i32_gt_u,
-                0x0066 0x0076 BrLeS BrLeSImm LeS i32_le_s,
-                0x0067 0x0077 BrLeU BrLeUImm LeU i32_le_u,
-                0x0068 0x0078 BrGeS BrGeSImm GeS i32_ge_s,
-                0x0069 0x0079 BrGeU BrGeUImm GeU i32_ge_u,
-            }
-            load {
-                0x0100 0x0110 I32Load I32LoadLong i32 i32,
-                0x0101 0x0111 I32Load8S I32Load8SLong i8 i32,
-                0x0102 0x0112 I32Load8U I32Load8ULong u8 i32,
-                0x0103 0x0113 I32Load16S I32Load16SLong i16 i32,
-                0x0104 0x0114 I32Load16U I32Load16ULong u16 i32,
-                0x0105 0x0115 I64Load I64LoadLong i64 i64,
-                0x0106 0x0116 I64Load8S I64Load8SLong i8 i64,
-                0x0107 0x0117 I64Load8U I64Load8ULong u8 i64,
-                0x0108 0x0118 I64Load16S I64Load16SLong i16 i64,
-                0x0109 0x0119 I64Load16U I64Load16ULong u16 i64,
-                0x010a 0x011a I64Load32S I64Load32SLong i32 i64,
-                0x010b 0x011b I64Load32U I64Load32ULong u32 i64,
-            }
-            store {
-                0x0120 0x0130 I32Store I32StoreLong u32 i32,
-                0x0121 0x0131 I32Store8 I32Store8Long u8 i32,
-                0x0122 0x0132 I32Store16 I32Store16Long u16 i32,
-                0x0123 0x0133 I64Store I64StoreLong u64 i64,
-                0x0124 0x0134 I64Store8 I64Store8Long u8 i64,
-                0x0125 0x0135 I64Store16 I64Store16Long u16 i64,
-                0x0126 0x0136 I64Store32 I64Store32Long u32 i64,
-            }
-        }
-    };
-}
-pub(crate) use for_each_instruction_family;
-
 macro_rules! value_type {
     (i32) => {
         ValueType::I32
@@ -193,16 +131,10 @@ macro_rules! value_type {
     };
 }
 
-macro_rules! define_instructions {
-    (
-        unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
-        unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
-        binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
-        compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
-        load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
-        store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
-    ) => {
-        /// A v2 register instruction.
+macro_rules! define_instruction {
+    ($( $code:literal $var:ident { $($field:ident: $ty:ident $kind:ident),* } $rule:ident; )*) => {
+        /// A v2 register instruction. `R` is what names a register: its [`Place`], as the module's code has
+        /// it, or its number, a [`Reg`], in code that is still being written.
         ///
         /// Every implementation reads all sources, both words of an i64 included, before it writes
         /// the destination, so a destination may overlap any source. An immediate `rhs: i16` is
@@ -256,83 +188,120 @@ macro_rules! define_instructions {
         /// - `ReturnCall`, `ReturnCallIndirect`, `ReturnCallTable`, `ReturnCallHost`: calls whose
         ///   results are the function's own. The params move to the start of the function's frame,
         ///   which the callee takes over, so none of them is a nested call.
-        /// - `HelperRoom`, `DivSRoom`: stand in a careful module before each i64 operator that v1
-        ///   runs as a call of a small helper, and trap with `StackOverflow` where that call does:
-        ///   where `calls` more nested ones, or a frame up to slot `slots` of the function's own,
-        ///   do not fit. `DivSRoom` is the signed division's, of `lhs` by `rhs`, which makes two
-        ///   nested calls but fails between them where the quotient is no i64.
         /// - `Fuel`: takes `cost` from the fuel left, or takes nothing and traps with `OutOfFuel`
         ///   where less is left.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.
         /// - `Trap`: traps with `code`.
+        // The module's code is read as this type where it lies: `repr` puts the opcode first and the
+        // fields behind it in their order, as the assertions below have it.
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-        pub enum Instruction {
-            Const { dst: Reg, value: u32 },
-            Move { dst: Reg, src: Reg },
-            Move64 { dst: Reg, src: Reg },
-            $( $u_var { dst: Reg, src: Reg }, )*
-            $( $w_var { dst: Reg, src: Reg }, )*
-            $(
-                $b_var { dst: Reg, lhs: Reg, rhs: Reg },
-                $bi_var { dst: Reg, lhs: Reg, rhs: i16 },
-                $q_var { dst: Reg, lhs: Reg, rhs: Reg },
-                $qi_var { dst: Reg, lhs: Reg, rhs: i16 },
-            )*
-            Select { dst: Reg, src: Reg, cond: Reg },
-            Select64 { dst: Reg, src: Reg, cond: Reg },
-            $(
-                $l_var { dst: Reg, base: Reg, offset: u16 },
-                $ll_var { dst: Reg, base: Reg },
-            )*
-            $(
-                $s_var { src: Reg, base: Reg, offset: u16 },
-                $sl_var { src: Reg, base: Reg },
-            )*
-            Offset { value: u32 },
-            MemorySize { dst: Reg },
-            MemoryGrow { dst: Reg, delta: Reg },
-            MemoryCopy { dst: Reg, src: Reg, len: Reg },
-            MemoryFill { dst: Reg, value: Reg, len: Reg },
-            MemoryInit { dst: Reg, src: Reg, len: Reg },
-            TableGet { dst: Reg, index: Reg, table: u16 },
-            TableSet { index: Reg, value: Reg, table: u16 },
-            TableSize { dst: Reg, table: u16 },
-            TableGrow { dst: Reg, value: Reg, delta: Reg },
-            TableFill { dst: Reg, value: Reg, len: Reg },
-            TableCopy { dst: Reg, src: Reg, len: Reg },
-            TableInit { dst: Reg, src: Reg, len: Reg },
-            ElemDrop { segment: u32 },
-            DataDrop { segment: u32 },
-            Objects { table: u16, source: u32 },
-            I64MulWideS { dst: Reg, lhs: Reg, rhs: Reg },
-            I64MulWideU { dst: Reg, lhs: Reg, rhs: Reg },
-            I64Add128 { dst: Reg, lhs: Reg, rhs: Reg },
-            I64Sub128 { dst: Reg, lhs: Reg, rhs: Reg },
-            GlobalGet { dst: Reg, cell: u32 },
-            GlobalSet { src: Reg, cell: u32 },
-            Br { target: Target },
-            BrEqz { cond: Reg, target: Target },
-            BrNez { cond: Reg, target: Target },
-            $(
-                $c_var { lhs: Reg, rhs: Reg, target: u16 },
-                $ci_var { lhs: Reg, rhs: i16, target: u16 },
-            )*
-            BrTable { index: Reg, len: u32 },
-            Call { func: u32, base: Reg },
-            CallIndirect { sig: u16, base: Reg, index: Reg },
-            CallTable { sig: u16, base: Reg, index: Reg },
-            CallHost { import: u32, base: Reg },
-            ReturnCall { func: u32, base: Reg },
-            ReturnCallIndirect { sig: u16, base: Reg, index: Reg },
-            ReturnCallTable { sig: u16, base: Reg, index: Reg },
-            ReturnCallHost { import: u32, base: Reg },
-            HelperRoom { calls: u16, slots: u16 },
-            DivSRoom { lhs: Reg, rhs: Reg, slots: u16 },
-            Fuel { cost: u32 },
-            Return { base: Reg, count: u16 },
-            Trap { code: TrapCode },
+        #[repr(u16)]
+        pub enum Instruction<R = Place> {
+            $( $var { $($field: $ty),* } = $code, )*
         }
 
+        impl<R> Instruction<R> {
+            /// This instruction with each register named by what `name` makes of its name.
+            fn renamed<S, E>(self, name: impl Fn(R) -> Result<S, E>) -> Result<Instruction<S>, E> {
+                Ok(match self {
+                    $( Self::$var { $($field),* } => Instruction::$var { $($field: renamed!($ty name $field)),* }, )*
+                })
+            }
+        }
+
+        impl Instruction {
+            /// The four `u16` that the module's code has for this instruction, a field that it does not use
+            /// as zero.
+            pub(crate) fn record(self) -> [u16; 4] {
+                match self {
+                    $( Self::$var { $($field),* } => fields!($code $($ty $field),*), )*
+                }
+            }
+        }
+
+        // for each opcode a record of known bytes is read as its variant with these fields
+        const _: () = {
+            $( assert_layout!($code $var { $($ty $field),* }); )*
+        };
+    };
+}
+
+/// A field with its name changed if it names a register.
+macro_rules! renamed {
+    (R $name:ident $field:ident) => {
+        $name($field)?
+    };
+    ($ty:ident $name:ident $field:ident) => {
+        $field
+    };
+}
+
+/// A field as the `u16` that a record has for it.
+macro_rules! field {
+    (R $field:ident) => {
+        $field.0
+    };
+    ($ty:ident $field:ident) => {
+        $field as u16
+    };
+}
+
+/// The record of an instruction with these fields.
+macro_rules! fields {
+    ($code:literal $ty:ident $field:ident) => {
+        fields!(@wide $ty $code, 0, $field, { [$code, field!($ty $field), 0, 0] })
+    };
+    ($code:literal $a_ty:ident $a:ident, $ty:ident $field:ident) => {
+        fields!(@wide $ty $code, field!($a_ty $a), $field, { [$code, field!($a_ty $a), field!($ty $field), 0] })
+    };
+    ($code:literal $a_ty:ident $a:ident, $b_ty:ident $b:ident, $c_ty:ident $c:ident) => {
+        [$code, field!($a_ty $a), field!($b_ty $b), field!($c_ty $c)]
+    };
+    // a 32-bit number, its low half first, lies on a word
+    (@wide u32 $code:literal, $a:expr, $number:ident, $narrow:tt) => {
+        [$code, $a, $number as u16, ($number >> 16) as u16]
+    };
+    (@wide Target $($rest:tt)*) => {
+        fields!(@wide u32 $($rest)*)
+    };
+    (@wide $ty:ident $code:literal, $a:expr, $field:ident, $narrow:tt) => {
+        $narrow
+    };
+}
+
+macro_rules! assert_layout {
+    ($code:literal $var:ident { $($ty:ident $field:ident),* }) => {
+        // none is zero, and the first is a trap code that exists
+        let fields = [0x0007u16, 0x2436, 0x5a6c];
+        let words = [
+            $code | (fields[0] as u32) << 16,
+            fields[1] as u32 | (fields[2] as u32) << 16,
+        ];
+        // SAFETY: the opcode is one of the variants, and of the types of fields only `TrapCode` has
+        // values that are none of it; 7 is one.
+        let read: Instruction = unsafe { core::mem::transmute::<[u32; 2], Instruction>(words) };
+        let Instruction::$var { $($field),* } = read else {
+            panic!("the opcode is another instruction's");
+        };
+        // zero is what `fields` gives for one that the variant does not have
+        let [_, a, b, c] = fields!($code $($ty $field),*);
+        assert!(a == fields[0] || a == 0);
+        assert!(b == fields[1] || b == 0);
+        assert!(c == fields[2] || c == 0);
+    };
+}
+
+for_each_instruction!(define_instruction);
+
+macro_rules! define_instructions {
+    (
+        unary { $($u_code:literal $u_var:ident $u_op:ident $u_eval:ident,)* }
+        unary64 { $($w_code:literal $w_var:ident $w_op:ident $w_eval:ident $w_src:ident $w_dst:ident,)* }
+        binary { $($b_code:literal $bi_code:literal $q_code:literal $qi_code:literal $b_var:ident $bi_var:ident $q_var:ident $qi_var:ident $b_op:ident $b_eval:ident $q_eval:ident $b_kind:ident,)* }
+        compare { $($c_code:literal $ci_code:literal $c_var:ident $ci_var:ident $c_op:ident $c_eval:ident,)* }
+        load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
+        store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
+    ) => {
         /// The unary i32 operations, each one instruction.
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
         pub enum UnaryOp {
@@ -371,7 +340,7 @@ macro_rules! define_instructions {
         }
 
         impl UnaryOp {
-            pub fn instruction(self, dst: Reg, src: Reg) -> Instruction {
+            pub fn instruction<R>(self, dst: R, src: R) -> Instruction<R> {
                 match self {
                     $( Self::$u_op => Instruction::$u_var { dst, src }, )*
                 }
@@ -379,7 +348,7 @@ macro_rules! define_instructions {
         }
 
         impl UnaryOp64 {
-            pub fn instruction(self, dst: Reg, src: Reg) -> Instruction {
+            pub fn instruction<R>(self, dst: R, src: R) -> Instruction<R> {
                 match self {
                     $( Self::$w_op => Instruction::$w_var { dst, src }, )*
                 }
@@ -400,7 +369,7 @@ macro_rules! define_instructions {
 
         impl BinaryOp {
             /// The instruction on operands of type `ty`.
-            pub fn instruction(self, ty: ValueType, dst: Reg, lhs: Reg, rhs: Reg) -> Instruction {
+            pub fn instruction<R>(self, ty: ValueType, dst: R, lhs: R, rhs: R) -> Instruction<R> {
                 match (self, ty) {
                     $(
                         (Self::$b_op, ValueType::I32) => Instruction::$b_var { dst, lhs, rhs },
@@ -410,7 +379,7 @@ macro_rules! define_instructions {
             }
 
             /// The immediate instruction on operands of type `ty`.
-            pub fn instruction_imm(self, ty: ValueType, dst: Reg, lhs: Reg, rhs: i16) -> Instruction {
+            pub fn instruction_imm<R>(self, ty: ValueType, dst: R, lhs: R, rhs: i16) -> Instruction<R> {
                 match (self, ty) {
                     $(
                         (Self::$b_op, ValueType::I32) => Instruction::$bi_var { dst, lhs, rhs },
@@ -439,13 +408,13 @@ macro_rules! define_instructions {
         }
 
         impl CmpOp {
-            pub fn branch(self, lhs: Reg, rhs: Reg, target: u16) -> Instruction {
+            pub fn branch<R>(self, lhs: R, rhs: R, target: u16) -> Instruction<R> {
                 match self {
                     $( Self::$c_op => Instruction::$c_var { lhs, rhs, target }, )*
                 }
             }
 
-            pub fn branch_imm(self, lhs: Reg, rhs: i16, target: u16) -> Instruction {
+            pub fn branch_imm<R>(self, lhs: R, rhs: i16, target: u16) -> Instruction<R> {
                 match self {
                     $( Self::$c_op => Instruction::$ci_var { lhs, rhs, target }, )*
                 }
@@ -453,14 +422,14 @@ macro_rules! define_instructions {
         }
 
         impl LoadOp {
-            pub fn instruction(self, dst: Reg, base: Reg, offset: u16) -> Instruction {
+            pub fn instruction<R>(self, dst: R, base: R, offset: u16) -> Instruction<R> {
                 match self {
                     $( Self::$l_var => Instruction::$l_var { dst, base, offset }, )*
                 }
             }
 
             /// The long form, to be followed by the `Offset` record.
-            pub fn instruction_long(self, dst: Reg, base: Reg) -> Instruction {
+            pub fn instruction_long<R>(self, dst: R, base: R) -> Instruction<R> {
                 match self {
                     $( Self::$l_var => Instruction::$ll_var { dst, base }, )*
                 }
@@ -489,14 +458,14 @@ macro_rules! define_instructions {
         }
 
         impl StoreOp {
-            pub fn instruction(self, src: Reg, base: Reg, offset: u16) -> Instruction {
+            pub fn instruction<R>(self, src: R, base: R, offset: u16) -> Instruction<R> {
                 match self {
                     $( Self::$s_var => Instruction::$s_var { src, base, offset }, )*
                 }
             }
 
             /// The long form, to be followed by the `Offset` record.
-            pub fn instruction_long(self, src: Reg, base: Reg) -> Instruction {
+            pub fn instruction_long<R>(self, src: R, base: R) -> Instruction<R> {
                 match self {
                     $( Self::$s_var => Instruction::$sl_var { src, base }, )*
                 }
@@ -516,101 +485,102 @@ macro_rules! define_instructions {
             }
         }
 
-        impl Instruction {
+        impl<R: Copy + Into<Reg>> Instruction<R> {
             /// This instruction by its family, with the operation it performs.
             pub fn family(self) -> Family {
                 match self {
-                    Self::Const { dst, value } => Family::Const { dst, value },
-                    Self::Move { dst, src } => Family::Move { dst, src },
-                    Self::Move64 { dst, src } => Family::Move64 { dst, src },
-                    $( Self::$u_var { dst, src } => Family::Unary { op: UnaryOp::$u_op, dst, src }, )*
-                    $( Self::$w_var { dst, src } => Family::Unary64 { op: UnaryOp64::$w_op, dst, src }, )*
+                    Self::Const { dst, value } => Family::Const { dst: dst.into(), value },
+                    Self::Move { dst, src } => Family::Move { dst: dst.into(), src: src.into() },
+                    Self::Move64 { dst, src } => Family::Move64 { dst: dst.into(), src: src.into() },
+                    $( Self::$u_var { dst, src } => Family::Unary { op: UnaryOp::$u_op, dst: dst.into(), src: src.into() }, )*
+                    $( Self::$w_var { dst, src } => Family::Unary64 { op: UnaryOp64::$w_op, dst: dst.into(), src: src.into() }, )*
                     $(
                         Self::$b_var { dst, lhs, rhs } => {
-                            Family::Binary { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Reg(rhs) }
+                            Family::Binary { op: BinaryOp::$b_op, dst: dst.into(), lhs: lhs.into(), rhs: Rhs::Reg(rhs.into()) }
                         }
                         Self::$bi_var { dst, lhs, rhs } => {
-                            Family::Binary { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Imm(rhs) }
+                            Family::Binary { op: BinaryOp::$b_op, dst: dst.into(), lhs: lhs.into(), rhs: Rhs::Imm(rhs) }
                         }
                         Self::$q_var { dst, lhs, rhs } => {
-                            Family::Binary64 { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Reg(rhs) }
+                            Family::Binary64 { op: BinaryOp::$b_op, dst: dst.into(), lhs: lhs.into(), rhs: Rhs::Reg(rhs.into()) }
                         }
                         Self::$qi_var { dst, lhs, rhs } => {
-                            Family::Binary64 { op: BinaryOp::$b_op, dst, lhs, rhs: Rhs::Imm(rhs) }
+                            Family::Binary64 { op: BinaryOp::$b_op, dst: dst.into(), lhs: lhs.into(), rhs: Rhs::Imm(rhs) }
                         }
                     )*
-                    Self::Select { dst, src, cond } => Family::Select { dst, src, cond },
-                    Self::Select64 { dst, src, cond } => Family::Select64 { dst, src, cond },
+                    Self::Select { dst, src, cond } => Family::Select { dst: dst.into(), src: src.into(), cond: cond.into() },
+                    Self::Select64 { dst, src, cond } => Family::Select64 { dst: dst.into(), src: src.into(), cond: cond.into() },
                     $(
                         Self::$l_var { dst, base, offset } => {
-                            Family::Load { op: LoadOp::$l_var, dst, base, offset: MemoryOffset::Short(offset) }
+                            Family::Load { op: LoadOp::$l_var, dst: dst.into(), base: base.into(), offset: MemoryOffset::Short(offset) }
                         }
                         Self::$ll_var { dst, base } => {
-                            Family::Load { op: LoadOp::$l_var, dst, base, offset: MemoryOffset::Long }
+                            Family::Load { op: LoadOp::$l_var, dst: dst.into(), base: base.into(), offset: MemoryOffset::Long }
                         }
                     )*
                     $(
                         Self::$s_var { src, base, offset } => {
-                            Family::Store { op: StoreOp::$s_var, src, base, offset: MemoryOffset::Short(offset) }
+                            Family::Store { op: StoreOp::$s_var, src: src.into(), base: base.into(), offset: MemoryOffset::Short(offset) }
                         }
                         Self::$sl_var { src, base } => {
-                            Family::Store { op: StoreOp::$s_var, src, base, offset: MemoryOffset::Long }
+                            Family::Store { op: StoreOp::$s_var, src: src.into(), base: base.into(), offset: MemoryOffset::Long }
                         }
                     )*
                     Self::Offset { value } => Family::Offset { value },
-                    Self::MemorySize { dst } => Family::MemorySize { dst },
-                    Self::MemoryGrow { dst, delta } => Family::MemoryGrow { dst, delta },
-                    Self::MemoryCopy { dst, src, len } => Family::MemoryCopy { dst, src, len },
-                    Self::MemoryFill { dst, value, len } => Family::MemoryFill { dst, value, len },
-                    Self::MemoryInit { dst, src, len } => Family::MemoryInit { dst, src, len },
-                    Self::TableGet { dst, index, table } => Family::TableGet { dst, index, table },
-                    Self::TableSet { index, value, table } => Family::TableSet { index, value, table },
-                    Self::TableSize { dst, table } => Family::TableSize { dst, table },
-                    Self::TableGrow { dst, value, delta } => Family::TableGrow { dst, value, delta },
-                    Self::TableFill { dst, value, len } => Family::TableFill { dst, value, len },
-                    Self::TableCopy { dst, src, len } => Family::TableCopy { dst, src, len },
-                    Self::TableInit { dst, src, len } => Family::TableInit { dst, src, len },
+                    Self::MemorySize { dst } => Family::MemorySize { dst: dst.into() },
+                    Self::MemoryGrow { dst, delta } => Family::MemoryGrow { dst: dst.into(), delta: delta.into() },
+                    Self::MemoryCopy { dst, src, len } => Family::MemoryCopy { dst: dst.into(), src: src.into(), len: len.into() },
+                    Self::MemoryFill { dst, value, len } => Family::MemoryFill { dst: dst.into(), value: value.into(), len: len.into() },
+                    Self::MemoryInit { dst, src, len } => Family::MemoryInit { dst: dst.into(), src: src.into(), len: len.into() },
+                    Self::TableGet { dst, index, table } => Family::TableGet { dst: dst.into(), index: index.into(), table },
+                    Self::TableSet { index, value, table } => Family::TableSet { index: index.into(), value: value.into(), table },
+                    Self::TableSize { dst, table } => Family::TableSize { dst: dst.into(), table },
+                    Self::TableGrow { dst, value, delta } => Family::TableGrow { dst: dst.into(), value: value.into(), delta: delta.into() },
+                    Self::TableFill { dst, value, len } => Family::TableFill { dst: dst.into(), value: value.into(), len: len.into() },
+                    Self::TableCopy { dst, src, len } => Family::TableCopy { dst: dst.into(), src: src.into(), len: len.into() },
+                    Self::TableInit { dst, src, len } => Family::TableInit { dst: dst.into(), src: src.into(), len: len.into() },
                     Self::ElemDrop { segment } => Family::ElemDrop { segment },
                     Self::DataDrop { segment } => Family::DataDrop { segment },
                     Self::Objects { table, source } => Family::Objects { table, source },
-                    Self::I64MulWideS { dst, lhs, rhs } => Family::Wide { op: WideOp::MulS, dst, lhs, rhs },
-                    Self::I64MulWideU { dst, lhs, rhs } => Family::Wide { op: WideOp::MulU, dst, lhs, rhs },
-                    Self::I64Add128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Add, dst, lhs, rhs },
-                    Self::I64Sub128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Sub, dst, lhs, rhs },
-                    Self::GlobalGet { dst, cell } => Family::GlobalGet { dst, cell },
-                    Self::GlobalSet { src, cell } => Family::GlobalSet { src, cell },
+                    Self::I64MulWideS { dst, lhs, rhs } => Family::Wide { op: WideOp::MulS, dst: dst.into(), lhs: lhs.into(), rhs: rhs.into() },
+                    Self::I64MulWideU { dst, lhs, rhs } => Family::Wide { op: WideOp::MulU, dst: dst.into(), lhs: lhs.into(), rhs: rhs.into() },
+                    Self::I64Add128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Add, dst: dst.into(), lhs: lhs.into(), rhs: rhs.into() },
+                    Self::I64Sub128 { dst, lhs, rhs } => Family::Wide { op: WideOp::Sub, dst: dst.into(), lhs: lhs.into(), rhs: rhs.into() },
+                    Self::GlobalGet { dst, cell } => Family::GlobalGet { dst: dst.into(), cell },
+                    Self::GlobalSet { src, cell } => Family::GlobalSet { src: src.into(), cell },
                     Self::Br { target } => Family::Br { target },
-                    Self::BrEqz { cond, target } => Family::BrEqz { cond, target },
-                    Self::BrNez { cond, target } => Family::BrNez { cond, target },
+                    Self::BrEqz { cond, target } => Family::BrEqz { cond: cond.into(), target },
+                    Self::BrNez { cond, target } => Family::BrNez { cond: cond.into(), target },
                     $(
                         Self::$c_var { lhs, rhs, target } => {
-                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Reg(rhs), target: target.into() }
+                            Family::BrCmp { op: CmpOp::$c_op, lhs: lhs.into(), rhs: Rhs::Reg(rhs.into()), target: target.into() }
                         }
                         Self::$ci_var { lhs, rhs, target } => {
-                            Family::BrCmp { op: CmpOp::$c_op, lhs, rhs: Rhs::Imm(rhs), target: target.into() }
+                            Family::BrCmp { op: CmpOp::$c_op, lhs: lhs.into(), rhs: Rhs::Imm(rhs), target: target.into() }
                         }
                     )*
-                    Self::BrTable { index, len } => Family::BrTable { index, len },
-                    Self::Call { func, base } => Family::Call { func, base },
-                    Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base, index },
-                    Self::CallTable { sig, base, index } => Family::CallTable { sig, base, index },
-                    Self::CallHost { import, base } => Family::CallHost { import, base },
-                    Self::ReturnCall { func, base } => Family::ReturnCall { func, base },
+                    Self::BrTable { index, len } => Family::BrTable { index: index.into(), len },
+                    Self::Call { func, base } => Family::Call { func, base: base.into() },
+                    Self::CallIndirect { sig, base, index } => Family::CallIndirect { sig, base: base.into(), index: index.into() },
+                    Self::CallTable { sig, base, index } => Family::CallTable { sig, base: base.into(), index: index.into() },
+                    Self::CallHost { import, base } => Family::CallHost { import, base: base.into() },
+                    Self::ReturnCall { func, base } => Family::ReturnCall { func, base: base.into() },
                     Self::ReturnCallIndirect { sig, base, index } => {
-                        Family::ReturnCallIndirect { sig, base, index }
+                        Family::ReturnCallIndirect { sig, base: base.into(), index: index.into() }
                     }
                     Self::ReturnCallTable { sig, base, index } => {
-                        Family::ReturnCallTable { sig, base, index }
+                        Family::ReturnCallTable { sig, base: base.into(), index: index.into() }
                     }
-                    Self::ReturnCallHost { import, base } => Family::ReturnCallHost { import, base },
-                    Self::HelperRoom { calls, slots } => Family::HelperRoom { calls, slots },
-                    Self::DivSRoom { lhs, rhs, slots } => Family::DivSRoom { lhs, rhs, slots },
+                    Self::ReturnCallHost { import, base } => Family::ReturnCallHost { import, base: base.into() },
                     Self::Fuel { cost } => Family::Fuel { cost },
-                    Self::Return { base, count } => Family::Return { base, count },
+                    Self::Return { base, count } => Family::Return { base: base.into(), count },
                     Self::Trap { code } => Family::Trap { code },
                 }
             }
 
+        }
+
+        impl Instruction<Reg> {
             /// Redirects the register this instruction writes, the first of a pair; `false` for
             /// one that writes none it names.
             pub(crate) fn set_result(&mut self, reg: Reg) -> bool {
@@ -663,8 +633,6 @@ macro_rules! define_instructions {
                     | Self::ReturnCallIndirect { .. }
                     | Self::ReturnCallTable { .. }
                     | Self::ReturnCallHost { .. }
-                    | Self::HelperRoom { .. }
-                    | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return false,
@@ -725,8 +693,6 @@ macro_rules! define_instructions {
                     | Self::ReturnCallIndirect { .. }
                     | Self::ReturnCallTable { .. }
                     | Self::ReturnCallHost { .. }
-                    | Self::HelperRoom { .. }
-                    | Self::DivSRoom { .. }
                     | Self::Fuel { .. }
                     | Self::Return { .. }
                     | Self::Trap { .. } => return Ok(false),
@@ -749,10 +715,31 @@ macro_rules! define_instructions {
 
 for_each_instruction_family!(define_instructions);
 
-// the executor dispatches on the enum and the codec maps it onto 8-byte records
-const _: () = assert!(size_of::<Instruction>() == 8);
+/// An operation as the module's code has it: the words of an [`Instruction`].
+pub(crate) type Record = [u32; 2];
+
+const _: () = {
+    assert!(size_of::<Instruction>() == size_of::<Record>());
+    assert!(align_of::<Instruction>() == align_of::<Record>());
+};
+
+impl Instruction<Reg> {
+    /// This instruction with its registers by their places, or `Err` with one whose distance does not
+    /// fit its field.
+    pub(crate) fn placed(self) -> Result<Instruction, Reg> {
+        self.renamed(|reg| Place::new(reg).ok_or(reg))
+    }
+}
 
 impl Instruction {
+    /// This instruction with its registers by their numbers.
+    pub fn numbered(self) -> Instruction<Reg> {
+        let Ok(numbered) = self.renamed(|place| Ok::<_, Infallible>(place.register()));
+        numbered
+    }
+}
+
+impl<R: Copy + Into<Reg>> Instruction<R> {
     /// The branch target of this instruction, if it has one.
     pub fn target(&self) -> Option<Target> {
         match self.family() {
@@ -799,8 +786,6 @@ impl Instruction {
             | Family::ReturnCallIndirect { .. }
             | Family::ReturnCallTable { .. }
             | Family::ReturnCallHost { .. }
-            | Family::HelperRoom { .. }
-            | Family::DivSRoom { .. }
             | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => None,
@@ -946,9 +931,6 @@ impl Instruction {
             Family::BrCmp {
                 lhs, rhs: right, ..
             } => [Some((lhs, I32, Read)), rhs(right, I32), None],
-            Family::DivSRoom { lhs, rhs, .. } => {
-                [Some((lhs, I64, Read)), Some((rhs, I64, Read)), None]
-            }
             Family::BrTable { index, .. }
             | Family::CallIndirect { index, .. }
             | Family::CallTable { index, .. }
@@ -963,7 +945,6 @@ impl Instruction {
             | Family::CallHost { .. }
             | Family::ReturnCall { .. }
             | Family::ReturnCallHost { .. }
-            | Family::HelperRoom { .. }
             | Family::Fuel { .. }
             | Family::Return { .. }
             | Family::Trap { .. } => [None; 3],

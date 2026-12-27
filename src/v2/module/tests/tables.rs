@@ -171,7 +171,7 @@ fn a_tail_call_through_a_table_leaves_room_for_a_hosts_results() {
 }
 
 #[test]
-fn the_check_keeps_references_from_the_host_and_other_traps_from_an_instantiation() {
+fn the_check_keeps_references_from_the_host() {
     for ty in [WasmType::FuncRef, WasmType::ExternRef] {
         for (params, results) in [(vec![ty], vec![]), (vec![], vec![WasmType::I32, ty])] {
             let mut parts = parts(0, 0, 0, vec![RETURN_NOTHING]);
@@ -181,16 +181,6 @@ fn the_check_keeps_references_from_the_host_and_other_traps_from_an_instantiatio
             assert_eq!(check(parts), Err(CheckError::ImportReference { import: 1 }));
         }
     }
-    let trap = |code| Parts {
-        instantiation_trap: Some(code),
-        ..parts(0, 0, 0, vec![RETURN_NOTHING])
-    };
-    assert_eq!(check(trap(TrapCode::MemoryOutOfBounds)), Ok(()));
-    assert_eq!(check(trap(TrapCode::TableOutOfBounds)), Ok(()));
-    assert_eq!(
-        check(trap(TrapCode::OutOfFuel)),
-        Err(CheckError::InstantiationTrap)
-    );
 }
 
 #[test]
@@ -283,35 +273,35 @@ fn the_instructions_on_tables_and_segments_encode_to_the_documented_records() {
     parts.data_segments = vec![Segment::dropped(0); 0x1_0003];
     parts.instantiation_trap = Some(TrapCode::TableOutOfBounds);
     parts.entries = vec![None, Some(0)];
-    let module = Module::from_parts(parts).unwrap();
+    let module = Module::from_parts(&parts).unwrap();
     let expected: &[u8] = &[
-        0x40, 1, 1, 0, 2, 0, 1, 0, // TableGet r1, r2 of table 1
-        0x41, 1, 1, 0, 2, 0, 1, 0, // TableSet r1, r2 of table 1
-        0x42, 1, 1, 0, 1, 0, 0, 0, // TableSize r1 of table 1
-        0x43, 1, 1, 0, 2, 0, 3, 0, // TableGrow r1, r2, r3
+        0x40, 1, 4, 0, 8, 0, 1, 0, // TableGet r1, r2 of table 1
+        0x41, 1, 4, 0, 8, 0, 1, 0, // TableSet r1, r2 of table 1
+        0x42, 1, 4, 0, 1, 0, 0, 0, // TableSize r1 of table 1
+        0x43, 1, 4, 0, 8, 0, 12, 0, // TableGrow r1, r2, r3
         0x0d, 0, 1, 0, 0, 0, 0, 0, // of table 1
-        0x44, 1, 1, 0, 2, 0, 3, 0, // TableFill r1, r2, r3
+        0x44, 1, 4, 0, 8, 0, 12, 0, // TableFill r1, r2, r3
         0x0d, 0, 1, 0, 0, 0, 0, 0, // of table 1
-        0x45, 1, 1, 0, 2, 0, 3, 0, // TableCopy r1, r2, r3
+        0x45, 1, 4, 0, 8, 0, 12, 0, // TableCopy r1, r2, r3
         0x0d, 0, 1, 0, 1, 0, 0, 0, // in table 1 from table 1
-        0x46, 1, 1, 0, 2, 0, 3, 0, // TableInit r1, r2, r3
+        0x46, 1, 4, 0, 8, 0, 12, 0, // TableInit r1, r2, r3
         0x0d, 0, 1, 0, 0, 0, 0, 0, // in table 1 from segment 0
         0x47, 1, 0, 0, 2, 0, 1, 0, // ElemDrop 0x10002
-        0x48, 1, 1, 0, 2, 0, 3, 0, // MemoryInit r1, r2, r3
+        0x48, 1, 4, 0, 8, 0, 12, 0, // MemoryInit r1, r2, r3
         0x0d, 0, 0, 0, 2, 0, 1, 0, // from segment 0x10002
         0x49, 1, 0, 0, 2, 0, 1, 0, // DataDrop 0x10002
-        0x4a, 1, 1, 0, 2, 0, 3, 0, // I64MulWideS r1, r2, r3
-        0x4b, 1, 1, 0, 2, 0, 3, 0, // I64MulWideU r1, r2, r3
-        0x4c, 1, 1, 0, 2, 0, 3, 0, // I64Add128 r1, r2, r3
-        0x4d, 1, 1, 0, 2, 0, 3, 0, // I64Sub128 r1, r2, r3
-        0x0e, 0, 0, 0, 2, 0, 3, 0, // CallTable of signature 0, r2, r3
+        0x4a, 1, 4, 0, 8, 0, 12, 0, // I64MulWideS r1, r2, r3
+        0x4b, 1, 4, 0, 8, 0, 12, 0, // I64MulWideU r1, r2, r3
+        0x4c, 1, 4, 0, 8, 0, 12, 0, // I64Add128 r1, r2, r3
+        0x4d, 1, 4, 0, 8, 0, 12, 0, // I64Sub128 r1, r2, r3
+        0x0e, 0, 0, 0, 8, 0, 12, 0, // CallTable of signature 0, r2, r3
         0x0d, 0, 1, 0, 0, 0, 0, 0, // through table 1
-        0x0f, 0, 0, 0, 2, 0, 3, 0, // ReturnCallTable of signature 0, r2, r3
+        0x0f, 0, 0, 0, 8, 0, 12, 0, // ReturnCallTable of signature 0, r2, r3
         0x0d, 0, 1, 0, 0, 0, 0, 0, // through table 1
     ];
     let bytes = module.encode();
     let header: &[u8] = &[
-        0xef, 0x52, 0x02, 0, 0, 2, // ends when instantiated, with a trap of a table
+        0xef, 0x52, 0x02, 0, 2, // ends when instantiated, with a trap of a table
         2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, // two entries, the first missing
     ];
     assert_eq!(&bytes[..header.len()], header);

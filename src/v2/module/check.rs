@@ -1,278 +1,431 @@
 //! The rules for the code of a function, which the executor's unchecked access to registers, code
-//! and what the module lists rests on.
+//! and what the module lists rests on, and the code that has passed them.
 
-use super::{Body, Care, Function, Helpers, Import, Signature, MAX_CHARGE, MAX_STACK_SLOTS};
-use crate::v2::{Family, FunctionRule, Instruction, Metering};
+use super::{
+    table::{Entry, Rule},
+    Function, Import, Signature, MAX_CHARGE, MAX_STACK_SLOTS,
+};
+use crate::{
+    v2::{
+        instruction::{Record, REGISTER_BYTES},
+        CheckError, FunctionRule, Instruction, Metering,
+    },
+    TrapCode,
+};
 use alloc::vec::Vec;
+use num_traits::FromPrimitive;
+
+/// The code of a module's functions, one behind the other, two words an instruction.
+///
+/// It has passed the check, so each record is an instruction, and nothing can change it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Code {
+    words: Vec<u32>,
+}
+
+impl Code {
+    /// The code in `words`, of `functions` that follow each other in it, if it passes the check in
+    /// `context`.
+    pub(super) fn checked(
+        words: Vec<u32>,
+        functions: &[Function],
+        context: &Context,
+    ) -> Result<Self, CheckError> {
+        let mut rest = words.as_chunks().0;
+        for (function, head) in (0u32..).zip(functions) {
+            let code;
+            (code, rest) = rest
+                .split_at_checked(head.len as usize)
+                .expect("the decoder takes as many words as the functions have");
+            context
+                .check(head, code)
+                .map_err(|rule| CheckError::Function { function, rule })?;
+        }
+        assert!(rest.is_empty(), "the check has seen every record");
+        Ok(Self { words })
+    }
+
+    pub(super) fn words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub(super) fn instructions(&self) -> &[Instruction] {
+        let records: &[Record] = self.words.as_chunks().0;
+        // SAFETY: `Instruction` has the size and the alignment of a record, and the assertions of its
+        // layout say which fields it reads from where. The check has found in every record the opcode
+        // of a variant and, for a trap, a code that exists; every other field is an integer. The words
+        // are private to this type, which only gives them out to read.
+        unsafe { core::slice::from_raw_parts(records.as_ptr().cast(), records.len()) }
+    }
+}
 
 /// What the code of a function may name in its module.
 pub(super) struct Context<'a> {
     pub(super) metering: Metering,
-    pub(super) care: Care,
     pub(super) signatures: &'a [Signature],
     pub(super) imports: &'a [Import],
-    /// The signature of each function.
-    pub(super) functions: Vec<u16>,
+    /// All of the module.
+    pub(super) functions: &'a [Function],
     pub(super) globals: usize,
     pub(super) tables: usize,
     pub(super) element_segments: usize,
     pub(super) data_segments: usize,
 }
 
-impl Context<'_> {
-    pub(super) fn check(&self, body: Body) -> Result<Function, FunctionRule> {
-        let Body {
-            signature,
-            locals,
-            registers,
-            room,
-            helpers,
-            code,
-        } = body;
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::SignatureOutOfRange { signature })?;
-        // every signature's words are at most `MAX_REGISTERS`
-        let function = Function {
-            signature,
-            params: types.param_words() as u16,
-            results: types.result_words() as u16,
-            locals,
-            registers,
-            room,
-            helpers,
-            code,
-        };
-        let room = room.max(helpers.slots);
-        if usize::from(room) > MAX_STACK_SLOTS {
-            return Err(FunctionRule::Room { room });
+/// One instruction under the check, and the function that it stands in.
+struct At<'a> {
+    pc: usize,
+    entry: &'static Entry,
+    fields: [u32; 3],
+    /// The last two fields as one number.
+    number: u32,
+    code: &'a [Record],
+    function: &'a Function,
+    /// The bytes of the function's frame.
+    frame: u32,
+}
+
+/// The three fields of a record.
+#[inline(always)]
+fn fields([first, second]: Record) -> [u32; 3] {
+    [first >> 16, second & 0xffff, second >> 16]
+}
+
+impl At<'_> {
+    #[cold]
+    fn outside(&self) -> FunctionRule {
+        FunctionRule::RegisterOutOfRange {
+            pc: self.pc,
+            // the caller has found one
+            reg: self
+                .entry
+                .outside(self.fields, self.frame)
+                .unwrap_or_default(),
         }
-        if function.params as usize + locals as usize > registers as usize {
+    }
+
+    /// The values of the first `places` fields lie in the frame.
+    #[inline(always)]
+    fn registers(&self, places: usize) -> Result<(), FunctionRule> {
+        // neither sum can wrap: a field has 16 bits
+        let far = |field: usize| {
+            field < places
+                && self.fields[field] + u32::from(self.entry.reach[field]) > self.frame
+        };
+        if far(0) || far(1) || far(2) {
+            return Err(self.outside());
+        }
+        Ok(())
+    }
+
+    /// The registers from the place in `field` on, as many as `words`, lie in the frame.
+    fn holds(&self, field: usize, words: usize) -> bool {
+        let frame = (self.frame / u32::from(REGISTER_BYTES)) as usize;
+        let start = (self.fields[field] / u32::from(REGISTER_BYTES)) as usize;
+        words <= frame && start <= frame - words
+    }
+
+    /// The register whose place is in `field` lies in the frame.
+    fn index(&self, field: usize) -> Result<(), FunctionRule> {
+        if self.fields[field] + u32::from(self.entry.reach[field]) > self.frame {
+            return Err(self.outside());
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn target(&self, target: u32) -> Result<(), FunctionRule> {
+        let pc = self.pc;
+        match self.code.get(target as usize) {
+            None => Err(FunctionRule::TargetOutOfRange { pc, target }),
+            Some(&[first, _]) if Entry::of(first).rule.is_record() => {
+                Err(FunctionRule::TargetIsRecord { pc, target })
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// The table and the source that the `Objects` record behind the instruction names.
+    fn objects(&self) -> Result<(u32, u32), FunctionRule> {
+        match self.code.get(self.pc + 1) {
+            Some(&[first, source]) if Entry::of(first).rule == Rule::Objects => {
+                Ok((first >> 16, source))
+            }
+            Some(_) | None => Err(FunctionRule::MissingObjects { pc: self.pc }),
+        }
+    }
+
+    /// The table of an `Objects` record that has no source.
+    fn table_alone(&self) -> Result<u32, FunctionRule> {
+        match self.objects()? {
+            (table, 0) => Ok(table),
+            (_, _) => Err(FunctionRule::StrayObjects { pc: self.pc + 1 }),
+        }
+    }
+}
+
+impl Context<'_> {
+    fn check(&self, function: &Function, code: &[Record]) -> Result<(), FunctionRule> {
+        let &Function {
+            params,
+            locals,
+            registers,
+            ..
+        } = function;
+        if usize::from(registers) > MAX_STACK_SLOTS {
+            return Err(FunctionRule::FrameTooLarge { registers });
+        }
+        if u32::from(params) + u32::from(locals) > u32::from(registers) {
             return Err(FunctionRule::FrameTooSmall {
-                params: function.params,
+                params,
                 locals,
                 registers,
             });
         }
-        let len = function.code.len();
-        if len == 0 {
-            return Err(FunctionRule::NoCode);
+        let frame = u32::from(registers) * u32::from(REGISTER_BYTES);
+        let mut last = None;
+        let mut pc = 0;
+        while let Some(&record) = code.get(pc) {
+            let [first, second] = record;
+            let entry = Entry::of(first);
+            let at = At {
+                pc,
+                entry,
+                fields: fields(record),
+                number: second,
+                code,
+                function,
+                frame,
+            };
+            if first & entry.zeros[0] | second & entry.zeros[1] != 0 {
+                return Err(unused_or_unaligned(&at));
+            }
+            // the records that belong to the instruction and are no instructions of their own
+            let mut own = 0;
+            match entry.rule {
+                Rule::One => at.registers(1)?,
+                Rule::Two => at.registers(2)?,
+                Rule::Three => at.registers(3)?,
+                Rule::Jump => at.target(second)?,
+                Rule::JumpIf => {
+                    at.registers(1)?;
+                    at.target(second)?;
+                }
+                Rule::Compare => {
+                    at.registers(2)?;
+                    at.target(at.fields[2])?;
+                }
+                Rule::CompareImm => {
+                    at.registers(1)?;
+                    at.target(at.fields[2])?;
+                }
+                Rule::Long => {
+                    at.registers(2)?;
+                    let offset = code.get(pc + 1).map(|&[first, _]| first);
+                    if offset.is_none_or(|first| Entry::of(first).rule != Rule::Offset) {
+                        return Err(FunctionRule::MissingOffset { pc });
+                    }
+                    own = 1;
+                }
+                Rule::Global => {
+                    at.registers(1)?;
+                    if second as usize >= self.globals {
+                        return Err(FunctionRule::GlobalOutOfRange { pc, cell: second });
+                    }
+                }
+                Rule::Fuel => {
+                    if !self.metering.is_on() || second > MAX_CHARGE {
+                        return Err(FunctionRule::FuelCharge { pc });
+                    }
+                }
+                Rule::Return => {
+                    let count = at.fields[1] as u16;
+                    if !at.holds(0, usize::from(count)) {
+                        return Err(FunctionRule::ReturnOutOfRange { pc });
+                    }
+                    if count != function.results {
+                        return Err(FunctionRule::ReturnCount { pc, count });
+                    }
+                }
+                Rule::Unknown
+                | Rule::Offset
+                | Rule::Objects
+                | Rule::BranchTable
+                | Rule::Trap
+                | Rule::Call
+                | Rule::CallHost
+                | Rule::CallIndirect
+                | Rule::CallTable
+                | Rule::ReturnCall
+                | Rule::ReturnCallHost
+                | Rule::ReturnCallIndirect
+                | Rule::ReturnCallTable
+                | Rule::TableEntry
+                | Rule::TableSize
+                | Rule::OnTable
+                | Rule::TableCopy
+                | Rule::TableInit
+                | Rule::MemoryInit
+                | Rule::ElemDrop
+                | Rule::DataDrop => own = self.check_named(&at)?,
+            }
+            if own != 0 {
+                check_own(code, pc + 1)?;
+            }
+            last = Some(entry.rule);
+            pc += 1 + own;
         }
-        for pc in 0..len {
-            self.check_instruction(&function, pc)?;
-        }
-        let last = match function.code[len - 1] {
-            Instruction::Objects { .. } => len - 2,
-            _ => len - 1,
-        };
-        match function.code[last].family() {
-            Family::Br { .. }
-            | Family::ReturnCall { .. }
-            | Family::ReturnCallIndirect { .. }
-            | Family::ReturnCallTable { .. }
-            | Family::ReturnCallHost { .. }
-            | Family::Return { .. }
-            | Family::Trap { .. } => Ok(function),
-            Family::Const { .. }
-            | Family::Move { .. }
-            | Family::Move64 { .. }
-            | Family::Unary { .. }
-            | Family::Unary64 { .. }
-            | Family::Binary { .. }
-            | Family::Binary64 { .. }
-            | Family::Select { .. }
-            | Family::Select64 { .. }
-            | Family::Load { .. }
-            | Family::Store { .. }
-            | Family::Offset { .. }
-            | Family::MemorySize { .. }
-            | Family::MemoryGrow { .. }
-            | Family::MemoryCopy { .. }
-            | Family::MemoryFill { .. }
-            | Family::MemoryInit { .. }
-            | Family::TableGet { .. }
-            | Family::TableSet { .. }
-            | Family::TableSize { .. }
-            | Family::TableGrow { .. }
-            | Family::TableFill { .. }
-            | Family::TableCopy { .. }
-            | Family::TableInit { .. }
-            | Family::ElemDrop { .. }
-            | Family::DataDrop { .. }
-            | Family::Objects { .. }
-            | Family::Wide { .. }
-            | Family::GlobalGet { .. }
-            | Family::GlobalSet { .. }
-            | Family::BrEqz { .. }
-            | Family::BrNez { .. }
-            | Family::BrCmp { .. }
-            | Family::BrTable { .. }
-            | Family::Call { .. }
-            | Family::CallIndirect { .. }
-            | Family::CallTable { .. }
-            | Family::CallHost { .. }
-            | Family::HelperRoom { .. }
-            | Family::DivSRoom { .. }
-            | Family::Fuel { .. } => Err(FunctionRule::NoTerminator),
+        match last {
+            None => Err(FunctionRule::NoCode),
+            Some(rule) if rule.ends() => Ok(()),
+            Some(_) => Err(FunctionRule::NoTerminator),
         }
     }
 
-    fn check_instruction(&self, function: &Function, pc: usize) -> Result<(), FunctionRule> {
-        let Function {
-            results,
-            registers,
-            helpers,
-            code,
-            ..
-        } = function;
-        let instruction = code[pc];
-        let in_frame = |base: u16, words: usize| base as usize + words <= *registers as usize;
-        for (reg, ty, _) in instruction.operands() {
-            if !in_frame(reg, ty.words()) {
-                return Err(FunctionRule::RegisterOutOfRange { pc, reg });
+    /// Checks an instruction that names something of the module, or one of the rarer others, and
+    /// returns how many records behind it are its own.
+    fn check_named(&self, at: &At) -> Result<usize, FunctionRule> {
+        let (pc, number) = (at.pc, at.number);
+        let [a, b, c] = at.fields;
+        match at.entry.rule {
+            Rule::Unknown => {
+                // the lower half of the first word
+                let opcode = at.code[pc][0] as u16;
+                return Err(FunctionRule::UnknownOpcode { pc, opcode });
             }
-        }
-        if let Some(target) = instruction.target() {
-            match code.get(target as usize) {
-                None => return Err(FunctionRule::TargetOutOfRange { pc, target }),
-                Some(Instruction::Offset { .. } | Instruction::Objects { .. }) => {
-                    return Err(FunctionRule::TargetIsRecord { pc, target });
+            // each stands behind the instruction that it belongs to, which has passed over it
+            Rule::Offset => return Err(FunctionRule::StrayOffset { pc }),
+            Rule::Objects => return Err(FunctionRule::StrayObjects { pc }),
+            Rule::BranchTable => {
+                at.registers(1)?;
+                if number == 0 {
+                    return Err(FunctionRule::EmptyBranchTable { pc });
                 }
-                Some(_) => {}
-            }
-        }
-        let objects_follow = matches!(code.get(pc + 1), Some(Instruction::Objects { .. }));
-        if instruction.has_objects() && !objects_follow {
-            return Err(FunctionRule::MissingObjects { pc });
-        }
-        match instruction.family() {
-            Family::Return { base, count } => {
-                if !in_frame(base, count as usize) {
-                    return Err(FunctionRule::ReturnOutOfRange { pc });
-                }
-                if count != *results {
-                    return Err(FunctionRule::ReturnCount { pc, count });
-                }
-            }
-            Family::BrTable { len: 0, .. } => return Err(FunctionRule::EmptyBranchTable { pc }),
-            Family::BrTable { len: records, .. } => {
-                let records = code.get(pc + 1..pc + 1 + records as usize);
-                let is_br = |record: &Instruction| matches!(record, Instruction::Br { .. });
-                if !records.is_some_and(|records| records.iter().all(is_br)) {
+                let behind = &at.code[pc + 1..];
+                // they have their turn as jumps
+                let jumps = behind.get(..number as usize).is_some_and(|entries| {
+                    let mut rules = entries.iter().map(|&[first, _]| Entry::of(first).rule);
+                    rules.all(|rule| rule == Rule::Jump)
+                });
+                if !jumps {
                     return Err(FunctionRule::BranchTableRecords { pc });
                 }
             }
-            Family::Call { func, base } => {
-                let signature = self
-                    .functions
-                    .get(func as usize)
-                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
-                self.check_call(pc, *signature, base, in_frame)?;
+            Rule::Trap => {
+                if TrapCode::from_u32(a).is_none() {
+                    let code = a as u16;
+                    return Err(FunctionRule::UnknownTrapCode { pc, code });
+                }
             }
-            Family::CallIndirect { sig, base, .. } => {
+            Rule::Call => self.check_call(at, self.function(pc, number)?, 0)?,
+            Rule::CallHost => self.check_call(at, self.import(pc, number)?, 0)?,
+            Rule::CallIndirect => {
+                at.index(2)?;
                 self.check_table(pc, 0)?;
-                self.check_call(pc, sig, base, in_frame)?;
+                self.check_call(at, a, 1)?;
             }
-            Family::CallTable { sig, base, .. } => self.check_call(pc, sig, base, in_frame)?,
-            Family::CallHost { import, base } => {
-                let &Import { signature, .. } = self
-                    .imports
-                    .get(import as usize)
-                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
-                self.check_call(pc, signature, base, in_frame)?;
+            Rule::CallTable => {
+                at.index(2)?;
+                self.check_table(pc + 1, at.table_alone()?)?;
+                self.check_call(at, a, 1)?;
+                return Ok(1);
             }
-            Family::ReturnCall { func, base } => {
-                let signature = self
-                    .functions
-                    .get(func as usize)
-                    .ok_or(FunctionRule::CalleeOutOfRange { pc, func })?;
-                self.check_tail_call(pc, *signature, base, *results, in_frame)?;
+            Rule::ReturnCall => self.check_tail_call(at, self.function(pc, number)?, 0)?,
+            Rule::ReturnCallHost => {
+                let signature = self.import(pc, number)?;
+                self.check_tail_call(at, signature, 0)?;
+                self.check_window_at_start(at, signature)?;
             }
-            Family::ReturnCallIndirect { sig, base, .. } => {
+            Rule::ReturnCallIndirect => {
+                at.index(2)?;
                 self.check_table(pc, 0)?;
-                self.check_tail_call(pc, sig, base, *results, in_frame)?;
-                // as below, where the entry is an import
-                self.check_call(pc, sig, 0, in_frame)?;
+                self.check_tail_call(at, a, 1)?;
+                self.check_window_at_start(at, a)?;
             }
-            Family::ReturnCallTable { sig, base, .. } => {
-                self.check_tail_call(pc, sig, base, *results, in_frame)?;
-                self.check_call(pc, sig, 0, in_frame)?;
+            Rule::ReturnCallTable => {
+                at.index(2)?;
+                self.check_table(pc + 1, at.table_alone()?)?;
+                self.check_tail_call(at, a, 1)?;
+                self.check_window_at_start(at, a)?;
+                return Ok(1);
             }
-            Family::ReturnCallHost { import, base } => {
-                let &Import { signature, .. } = self
-                    .imports
-                    .get(import as usize)
-                    .ok_or(FunctionRule::ImportOutOfRange { pc, import })?;
-                self.check_tail_call(pc, signature, base, *results, in_frame)?;
-                // the host's window is the start of the frame
-                self.check_call(pc, signature, 0, in_frame)?;
+            Rule::TableEntry => {
+                at.registers(2)?;
+                self.check_table(pc, c)?;
             }
-            Family::GlobalGet { cell, .. } | Family::GlobalSet { cell, .. } => {
-                if cell as usize >= self.globals {
-                    return Err(FunctionRule::GlobalOutOfRange { pc, cell });
+            Rule::TableSize => {
+                at.registers(1)?;
+                self.check_table(pc, b)?;
+            }
+            Rule::OnTable => {
+                at.registers(3)?;
+                self.check_table(pc + 1, at.table_alone()?)?;
+                return Ok(1);
+            }
+            Rule::TableCopy => {
+                at.registers(3)?;
+                let (table, source) = at.objects()?;
+                self.check_table(pc + 1, table)?;
+                self.check_table(pc + 1, source)?;
+                return Ok(1);
+            }
+            Rule::TableInit => {
+                at.registers(3)?;
+                let (table, segment) = at.objects()?;
+                self.check_table(pc + 1, table)?;
+                check_segment(pc + 1, segment, self.element_segments)?;
+                return Ok(1);
+            }
+            Rule::MemoryInit => {
+                at.registers(3)?;
+                let (table, segment) = at.objects()?;
+                if table != 0 {
+                    return Err(FunctionRule::StrayObjects { pc: pc + 1 });
                 }
+                check_segment(pc + 1, segment, self.data_segments)?;
+                return Ok(1);
             }
-            Family::TableGet { table, .. }
-            | Family::TableSet { table, .. }
-            | Family::TableSize { table, .. } => self.check_table(pc, table.into())?,
-            Family::ElemDrop { segment } => check_segment(pc, segment, self.element_segments)?,
-            Family::DataDrop { segment } => check_segment(pc, segment, self.data_segments)?,
-            Family::Load { .. } | Family::Store { .. } => {
-                let offset_follows = matches!(code.get(pc + 1), Some(Instruction::Offset { .. }));
-                if instruction.is_long() && !offset_follows {
-                    return Err(FunctionRule::MissingOffset { pc });
-                }
-            }
-            Family::HelperRoom { calls, slots } => {
-                self.check_helper(pc, *helpers, Helpers { calls, slots })?;
-            }
-            Family::DivSRoom { slots, .. } => {
-                self.check_helper(pc, *helpers, Helpers { calls: 2, slots })?;
-            }
-            Family::Fuel { cost } => {
-                if !self.metering.is_on() || cost > MAX_CHARGE {
-                    return Err(FunctionRule::FuelCharge { pc });
-                }
-            }
-            Family::Offset { .. } => {
-                if pc == 0 || !code[pc - 1].is_long() {
-                    return Err(FunctionRule::StrayOffset { pc });
-                }
-            }
-            Family::Objects { table, source } => {
-                let user = pc.checked_sub(1).map(|user| code[user]);
-                let Some(user) = user.filter(Instruction::has_objects) else {
-                    return Err(FunctionRule::StrayObjects { pc });
-                };
-                self.check_objects(pc, user, table, source)?;
-            }
-            Family::Const { .. }
-            | Family::Move { .. }
-            | Family::Move64 { .. }
-            | Family::Unary { .. }
-            | Family::Unary64 { .. }
-            | Family::Binary { .. }
-            | Family::Binary64 { .. }
-            | Family::Select { .. }
-            | Family::Select64 { .. }
-            | Family::MemorySize { .. }
-            | Family::MemoryGrow { .. }
-            | Family::MemoryCopy { .. }
-            | Family::MemoryFill { .. }
-            | Family::MemoryInit { .. }
-            | Family::TableGrow { .. }
-            | Family::TableFill { .. }
-            | Family::TableCopy { .. }
-            | Family::TableInit { .. }
-            | Family::Wide { .. }
-            | Family::Br { .. }
-            | Family::BrEqz { .. }
-            | Family::BrNez { .. }
-            | Family::BrCmp { .. }
-            | Family::Trap { .. } => {}
+            Rule::ElemDrop => check_segment(pc, number, self.element_segments)?,
+            Rule::DataDrop => check_segment(pc, number, self.data_segments)?,
+            Rule::One
+            | Rule::Two
+            | Rule::Three
+            | Rule::Long
+            | Rule::Jump
+            | Rule::JumpIf
+            | Rule::Compare
+            | Rule::CompareImm
+            | Rule::Fuel
+            | Rule::Global
+            | Rule::Return => unreachable!("`check` has the rules of these"),
         }
-        Ok(())
+        Ok(0)
+    }
+
+    /// The signature of the module's own function `func`.
+    fn function(&self, pc: usize, func: u32) -> Result<u32, FunctionRule> {
+        match self.functions.get(func as usize) {
+            Some(function) => Ok(function.signature.into()),
+            None => Err(FunctionRule::CalleeOutOfRange { pc, func }),
+        }
+    }
+
+    /// The signature of the import `import`.
+    fn import(&self, pc: usize, import: u32) -> Result<u32, FunctionRule> {
+        match self.imports.get(import as usize) {
+            Some(import) => Ok(import.signature.into()),
+            None => Err(FunctionRule::ImportOutOfRange { pc, import }),
+        }
+    }
+
+    fn signature(&self, pc: usize, signature: u32) -> Result<&Signature, FunctionRule> {
+        // it stands in a field of 16 bits, there or in the head of a function or an import
+        self.signatures
+            .get(signature as usize)
+            .ok_or(FunctionRule::CallSignatureOutOfRange {
+                pc,
+                signature: signature as u16,
+            })
     }
 
     fn check_table(&self, pc: usize, table: u32) -> Result<(), FunctionRule> {
@@ -282,87 +435,61 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// The record at `pc` names what `user`, the instruction before it, works on, and zero for what
-    /// that has none of.
-    fn check_objects(
-        &self,
-        pc: usize,
-        user: Instruction,
-        table: u16,
-        source: u32,
-    ) -> Result<(), FunctionRule> {
-        match user {
-            Instruction::MemoryInit { .. } => {
-                if table != 0 {
-                    return Err(FunctionRule::StrayObjects { pc });
-                }
-                check_segment(pc, source, self.data_segments)
-            }
-            Instruction::TableInit { .. } => {
-                self.check_table(pc, table.into())?;
-                check_segment(pc, source, self.element_segments)
-            }
-            Instruction::TableCopy { .. } => {
-                self.check_table(pc, table.into())?;
-                self.check_table(pc, source)
-            }
-            _ if source == 0 => self.check_table(pc, table.into()),
-            _ => Err(FunctionRule::StrayObjects { pc }),
-        }
-    }
-
-    /// A module tests for a helper only if it is careful, and the function's `helpers`, which say
-    /// how far from the ends of the stacks no test is needed, cover the one tested for.
-    fn check_helper(&self, pc: usize, helpers: Helpers, one: Helpers) -> Result<(), FunctionRule> {
-        let covered = one.calls <= helpers.calls && one.slots <= helpers.slots;
-        if self.care != Care::Careful || !covered {
-            return Err(FunctionRule::Helper { pc });
+    /// The callee finds its params, and the caller its results, from the place in `window` on inside
+    /// the caller's frame.
+    fn check_call(&self, at: &At, signature: u32, window: usize) -> Result<(), FunctionRule> {
+        let types = self.signature(at.pc, signature)?;
+        if !at.holds(window, types.window_words()) {
+            return Err(FunctionRule::CallOutOfRange { pc: at.pc });
         }
         Ok(())
     }
 
-    /// The callee finds its params, and the caller its results, from `base` on inside the
-    /// caller's frame.
-    fn check_call(
-        &self,
-        pc: usize,
-        signature: u16,
-        base: u16,
-        in_frame: impl Fn(u16, usize) -> bool,
-    ) -> Result<(), FunctionRule> {
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
-        if !in_frame(base, types.window_words()) {
+    /// The callee of a tail call finds its params from the place in `window` on, and gives the
+    /// function's caller as many results as the function would.
+    fn check_tail_call(&self, at: &At, signature: u32, window: usize) -> Result<(), FunctionRule> {
+        let pc = at.pc;
+        let types = self.signature(pc, signature)?;
+        if !at.holds(window, types.param_words()) {
             return Err(FunctionRule::CallOutOfRange { pc });
         }
-        Ok(())
-    }
-
-    /// The callee of a tail call finds its params from `base` on, and gives the function's caller
-    /// as many `results` as the function would.
-    fn check_tail_call(
-        &self,
-        pc: usize,
-        signature: u16,
-        base: u16,
-        results: u16,
-        in_frame: impl Fn(u16, usize) -> bool,
-    ) -> Result<(), FunctionRule> {
-        let types = self
-            .signatures
-            .get(signature as usize)
-            .ok_or(FunctionRule::CallSignatureOutOfRange { pc, signature })?;
-        if !in_frame(base, types.param_words()) {
-            return Err(FunctionRule::CallOutOfRange { pc });
-        }
+        // the module check bounds the words of a signature
         let count = types.result_words() as u16;
-        if count != results {
+        if count != at.function.results {
             return Err(FunctionRule::ReturnCount { pc, count });
         }
         Ok(())
     }
+
+    /// The host as the callee of a tail call has its params and results at the start of the frame. A
+    /// callee out of a table can be of the host.
+    fn check_window_at_start(&self, at: &At, signature: u32) -> Result<(), FunctionRule> {
+        let types = self.signature(at.pc, signature)?;
+        if types.window_words() > usize::from(at.function.registers) {
+            return Err(FunctionRule::CallOutOfRange { pc: at.pc });
+        }
+        Ok(())
+    }
+}
+
+/// Which of its zeros the instruction does not have.
+#[cold]
+fn unused_or_unaligned(at: &At) -> FunctionRule {
+    let pc = at.pc;
+    match at.entry.unaligned(at.fields) {
+        Some(distance) => FunctionRule::UnalignedRegister { pc, distance },
+        None => FunctionRule::UnusedField { pc },
+    }
+}
+
+/// The unused fields of the record at `pc`, which belongs to the instruction before it, are zero.
+fn check_own(code: &[Record], pc: usize) -> Result<(), FunctionRule> {
+    let [first, second] = code[pc];
+    let [first_zeros, second_zeros] = Entry::of(first).zeros;
+    if first & first_zeros | second & second_zeros != 0 {
+        return Err(FunctionRule::UnusedField { pc });
+    }
+    Ok(())
 }
 
 fn check_segment(pc: usize, segment: u32, segments: usize) -> Result<(), FunctionRule> {

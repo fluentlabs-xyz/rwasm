@@ -1,7 +1,6 @@
 mod fuel;
 mod function;
 mod operator;
-mod stacks;
 #[cfg(test)]
 mod tests;
 
@@ -9,16 +8,15 @@ use crate::{
     compiler::compiled_expr::CompiledExpr,
     v2::{
         module::{
-            reference, Body, Care, DataSegment, Entry, Import, Memory, Parts, Segment, Signature,
-            Table,
+            reference, Body, Compiled, DataSegment, Entry, EntryType, Import, Memory, Parts,
+            Segment, Signature, Source, Table,
         },
-        Error, FuelConfig, Helpers, HostSchedule, Instruction, Metering, Module, ValueType,
-        WasmType,
+        Error, FuelConfig, HostSchedule, Instruction, Metering, Module, ValueType, WasmType,
     },
     CompilationConfig, FuncRef, ImportLinker, ImportName, TrapCode, N_BYTES_PER_MEMORY_PAGE,
     N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
-use alloc::{format, vec, vec::Vec};
+use alloc::{borrow::ToOwned, format, vec, vec::Vec};
 use function::FunctionTranslator;
 use hashbrown::HashMap;
 use wasmparser::{
@@ -28,19 +26,11 @@ use wasmparser::{
     TypeRef, TypeSectionReader, ValType, ValidPayload, Validator,
 };
 
-/// What the code does about the helpers v1 calls for the i64 operators it has no instructions for.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum HelperCalls {
-    /// As in a [`Care::Plain`] module.
-    #[default]
-    Untested,
-    /// As in a [`Care::Careful`] one.
-    Tested,
-    /// v1's test setting `code_snippets` off: a function takes no more of v1's stacks than its
-    /// own frame.
-    #[cfg(any(test, feature = "v2-testgen"))]
-    Inlined,
-}
+/// The most types that a module declares, equal ones counted each.
+pub const MAX_TYPES: u32 = 4096;
+
+/// The custom section with what a deployment hands to the constructor of the contract.
+const CONSTRUCTOR_PARAMS_SECTION: &str = "input";
 
 /// The most instructions of a function with compare-branches: their `u16` target reaches every one
 /// of them.
@@ -49,8 +39,7 @@ const MAX_JOINED: usize = 1 << 16;
 /// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
 /// translates every function into at most `code_limit` instructions in all; `import_linker`
 /// resolves the imported ones, and one that is exported for the `entry` gets a function around it.
-/// With `fuel` the module charges for what it runs. v1's compiler then says how much of its value
-/// stack each function takes, and refuses what it refuses.
+/// With `fuel` the module charges for what it runs.
 pub(crate) fn compile(
     wasm: &[u8],
     entry: Entry<'_>,
@@ -58,40 +47,42 @@ pub(crate) fn compile(
     code_limit: u32,
     import_linker: &ImportLinker,
     fuel: Option<FuelConfig>,
-    helper_calls: HelperCalls,
-) -> Result<Module, Error> {
+    source: Source,
+) -> Result<Compiled, Error> {
     let features = CompilationConfig::default().wasm_features();
     let mut validator = Validator::new_with_features(features);
     let mut parser = Parser::new(0);
     parser.set_features(features);
-    let names = match &entry {
-        Entry::Named(name) => core::slice::from_ref(name),
-        Entry::AnyOf(names) => names,
-    };
-    let mut entries = vec![None; names.len()];
+    let slots = slots(entry);
+    let mut entries = vec![None; slots.len()];
     let mut allocations = FuncValidatorAllocations::default();
     let mut declarations = Declarations {
         fuel,
-        helper_calls,
         ..Declarations::default()
     };
     let mut parts = Parts {
-        care: match helper_calls {
-            HelperCalls::Untested => Care::Plain,
-            HelperCalls::Tested => Care::Careful,
-            #[cfg(any(test, feature = "v2-testgen"))]
-            HelperCalls::Inlined => Care::Plain,
-        },
         metering: match fuel {
             None => Metering::Off,
             Some(fuel) if fuel.bulk_operations => Metering::OperatorsAndBulk,
             Some(_) => Metering::Operators,
         },
+        source: match source {
+            Source::LeftOut => Vec::new(),
+            Source::Included => wasm.to_vec(),
+        },
         ..Parts::default()
     };
+    let mut constructor_params = Vec::new();
     let mut code_left = code_limit as usize;
     for payload in parser.parse_all(wasm) {
         let payload = payload?;
+        if let Payload::TypeSection(section) = &payload {
+            // the validator reserves room for as many as the section says
+            let types = section.count();
+            if types > MAX_TYPES {
+                return Err(Error::TooManyTypes { types });
+            }
+        }
         let valid = validator.payload(&payload)?;
         match &payload {
             Payload::TypeSection(section) => declarations.read_types(section)?,
@@ -117,35 +108,40 @@ pub(crate) fn compile(
             Payload::ExportSection(section) => {
                 for export in section.clone() {
                     let export = export?;
-                    let names = names.iter().zip(&mut entries);
-                    for (_, entry) in names.filter(|(&name, _)| {
-                        export.kind == ExternalKind::Func && export.name == name
+                    let slots = slots.iter().zip(&mut entries);
+                    for (_, entry) in slots.filter(|(slot, _)| {
+                        export.kind == ExternalKind::Func && export.name == slot.name
                     }) {
                         *entry = Some(export.index);
                     }
                 }
             }
+            Payload::CustomSection(section) if section.name() == CONSTRUCTOR_PARAMS_SECTION => {
+                constructor_params = section.data().to_vec();
+            }
             _ => {}
         }
         if let ValidPayload::Func(to_validate, body) = valid {
-            let signature = declarations.signature_of_function(to_validate.index);
+            let index = to_validate.index;
+            let signature = declarations.signature_of_function(index);
             let mut translate = |joins| {
                 let to_validate = FuncToValidate {
                     resources: to_validate.resources.clone(),
                     ..to_validate
                 };
                 let mut validator = to_validate.into_validator(core::mem::take(&mut allocations));
-                let function = FunctionTranslator::new(&declarations, signature, code_left, joins)
-                    .translate(&mut validator, &body);
+                let function =
+                    FunctionTranslator::new(&declarations, index, signature, code_left, joins)
+                        .translate(&mut validator, &body);
                 allocations = validator.into_allocations();
                 function
             };
-            let (function, counted) = match translate(true) {
-                Ok(joined) if joined.0.code.len() <= MAX_JOINED => joined,
+            let function = match translate(true) {
+                Ok(joined) if joined.code.len() <= MAX_JOINED => joined,
                 Ok(_) | Err(Error::TargetOutOfReach { .. }) => translate(false)?,
                 Err(err) => return Err(err),
             };
-            code_left -= counted;
+            code_left -= function.code.len();
             parts.functions.push(function);
         }
     }
@@ -154,7 +150,13 @@ pub(crate) fn compile(
     }
     // the functions around imports, each with the import
     let mut around = Vec::new();
-    for entry in entries {
+    for (slot, entry) in slots.iter().zip(entries) {
+        if let Some(index) = entry {
+            let signature = declarations.signature_of_function(index);
+            if !slot.takes(&declarations.signatures[usize::from(signature)]) {
+                return Err(Error::EntryType(slot.name.to_owned()));
+            }
+        }
         let entry = entry.map(|index| {
             declarations.own_function(index).unwrap_or_else(|| {
                 around.push(index);
@@ -165,33 +167,63 @@ pub(crate) fn compile(
     }
     parts.signatures = declarations.signatures;
     parts.imports = declarations.imports;
-    let v1 = stacks::config(entry, page_limit, code_limit, import_linker, fuel).with_code_snippets(
-        match helper_calls {
-            HelperCalls::Untested | HelperCalls::Tested => true,
-            #[cfg(any(test, feature = "v2-testgen"))]
-            HelperCalls::Inlined => false,
-        },
-    );
-    stacks::set_rooms(&mut parts, wasm, v1)?;
+    if around.len() > code_left {
+        return Err(Error::ModuleTooLarge);
+    }
     for import in around {
         parts.functions.push(around_import(&parts, import));
     }
-    Ok(Module::from_parts(parts)?)
+    Ok(Compiled {
+        module: Module::from_parts(&parts)?,
+        constructor_params,
+    })
+}
+
+/// A function that the module can be entered by.
+struct Slot<'a> {
+    name: &'a str,
+    /// The types that it can have, or `None` where it is any one of numbers.
+    types: Option<&'a [EntryType<'a>]>,
+}
+
+impl Slot<'_> {
+    fn takes(&self, signature: &Signature) -> bool {
+        let (params, results) = (signature.params(), signature.results());
+        match self.types {
+            Some(types) => types.contains(&(params, results)),
+            None => params.iter().chain(results).all(|ty| match ty {
+                WasmType::I32 | WasmType::I64 | WasmType::F32 | WasmType::F64 => true,
+                WasmType::FuncRef | WasmType::ExternRef => false,
+            }),
+        }
+    }
+}
+
+fn slots(entry: Entry<'_>) -> Vec<Slot<'_>> {
+    const NOTHING: &[EntryType] = &[(&[], &[])];
+    let slot = |name, types| Slot { name, types };
+    match entry {
+        Entry::Named(name) => vec![slot(name, None)],
+        Entry::AnyOf(names) => names
+            .iter()
+            .map(|&name| slot(name, Some(NOTHING)))
+            .collect(),
+        Entry::Typed(slots) => slots
+            .iter()
+            .map(|&(name, types)| slot(name, Some(types)))
+            .collect(),
+    }
 }
 
 /// A function that is no more than a call of the import: what v1 has for each of them, so nothing
 /// is charged here.
 fn around_import(parts: &Parts, import: u32) -> Body {
-    let Import {
-        signature, room, ..
-    } = parts.imports[import as usize];
+    let signature = parts.imports[import as usize].signature;
     Body {
         signature,
         locals: 0,
         // the module check bounds the words of a signature
         registers: parts.signatures[usize::from(signature)].window_words() as u16,
-        room,
-        helpers: Helpers::default(),
         code: vec![Instruction::ReturnCallHost { import, base: 0 }],
     }
 }
@@ -210,7 +242,6 @@ struct Declarations {
     /// The bytes the memory can have by its declaration alone, whatever the page limit.
     memory_bytes: u64,
     fuel: Option<FuelConfig>,
-    helper_calls: HelperCalls,
 }
 
 /// How code reads a Wasm global.
@@ -233,9 +264,8 @@ impl Declarations {
                 self.signatures.push(signature);
                 self.signatures.len() - 1
             });
-            let index = u16::try_from(index)
-                .map_err(|_| Error::Unsupported("more than 65536 signatures"))?;
-            self.type_signatures.push(index);
+            // there are at most `MAX_TYPES`
+            self.type_signatures.push(index as u16);
         }
         Ok(())
     }
@@ -282,8 +312,6 @@ impl Declarations {
                 signature,
                 params_cost,
                 schedule,
-                // v1's compiler gives it once the whole module is translated
-                room: 0,
             });
             self.functions.push(ty);
         }

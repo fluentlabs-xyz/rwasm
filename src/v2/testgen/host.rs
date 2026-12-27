@@ -8,6 +8,7 @@ use crate::{
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use num_traits::FromPrimitive;
+use wasmparser::{FuncType, Parser, Payload, TypeRef};
 use ValType::{F32, F64, I32, I64};
 
 /// What the host keeps from call to call.
@@ -156,6 +157,46 @@ pub fn import_linker() -> ImportLinker {
             function.params,
             function.results,
         );
+    }
+    linker
+}
+
+/// A linker that knows whatever `wasm` imports, by the place among its imports and free of charge. The
+/// types that it names are never freed.
+///
+/// # Panics
+///
+/// If `wasm` is no module, or imports anything but functions.
+pub fn linker_of(wasm: &[u8]) -> ImportLinker {
+    let mut linker = ImportLinker::default();
+    let mut types = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload.expect("the Wasm is a module") {
+            Payload::TypeSection(section) => {
+                let all = section.into_iter_err_on_gc_types();
+                types.extend(all.map(|ty| ty.expect("the types are those of functions")));
+            }
+            Payload::ImportSection(section) => {
+                for (id, import) in (0u32..).zip(section.into_imports()) {
+                    let import = import.expect("the imports can be read");
+                    let TypeRef::Func(ty) = import.ty else {
+                        panic!("{} is no function", import.name);
+                    };
+                    let ty: &FuncType = &types[ty as usize];
+                    let leak = |types: &[ValType]| -> &'static [ValType] {
+                        Vec::leak(types.to_vec())
+                    };
+                    linker.insert_function(
+                        ImportName::new(import.module, import.name),
+                        id,
+                        SyscallFuelParams::default(),
+                        leak(ty.params()),
+                        leak(ty.results()),
+                    );
+                }
+            }
+            _ => {}
+        }
     }
     linker
 }
