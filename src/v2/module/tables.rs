@@ -66,9 +66,8 @@ impl Module {
         let place = reference.checked_sub(1)?;
         match place.checked_sub(self.parts.imports.len() as u32) {
             None => Some(Callee::Import(place)),
-            Some(function) => {
-                ((function as usize) < self.parts.functions.len()).then_some(Callee::Function(function))
-            }
+            Some(function) => ((function as usize) < self.parts.functions.len())
+                .then_some(Callee::Function(function)),
         }
     }
 

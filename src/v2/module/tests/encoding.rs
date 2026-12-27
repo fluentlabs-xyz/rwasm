@@ -278,7 +278,8 @@ fn v1_refuses_a_v2_binary() {
     );
 }
 
-/// The largest code lengths: neither their sum nor it times eight may wrap, also on a 32-bit machine.
+/// The largest code lengths: neither their sum nor it times eight may wrap, also on a 32-bit
+/// machine.
 #[test]
 fn code_lengths_beyond_the_bytes_end_the_decoding() {
     let bytes = compile(
@@ -326,7 +327,8 @@ fn a_module_decodes_at_every_address() {
 
 #[test]
 fn a_module_with_its_source_is_the_same_but_for_that() {
-    let wasm = wat::parse_str(r#"(module (func (export "main") nop) (@custom "input" "abc"))"#).unwrap();
+    let wasm =
+        wat::parse_str(r#"(module (func (export "main") nop) (@custom "input" "abc"))"#).unwrap();
     let compile = |source| {
         Module::compile(
             &wasm,
@@ -422,9 +424,9 @@ fn a_changed_byte_of_a_large_module_is_refused_or_kept() {
     }
 }
 
-/// A module that differs for the same Wasm is another output of the compiler, and the version byte names
-/// that: whoever changes the hash of the output alone raises [`RWASM_VERSION_V2`] to the next free number.
-/// Other programs in the corpus change that of the programs too, and are no reason to.
+/// A module that differs for the same Wasm is another output of the compiler, and the version byte
+/// names that: whoever changes the hash of the output alone raises [`RWASM_VERSION_V2`] to the next
+/// free number. Other programs in the corpus change that of the programs too, and are no reason to.
 #[test]
 fn the_version_names_the_output_of_the_compiler() {
     let (mut programs, mut output) = (Keccak::v256(), Keccak::v256());
@@ -442,8 +444,17 @@ fn the_version_names_the_output_of_the_compiler() {
         let hex = bytes.iter().map(|byte| format!("{byte:02x}"));
         hex.collect::<String>()
     };
-    assert_eq!(hex(programs), "c71a8a81b3810927cff07875435748e3f54f9f577de1f9644a4055fb83dc7c26");
-    assert_eq!((RWASM_VERSION_V2, &hex(output)[..]), (0x02, "4e3892024f4e50d3fe93d6d6fdbd4f5ae099a3462371d68fc252134e899ec2a7"));
+    assert_eq!(
+        hex(programs),
+        "c71a8a81b3810927cff07875435748e3f54f9f577de1f9644a4055fb83dc7c26"
+    );
+    assert_eq!(
+        (RWASM_VERSION_V2, &hex(output)[..]),
+        (
+            0x02,
+            "4e3892024f4e50d3fe93d6d6fdbd4f5ae099a3462371d68fc252134e899ec2a7"
+        )
+    );
 }
 
 /// One module for each rule, and the error names it.

@@ -69,8 +69,8 @@ fn stage() -> Stage {
     }
 }
 
-/// A part of what `verdicts` holds against the release, which also knows the largest numbers, and every
-/// module that breaks one rule, by the rule's name.
+/// A part of what `verdicts` holds against the release, which also knows the largest numbers, and
+/// every module that breaks one rule, by the rule's name.
 #[test]
 fn a_32_bit_machine_gives_the_same_verdicts() {
     let guest = Guest::new();

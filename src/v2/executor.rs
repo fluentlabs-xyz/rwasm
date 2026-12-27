@@ -19,8 +19,8 @@ use registers::{Position, Registers};
 use run::{run, Caller, Observer, Uncounted};
 use tables::Tables;
 
-/// A module's state: its memory, its globals, its tables, its fuel and the host's data `T`, which persist
-/// from run to run, and where a paused run goes on.
+/// A module's state: its memory, its globals, its tables, its fuel and the host's data `T`, which
+/// persist from run to run, and where a paused run goes on.
 ///
 /// It shares its module, so whoever brought the bytes of one can drop them, also while a run waits.
 pub struct Instance<T = ()> {
@@ -45,8 +45,8 @@ pub struct InstanceConfig<'a> {
     /// Whether the instance stays for long after its run. It then leaves the kept buffers of ended
     /// memories, which only the feature `proved-interpreter` has, to those that come and go.
     pub is_lasting: bool,
-    /// Where the memory comes from, if a slot of this pool can hold it. Without a pool, or where that
-    /// has no slot for it, the memory is one of its own; no result depends on it.
+    /// Where the memory comes from, if a slot of this pool can hold it. Without a pool, or where
+    /// that has no slot for it, the memory is one of its own; no result depends on it.
     #[cfg(all(feature = "memory-pool", unix))]
     pub memory_pool: Option<&'a crate::MemoryPool>,
     #[cfg(not(all(feature = "memory-pool", unix)))]
@@ -82,7 +82,8 @@ impl Counts {
     }
 }
 
-/// A host call that has not returned yet. `calls` is as if a function had been entered in its place.
+/// A host call that has not returned yet. `calls` is as if a function had been entered in its
+/// place.
 #[derive(Debug, Clone, Copy)]
 struct Pause {
     /// Where its results belong.
@@ -195,8 +196,8 @@ impl<T> Instance<T> {
     }
 
     /// Runs the function of `entry`, a place among [`Module::entries`], on `params` and writes its
-    /// results into `results`, both as words: an i64 is two, the low one first. Where the run pauses,
-    /// [`Instance::resume`] writes them.
+    /// results into `results`, both as words: an i64 is two, the low one first. Where the run
+    /// pauses, [`Instance::resume`] writes them.
     ///
     /// The memory, the globals, the tables, the fuel and the host's data are as the last run left
     /// them, a trapped one included; every register of the entry function but the params starts at
@@ -205,9 +206,9 @@ impl<T> Instance<T> {
     /// # Errors
     ///
     /// [`Error::Paused`] while a run waits to be resumed; [`Error::NoEntry`] for an entry that the
-    /// module was not compiled with; [`Error::ParamCount`] or [`Error::ResultCount`] when the slices do
-    /// not match the entry function's signature. All these before anything runs. [`Error::Trap`] when
-    /// execution traps or a host call fails, with the handler's code.
+    /// module was not compiled with; [`Error::ParamCount`] or [`Error::ResultCount`] when the
+    /// slices do not match the entry function's signature. All these before anything runs.
+    /// [`Error::Trap`] when execution traps or a host call fails, with the handler's code.
     pub fn execute(
         &mut self,
         entry: usize,
@@ -281,20 +282,21 @@ impl<T> Instance<T> {
             pc: 0,
             frame: Position::START,
         };
-        // SAFETY: a function of the module begins there, its frame was just made, and no run that ended
-        // leaves a caller behind.
+        // SAFETY: a function of the module begins there, its frame was just made, and no run that
+        // ended leaves a caller behind.
         let outcome = unsafe { run(self, start, observer) };
         self.finish(outcome, results)
     }
 
     /// Goes on with a paused run as if its host call had returned `returned`, words as those of
-    /// [`Instance::execute`], and writes the results of the entry function into `results` where it ends.
+    /// [`Instance::execute`], and writes the results of the entry function into `results` where it
+    /// ends.
     ///
     /// # Errors
     ///
-    /// [`Error::NotPaused`] where no run waits; [`Error::HostResultCount`] or [`Error::ResultCount`] when
-    /// the slices do not match the signature of the import or of the entry function. The run then still
-    /// waits. [`Error::Trap`] as for [`Instance::execute`].
+    /// [`Error::NotPaused`] where no run waits; [`Error::HostResultCount`] or
+    /// [`Error::ResultCount`] when the slices do not match the signature of the import or of the
+    /// entry function. The run then still waits. [`Error::Trap`] as for [`Instance::execute`].
     pub fn resume(
         &mut self,
         returned: &[UntypedValue],
@@ -322,8 +324,8 @@ impl<T> Instance<T> {
         let outcome = match self.calls.pop() {
             // the call was the last thing that the entry function did
             None => Ok(Outcome::Ended),
-            // SAFETY: `run` put it on the list as where a call goes on, with everything below it, and
-            // neither the registers nor the module have changed since.
+            // SAFETY: `run` put it on the list as where a call goes on, with everything below it,
+            // and neither the registers nor the module have changed since.
             Some(caller) => unsafe { run(self, caller, &mut Uncounted) },
         };
         self.finish(outcome, results)
@@ -338,8 +340,8 @@ impl<T> Instance<T> {
         })
     }
 
-    /// Hands over the results of a run that ended. What it needed beside them is given up, unless it
-    /// paused.
+    /// Hands over the results of a run that ended. What it needed beside them is given up, unless
+    /// it paused.
     fn finish(
         &mut self,
         outcome: Result<Outcome, TrapCode>,
@@ -450,8 +452,8 @@ impl<T> StoreTr<T> for Instance<T> {
     }
 }
 
-/// A memory without pages. Whoever grows it from there gets a buffer that an ended memory left, where
-/// such are kept.
+/// A memory without pages. Whoever grows it from there gets a buffer that an ended memory left,
+/// where such are kept.
 fn empty_memory(limit: Pages, config: &InstanceConfig<'_>) -> GlobalMemory {
     #[cfg(all(feature = "memory-pool", unix))]
     if let Some(lease) = config

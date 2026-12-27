@@ -93,14 +93,23 @@ fn the_host_chooses_the_entry() {
           (func (export "main") (param i32) (result i32) i32.const 0 i32.load local.get 0 i32.add))"#,
     )
     .unwrap();
-    let entries = Entry::Typed(&[("main", &[(&[WasmType::I32], &[WasmType::I32])]), ("deploy", &[(&[], &[])])]);
+    let entries = Entry::Typed(&[
+        ("main", &[(&[WasmType::I32], &[WasmType::I32])]),
+        ("deploy", &[(&[], &[])]),
+    ]);
     let linker = ImportLinker::default();
     let compiled = Module::compile(&wasm, entries, 1, 99, &linker, None, Source::LeftOut);
     let mut instance = Instance::new(compiled.unwrap().module);
     let mut one = [UntypedValue::default()];
-    assert_eq!(instance.execute(0, &untyped(&[1]), &mut one).unwrap(), Outcome::Ended);
+    assert_eq!(
+        instance.execute(0, &untyped(&[1]), &mut one).unwrap(),
+        Outcome::Ended
+    );
     assert_eq!(typed(&one), [1]);
     assert_eq!(instance.execute(1, &[], &mut []).unwrap(), Outcome::Ended);
-    assert_eq!(instance.execute(0, &untyped(&[1]), &mut one).unwrap(), Outcome::Ended);
+    assert_eq!(
+        instance.execute(0, &untyped(&[1]), &mut one).unwrap(),
+        Outcome::Ended
+    );
     assert_eq!(typed(&one), [8]);
 }

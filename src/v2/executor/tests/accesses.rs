@@ -203,10 +203,16 @@ fn host(
 impl Subject {
     fn run(&self, frame: &[u32; FRAME]) -> End {
         let mut instance =
-            Instance::with_fuel_limit(self.module.clone(), Vec::new(), host, Some(1 << 40)).unwrap();
+            Instance::with_fuel_limit(self.module.clone(), Vec::new(), host, Some(1 << 40))
+                .unwrap();
         // below `execute`, which gives up the registers in the end
         let mut counts = Counts {
-            executed: self.module.functions().iter().map(|it| vec![0; self.module.code(it).len()]).collect(),
+            executed: self
+                .module
+                .functions()
+                .iter()
+                .map(|it| vec![0; self.module.code(it).len()])
+                .collect(),
             entries: vec![0; self.module.functions().len()],
         };
         instance.registers.start(FRAME as u16);
@@ -219,7 +225,8 @@ impl Subject {
         };
         // SAFETY: function 0 begins there, and its frame was just made.
         let trap = unsafe { run(&mut instance, start, &mut counts) }.err();
-        let mut registers = |words: usize| instance.registers.window(Position::START, words).to_vec();
+        let mut registers =
+            |words: usize| instance.registers.window(Position::START, words).to_vec();
         End {
             trap,
             frame: (trap.is_none() && self.returns.is_none()).then(|| registers(FRAME)),

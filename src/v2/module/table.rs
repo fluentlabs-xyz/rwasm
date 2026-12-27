@@ -106,8 +106,8 @@ impl Rule {
 /// The table's entry for an opcode.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Entry {
-    /// The bits of the two words of a record that have to be zero: of a field that is not used all of
-    /// them, of a place those below a whole register.
+    /// The bits of the two words of a record that have to be zero: of a field that is not used all
+    /// of them, of a place those below a whole register.
     pub(super) zeros: Record,
     /// The bytes from the place in each field on that have to lie in the frame.
     pub(super) reach: [u8; 3],

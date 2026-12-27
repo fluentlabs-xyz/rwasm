@@ -133,9 +133,14 @@ impl Reached {
     }
 }
 
-/// Runs `input` with a host that answers no call before it has seen the run wait, from stored bytes that
-/// are gone by then.
-fn run_with_pauses(module: &Module, input: &[i32], limit: Option<u64>, reached: &mut Reached) -> Option<Left> {
+/// Runs `input` with a host that answers no call before it has seen the run wait, from stored bytes
+/// that are gone by then.
+fn run_with_pauses(
+    module: &Module,
+    input: &[i32],
+    limit: Option<u64>,
+    reached: &mut Reached,
+) -> Option<Left> {
     let mut stored = Some(module.encode());
     let decoded = Module::decode(stored.as_ref().unwrap()).unwrap();
     let mut instance =
@@ -179,7 +184,8 @@ const EVERY_CHARGE: FuelConfig = FuelConfig {
     host_schedules: true,
 };
 
-/// Each program with all its fuel, and with a part of what it takes, which may not do for its memory.
+/// Each program with all its fuel, and with a part of what it takes, which may not do for its
+/// memory.
 #[test]
 fn a_run_that_waits_at_every_host_call_ends_as_one_that_does_not() {
     let mut reached = Reached::default();
@@ -204,7 +210,11 @@ fn a_run_that_waits_at_every_host_call_ends_as_one_that_does_not() {
         }
     };
     for case in corpus::host_cases() {
-        compare(&case.name, &wat::parse_str(&case.wat).unwrap(), &case.inputs);
+        compare(
+            &case.name,
+            &wat::parse_str(&case.wat).unwrap(),
+            &case.inputs,
+        );
     }
     for seed in 0..100 {
         let program = generate_with_host(seed);
@@ -238,7 +248,10 @@ fn an_event_that_does_not_fit_the_state_changes_nothing() {
     let mut instance = Instance::with_host(compile_wat(SPLIT), Waiting::default(), postpone);
     let mut one = [UntypedValue::default()];
     let three = untyped(&[10, 20, 0]);
-    assert!(matches!(instance.resume(&three, &mut one), Err(Error::NotPaused)));
+    assert!(matches!(
+        instance.resume(&three, &mut one),
+        Err(Error::NotPaused)
+    ));
     let entered = instance.execute(0, &untyped(&[7]), &mut one);
     assert_eq!(entered.unwrap(), Outcome::Paused);
 
@@ -272,7 +285,10 @@ fn an_event_that_does_not_fit_the_state_changes_nothing() {
     assert_eq!(instance.resume(&three, &mut one).unwrap(), Outcome::Ended);
     assert_eq!(typed(&one), [36]);
     assert!(!instance.is_paused());
-    assert!(matches!(instance.resume(&three, &mut one), Err(Error::NotPaused)));
+    assert!(matches!(
+        instance.resume(&three, &mut one),
+        Err(Error::NotPaused)
+    ));
 }
 
 /// A run that ends in a trap behind a pause leaves nothing that the next one could meet.
@@ -285,11 +301,17 @@ fn an_instance_is_ready_after_a_trap_behind_a_pause() {
     );
     let mut instance = Instance::with_host(module, Waiting::default(), postpone);
     let mut one = [UntypedValue::default()];
-    for (divisor, end) in [(0, Err(TrapCode::IntegerDivisionByZero)), (4, Ok(Outcome::Ended))] {
+    for (divisor, end) in [
+        (0, Err(TrapCode::IntegerDivisionByZero)),
+        (4, Ok(Outcome::Ended)),
+    ] {
         let entered = instance.execute(0, &untyped(&[divisor]), &mut one);
         assert_eq!(entered.unwrap(), Outcome::Paused);
         let resumed = instance.resume(&untyped(&[40]), &mut one);
-        assert_eq!(resumed.map_err(|error| format!("{error}")), end.map_err(|trap| format!("{trap}")));
+        assert_eq!(
+            resumed.map_err(|error| format!("{error}")),
+            end.map_err(|trap| format!("{trap}"))
+        );
         assert!(!instance.is_paused());
     }
     assert_eq!(typed(&one), [10]);

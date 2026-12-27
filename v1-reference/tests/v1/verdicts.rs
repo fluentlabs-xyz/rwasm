@@ -1,4 +1,5 @@
-//! The check of a module against the one that the release has for the same code: one verdict for each.
+//! The check of a module against the one that the release has for the same code: one verdict for
+//! each.
 
 use rwasm::v2::Module;
 use std::{
@@ -62,9 +63,10 @@ fn verdicts() -> BTreeMap<u16, Verdicts> {
     all.into_inner().unwrap()
 }
 
-/// Exempt are the operations that today's form does not have. That a register lies on no whole one, or a
-/// frame does not fit the window, the release cannot say: `the_check_takes_no_place_between_two_registers`
-/// and the broken modules of rWasm's own tests are about those.
+/// Exempt are the operations that today's form does not have. That a register lies on no whole one,
+/// or a frame does not fit the window, the release cannot say:
+/// `the_check_takes_no_place_between_two_registers` and the broken modules of rWasm's own tests are
+/// about those.
 #[test]
 fn a_piece_of_code_is_taken_as_by_the_check_of_the_release() {
     let mut all = verdicts();

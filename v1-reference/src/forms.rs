@@ -1,6 +1,6 @@
-//! Modules of hand-made records in both stored forms: that of the release, where a register stands by its
-//! number, and today's, where it stands by its distance in bytes. The writers share nothing with the
-//! encoders of either.
+//! Modules of hand-made records in both stored forms: that of the release, where a register stands
+//! by its number, and today's, where it stands by its distance in bytes. The writers share nothing
+//! with the encoders of either.
 
 /// An opcode and its three fields, registers by their numbers.
 pub type Record = [u16; 4];
@@ -21,8 +21,8 @@ pub struct Stage {
     pub functions: Vec<(u16, u16, Vec<Record>)>,
 }
 
-/// Which of the three fields of a record names a place in the frame, by the numbers of the opcodes as the
-/// stored form has them. Of an opcode that no instruction has, none.
+/// Which of the three fields of a record names a place in the frame, by the numbers of the opcodes
+/// as the stored form has them. Of an opcode that no instruction has, none.
 pub fn places(opcode: u16) -> [bool; 3] {
     match opcode {
         0x01 | 0x81..=0x84 | 0x86 | 0x88 | 0x8b | 0x8c | 0x8e | 0x0a | 0x0c | 0x142 => {
@@ -47,7 +47,8 @@ pub fn places(opcode: u16) -> [bool; 3] {
     }
 }
 
-/// The two operations of the release that test for the room of helpers, which today's form does not have.
+/// The two operations of the release that test for the room of helpers, which today's form does not
+/// have.
 pub fn is_of_helpers(opcode: u16) -> bool {
     matches!(opcode, 0x08 | 0x09)
 }

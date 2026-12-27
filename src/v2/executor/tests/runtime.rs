@@ -100,7 +100,11 @@ fn a_host_charge_takes_any_amount_up_to_what_is_left() {
         let taken = amount <= *limit;
         assert_eq!(end.is_ok(), taken, "{input:?} under {limit}");
         let consumed = if taken { amount } else { 0 };
-        assert_eq!(instance.fuel_consumed(), consumed, "{input:?} under {limit}");
+        assert_eq!(
+            instance.fuel_consumed(),
+            consumed,
+            "{input:?} under {limit}"
+        );
     }
 }
 

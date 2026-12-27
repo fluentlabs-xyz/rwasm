@@ -24,8 +24,8 @@ fn programs(case: &corpus::Case) -> (Vec<String>, usize) {
     (differences.into_iter().map(name).collect(), further)
 }
 
-/// The programs whose stack ends are there too: where version 1 has no room left version 2 may have some,
-/// never the other way round.
+/// The programs whose stack ends are there too: where version 1 has no room left version 2 may have
+/// some, never the other way round.
 #[test]
 fn the_corpus_runs_as_on_v1() {
     let mut failures = Vec::new();

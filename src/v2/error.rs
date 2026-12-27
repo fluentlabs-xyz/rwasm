@@ -319,7 +319,10 @@ impl fmt::Display for Error {
                 write!(f, "entry returns {expected} result words, {given} given")
             }
             Self::HostResultCount { expected, given } => {
-                write!(f, "host call returns {expected} result words, {given} given")
+                write!(
+                    f,
+                    "host call returns {expected} result words, {given} given"
+                )
             }
             Self::NoEntry { entry } => write!(f, "module compiled without an entry {entry}"),
             Self::Paused => write!(f, "a run of the instance waits to be resumed"),

@@ -19,8 +19,8 @@ use core::ops::Range;
 pub(crate) use tables::reference;
 pub use tables::{Callee, Segment, Table};
 
-/// The registers of all open frames together: a function whose frame would end behind them traps with
-/// [`TrapCode::StackOverflow`] when it is entered. No function has more by itself.
+/// The registers of all open frames together: a function whose frame would end behind them traps
+/// with [`TrapCode::StackOverflow`] when it is entered. No function has more by itself.
 pub const MAX_STACK_SLOTS: usize = 8205;
 
 /// The most registers that the params or the results of a signature occupy.
@@ -190,8 +190,8 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
     pub module: Module,
-    /// The bytes of the custom section `input`, the last one of several, or none: what the deployment
-    /// of a contract hands to its constructor. They are no part of the module.
+    /// The bytes of the custom section `input`, the last one of several, or none: what the
+    /// deployment of a contract hands to its constructor. They are no part of the module.
     pub constructor_params: Vec<u8>,
 }
 
@@ -290,8 +290,8 @@ impl Module {
     }
 
     /// The function for each of the names that the module was compiled with, by its index, or
-    /// `None` where it exports none. [`Instance::execute`](crate::v2::Instance::execute) names one by its
-    /// place here.
+    /// `None` where it exports none. [`Instance::execute`](crate::v2::Instance::execute) names one
+    /// by its place here.
     pub fn entries(&self) -> &[Option<u32>] {
         &self.parts.entries
     }
@@ -367,7 +367,9 @@ impl Module {
             [Some((base..base + words, Access::Read)), None, None]
         };
         let window = match instruction.family() {
-            Family::Call { func, base } => call(self.parts.functions[func as usize].signature, base),
+            Family::Call { func, base } => {
+                call(self.parts.functions[func as usize].signature, base)
+            }
             Family::CallIndirect { sig, base, .. } | Family::CallTable { sig, base, .. } => {
                 call(sig, base)
             }

@@ -5,8 +5,8 @@ use alloc::{collections::TryReserveError, vec, vec::Vec};
 #[cfg(not(all(feature = "memory-pool", unix)))]
 use core::marker::PhantomData;
 
-/// The bytes of a memory, exactly as many as it has. They stand in words, so that the first one lies
-/// where a word may.
+/// The bytes of a memory, exactly as many as it has. They stand in words, so that the first one
+/// lies where a word may.
 #[derive(Default)]
 pub(super) struct Buffer {
     words: Vec<u32>,
@@ -57,7 +57,11 @@ impl Buffer {
     /// # Errors
     ///
     /// Where the heap has no room; the buffer is then what it was.
-    pub(super) fn try_grow(&mut self, len: usize, _takes_kept: bool) -> Result<(), TryReserveError> {
+    pub(super) fn try_grow(
+        &mut self,
+        len: usize,
+        _takes_kept: bool,
+    ) -> Result<(), TryReserveError> {
         let words = len.div_ceil(size_of::<u32>());
         let more = words.saturating_sub(self.words.len());
         self.words.try_reserve_exact(more)?;

@@ -26,20 +26,19 @@ pub(crate) use view::View;
 /// Shared linear memory backing store for a running module.
 /// Tracks current size in Wasm pages and provides bounds-checked read/write helpers.
 ///
-/// The bytes live either in a `Vec` of words owned by the memory, grown in page-sized steps, or, with
-/// the `memory-pool` feature, in a slot leased from a [`crate::MemoryPool`] (see
+/// The bytes live either in a `Vec` of words owned by the memory, grown in page-sized steps, or,
+/// with the `memory-pool` feature, in a slot leased from a [`crate::MemoryPool`] (see
 /// [`GlobalMemory::pooled`]). Both are reached through the same base pointer and length, so the
 /// VM's access path does not branch on the backing. The first byte lies where a word may.
 ///
-/// With the feature `proved-interpreter`, and without `memory-pool`, the `Vec` may be longer than the
-/// memory, all zeros behind it, and goes to a later memory when this one ends: see `kept`.
+/// With the feature `proved-interpreter`, and without `memory-pool`, the `Vec` may be longer than
+/// the memory, all zeros behind it, and goes to a later memory when this one ends: see `kept`.
 ///
-/// There is no way to obtain the whole memory mutably. Every write goes through a window the
-/// memory hands out for an exact range ([`GlobalMemory::tracked_mut`],
-/// [`GlobalMemory::store_window`], [`GlobalMemory::copy_within`], [`GlobalMemory::write`]), and
-/// handing it out is what marks the range dirty for a pooled slot or a kept `Vec`. A write path that
-/// forgot to mark its pages would leave one instance's bytes for the next one, so the marking is not
-/// left to the callers.
+/// There is no way to obtain the whole memory mutably. Every write goes through a window the memory
+/// hands out for an exact range ([`GlobalMemory::tracked_mut`], [`GlobalMemory::store_window`],
+/// [`GlobalMemory::copy_within`], [`GlobalMemory::write`]), and handing it out is what marks the
+/// range dirty for a pooled slot or a kept `Vec`. A write path that forgot to mark its pages would
+/// leave one instance's bytes for the next one, so the marking is not left to the callers.
 pub struct GlobalMemory {
     /// Owner of the bytes of a `Vec` memory; empty when the memory is pooled. Only `new` and
     /// `grow` move them, and both refresh `base` and `len` afterwards.

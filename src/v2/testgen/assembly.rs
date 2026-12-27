@@ -22,7 +22,8 @@ pub struct Assembly {
 ///
 /// # Errors
 ///
-/// What the module check says of the code. A register whose place does not fit its field is out of range.
+/// What the module check says of the code. A register whose place does not fit its field is out of
+/// range.
 pub fn assemble(functions: Vec<Assembly>) -> Result<Module, Error> {
     let words = |count: u16| vec![I32; count.into()];
     Module::from_parts(&Parts {

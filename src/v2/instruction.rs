@@ -133,8 +133,8 @@ macro_rules! value_type {
 
 macro_rules! define_instruction {
     ($( $code:literal $var:ident { $($field:ident: $ty:ident $kind:ident),* } $rule:ident; )*) => {
-        /// A v2 register instruction. `R` is what names a register: its [`Place`], as the module's code has
-        /// it, or its number, a [`Reg`], in code that is still being written.
+        /// A v2 register instruction. `R` is what names a register: its [`Place`], as the module's
+        /// code has it, or its number, a [`Reg`], in code that is still being written.
         ///
         /// Every implementation reads all sources, both words of an i64 included, before it writes
         /// the destination, so a destination may overlap any source. An immediate `rhs: i16` is
@@ -143,8 +143,8 @@ macro_rules! define_instruction {
         ///
         /// - `Const`: `dst = value`; `Move`, `Move64`: `dst = src`.
         /// - Unary: `dst = op(src)`; binary and their `…Imm` forms: `dst = lhs op rhs`.
-        /// - `Select`, `Select64`: `if cond == 0 { dst = src }` — Wasm `select` with its first value
-        ///   already in `dst`; `cond` is an i32.
+        /// - `Select`, `Select64`: `if cond == 0 { dst = src }` — Wasm `select` with its first
+        ///   value already in `dst`; `cond` is an i32.
         /// - Loads and stores: at address `base + offset`, without wrapping. A `…Long` form is
         ///   followed by one `Offset` record that holds its offset; the record is never executed.
         /// - `MemorySize`, `MemoryGrow`: `memory.size`, `memory.grow` by `delta`.
@@ -192,8 +192,8 @@ macro_rules! define_instruction {
         ///   where less is left.
         /// - `Return`: the results are the words `r(base) .. r(base + count - 1)`.
         /// - `Trap`: traps with `code`.
-        // The module's code is read as this type where it lies: `repr` puts the opcode first and the
-        // fields behind it in their order, as the assertions below have it.
+        // The module's code is read as this type where it lies: `repr` puts the opcode first and
+        // the fields behind it in their order, as the assertions below have it.
         #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
         #[repr(u16)]
         pub enum Instruction<R = Place> {
@@ -210,8 +210,8 @@ macro_rules! define_instruction {
         }
 
         impl Instruction {
-            /// The four `u16` that the module's code has for this instruction, a field that it does not use
-            /// as zero.
+            /// The four `u16` that the module's code has for this instruction, a field that it does
+            /// not use as zero.
             pub(crate) fn record(self) -> [u16; 4] {
                 match self {
                     $( Self::$var { $($field),* } => fields!($code $($ty $field),*), )*
@@ -724,8 +724,8 @@ const _: () = {
 };
 
 impl Instruction<Reg> {
-    /// This instruction with its registers by their places, or `Err` with one whose distance does not
-    /// fit its field.
+    /// This instruction with its registers by their places, or `Err` with one whose distance does
+    /// not fit its field.
     pub(crate) fn placed(self) -> Result<Instruction, Reg> {
         self.renamed(|reg| Place::new(reg).ok_or(reg))
     }

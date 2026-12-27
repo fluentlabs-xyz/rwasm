@@ -1,9 +1,6 @@
 //! The loop that interprets the code of a module.
 
-use super::{
-    registers::Position,
-    Counts, Instance, Outcome, Pause,
-};
+use super::{registers::Position, Counts, Instance, Outcome, Pause};
 use crate::{
     v2::{
         fuel::{bulk_cost, pages_cost, FuelMeter},
@@ -134,14 +131,15 @@ macro_rules! define_run {
         load { $($l_code:literal $ll_code:literal $l_var:ident $ll_var:ident $l_memory:ident $l_value:ident,)* }
         store { $($s_code:literal $sl_code:literal $s_var:ident $sl_var:ident $s_memory:ident $s_value:ident,)* }
     ) => {
-        /// Interprets the module of `instance` from `start` on until its entry function returns, whose
-        /// results are then the first registers, or until a host call pauses or something traps.
+        /// Interprets the module of `instance` from `start` on until its entry function returns,
+        /// whose results are then the first registers, or until a host call pauses or something
+        /// traps.
         ///
         /// # Safety
         ///
-        /// `start` is where a function of the module begins or where one that is called goes on, and
-        /// so is each of `instance.calls`, in the order in which they were called. The frame of each
-        /// lies in `instance.registers`.
+        /// `start` is where a function of the module begins or where one that is called goes on,
+        /// and so is each of `instance.calls`, in the order in which they were called. The frame of
+        /// each lies in `instance.registers`.
         pub(super) unsafe fn run<T, O: Observer>(
             instance: &mut Instance<T>,
             start: Caller,
@@ -166,18 +164,18 @@ macro_rules! define_run {
             let mut stack_end = registers.end();
             let mut function = start.function as usize;
             let mut frame = start.frame;
-            // SAFETY (for every use below): the module has passed its check, and no one can change it
-            // since. That check bounds each register operand, pair and call window by the function's
-            // frame, each target, `BrTable`, `Offset` and `Objects` record by its code, each callee,
-            // import and global cell by the module, and ends the code with an instruction that goes
-            // elsewhere, so the fetch never runs past it. The caller vouches for the first frame, and
-            // `enter` lets a function start only once its whole frame lies inside `registers`;
-            // whatever moves them takes `stack`, `stack_end` and `regs` anew.
+            // SAFETY (for every use below): the module has passed its check, and no one can change
+            // it since. That check bounds each register operand, pair and call window by the
+            // function's frame, each target, `BrTable`, `Offset` and `Objects` record by its code,
+            // each callee, import and global cell by the module, and ends the code with an
+            // instruction that goes elsewhere, so the fetch never runs past it. The caller vouches
+            // for the first frame, and `enter` lets a function start only once its whole frame lies
+            // inside `registers`; whatever moves them takes `stack`, `stack_end` and `regs` anew.
             let mut regs = stack.byte_add(frame.bytes());
             let mut code = instructions.add(functions.get_unchecked(function).start());
             let mut ip = code.add(start.pc as usize);
-            // Every load and store of the loop goes through the view. Whatever goes past it borrows the
-            // memory, so the view cannot be used again before it is made anew.
+            // Every load and store of the loop goes through the view. Whatever goes past it borrows
+            // the memory, so the view cannot be used again before it is made anew.
             let mut view = memory.view();
             macro_rules! at {
                 ($place:expr) => {{
@@ -270,8 +268,8 @@ macro_rules! define_run {
                     store_as!($memory, view, untyped!($base), $offset, value);
                 }};
             }
-            // Makes the frame of `callee` at `start` a part of `registers`; no function is entered by
-            // another way.
+            // Makes the frame of `callee` at `start` a part of `registers`; no function is entered
+            // by another way.
             macro_rules! make_room {
                 ($callee:expr, $start:expr) => {{
                     let end = $start.behind($callee.registers());
@@ -341,8 +339,8 @@ macro_rules! define_run {
                     }
                 }};
             }
-            // Calls the host with the params and results from `window` on; `$open` is what a function
-            // entered in its place would do to `calls`.
+            // Calls the host with the params and results from `window` on; `$open` is what a
+            // function entered in its place would do to `calls`.
             macro_rules! call_host {
                 ($import:expr, $window:expr, $open:block) => {{
                     let import = module.imports().get_unchecked($import as usize);
@@ -666,8 +664,8 @@ macro_rules! define_run {
 
 for_each_instruction_family!(define_run);
 
-/// How a call ends whose callee does not fit behind the frames that are open: it takes what the callee
-/// charges first, before it is found out.
+/// How a call ends whose callee does not fit behind the frames that are open: it takes what the
+/// callee charges first, before it is found out.
 #[cold]
 fn no_room(module: &Module, callee: &Function, fuel: &mut FuelMeter) -> TrapCode {
     if let Some(&Instruction::Fuel { cost }) = module.code(callee).first() {

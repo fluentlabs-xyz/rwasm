@@ -5,8 +5,8 @@ use core::ptr::NonNull;
 
 const PAGE_SIZE: u32 = 65536;
 
-/// The memory's base, length and marks, for the loads and stores of the loop. It borrows the memory, so
-/// nothing else can reach it while the view is in use, and none of the three can change.
+/// The memory's base, length and marks, for the loads and stores of the loop. It borrows the
+/// memory, so nothing else can reach it while the view is in use, and none of the three can change.
 pub(crate) struct View<'m> {
     /// The first byte of the memory, aligned as a word is.
     base: NonNull<u8>,
@@ -18,8 +18,8 @@ pub(crate) struct View<'m> {
 impl<'m> View<'m> {
     /// # Safety
     ///
-    /// For as long as `marks` borrows them, `len` bytes at `base`, which lies on a word, are those of
-    /// a memory whose marks these are, and nothing else reaches them.
+    /// For as long as `marks` borrows them, `len` bytes at `base`, which lies on a word, are those
+    /// of a memory whose marks these are, and nothing else reaches them.
     #[inline(always)]
     pub(super) unsafe fn new(base: NonNull<u8>, len: usize, marks: Marks<'m>) -> Self {
         Self {
@@ -45,13 +45,13 @@ impl<'m> View<'m> {
         Ok(at as usize)
     }
 
-    /// An i64 at an address that is a multiple of four is two accesses of the machine, any other one is
-    /// one for each byte.
+    /// An i64 at an address that is a multiple of four is two accesses of the machine, any other
+    /// one is one for each byte.
     #[inline(always)]
     pub(crate) fn load64(&self, address: UntypedValue, offset: u32) -> Result<u64, TrapCode> {
         let at = self.at::<8>(address, offset)?;
-        // SAFETY: the memory has the eight bytes, and `base` is aligned as a word is, so a multiple of
-        // four is aligned for one.
+        // SAFETY: the memory has the eight bytes, and `base` is aligned as a word is, so a multiple
+        // of four is aligned for one.
         unsafe {
             let place = self.base.add(at);
             if !at.is_multiple_of(size_of::<u32>()) {

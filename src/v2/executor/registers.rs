@@ -3,8 +3,8 @@
 use crate::v2::{instruction::REGISTER_BYTES, Place, MAX_STACK_SLOTS};
 use alloc::vec::Vec;
 
-/// A place among the registers of all open frames, by its distance in bytes from the first of them. A
-/// count of registers is none, and only [`Self::behind`] makes one of it.
+/// A place among the registers of all open frames, by its distance in bytes from the first of them.
+/// A count of registers is none, and only [`Self::behind`] makes one of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Position(u32);
 

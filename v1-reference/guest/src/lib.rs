@@ -1,11 +1,12 @@
-//! Exports for a host that holds the memory. All memory is asked for with [`alloc`] and never given back:
-//! the host makes a new instance instead.
+//! Exports for a host that holds the memory. All memory is asked for with [`alloc`] and never given
+//! back: the host makes a new instance instead.
 
 use rwasm::v2;
 use rwasm_v1::{CompilationConfig, Opcode, RwasmModule, StateRouterConfig};
 use wasmparser::{FuncType, Parser, Payload, TypeRef};
 
-/// What tells the two states of a contract apart, as a chain has them: the numbers change nothing here.
+/// What tells the two states of a contract apart, as a chain has them: the numbers change nothing
+/// here.
 const STATE_DEPLOY: u32 = 1;
 const STATE_MAIN: u32 = 0;
 
@@ -25,7 +26,8 @@ unsafe fn given<'a>(bytes: *const u8, len: u32) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(bytes, len as usize) }
 }
 
-/// Decodes the module at `bytes`: zero if it is one, else the address of a text, its length before it.
+/// Decodes the module at `bytes`: zero if it is one, else the address of a text, its length before
+/// it.
 ///
 /// # Safety
 ///
@@ -44,7 +46,8 @@ pub unsafe extern "C" fn verdict(bytes: *const u8, len: u32) -> *const u8 {
     }
 }
 
-/// The linker of a version that gives each import of the Wasm the number of its place, for no charge.
+/// The linker of a version that gives each import of the Wasm the number of its place, for no
+/// charge.
 macro_rules! linker {
     ($version:ident, $wasm:expr) => {{
         let mut linker = $version::ImportLinker::default();
@@ -78,8 +81,8 @@ macro_rules! linker {
     }};
 }
 
-/// Compiles the Wasm at `bytes` as a contract's deployment does, with the compiler of the registers, and
-/// returns how many bytes the module has.
+/// Compiles the Wasm at `bytes` as a contract's deployment does, with the compiler of the
+/// registers, and returns how many bytes the module has.
 ///
 /// # Safety
 ///

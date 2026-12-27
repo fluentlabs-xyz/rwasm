@@ -1,5 +1,5 @@
-//! Pieces of code, most of them damaged in one record: each field of each operation on both sides of every
-//! bound, before each kind of record that may or may not belong to it.
+//! Pieces of code, most of them damaged in one record: each field of each operation on both sides
+//! of every bound, before each kind of record that may or may not belong to it.
 
 use crate::forms::{places, Record, Stage};
 use rwasm::v2::MAX_CHARGE;
@@ -135,8 +135,8 @@ fn second_functions() -> [Vec<Record>; 3] {
     ]
 }
 
-/// The values of each field of `opcode` that is no part of a larger number, and those of the last two as
-/// one.
+/// The values of each field of `opcode` that is no part of a larger number, and those of the last
+/// two as one.
 fn fields(opcode: u16, extent: Extent) -> Vec<[u16; 3]> {
     let (registers, numbers): (&[u16], &[u16]) = match extent {
         Extent::Whole => (
@@ -159,8 +159,8 @@ fn fields(opcode: u16, extent: Extent) -> Vec<[u16; 3]> {
     if second || third {
         return all;
     }
-    // the largest numbers, and those whose sum with a place, or whose product with the size of a record,
-    // passes 32 bits and is a small one again
+    // the largest numbers, and those whose sum with a place, or whose product with the size of a
+    // record, passes 32 bits and is a small one again
     for number in [
         MAX_CHARGE - 1,
         MAX_CHARGE,
@@ -219,7 +219,8 @@ pub fn of_opcode(opcode: u16, extent: Extent, mut case: impl FnMut(&Stage)) {
     }
 }
 
-/// A table of jumps in the last function of all, which a number of entries can lead out of the code.
+/// A table of jumps in the last function of all, which a number of entries can lead out of the
+/// code.
 pub fn of_the_last_function(mut case: impl FnMut(&Stage)) {
     let [mut stage, _] = stages();
     for len in [

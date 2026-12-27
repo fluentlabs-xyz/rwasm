@@ -9,7 +9,8 @@ use rwasm_fuel_policy::{
     TABLE_ELEMS_PER_FUEL, TABLE_ELEMS_PER_FUEL_LOG2,
 };
 
-/// The most one charge takes. An implementation can keep the fuel left in a 32-bit word and refill it.
+/// The most one charge takes. An implementation can keep the fuel left in a 32-bit word and refill
+/// it.
 pub const MAX_CHARGE: u32 = 1 << 31;
 
 /// What a metered module charges for beside its Wasm operators, as the flags of v1's

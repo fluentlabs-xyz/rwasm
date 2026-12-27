@@ -53,8 +53,8 @@ pub(super) fn with(code: Vec<Instruction>) -> Parts {
     parts
 }
 
-/// Every instruction with what belongs behind it, as a module of [`with`] can have it and jumping to its
-/// own start.
+/// Every instruction with what belongs behind it, as a module of [`with`] can have it and jumping
+/// to its own start.
 pub(super) fn every_instruction() -> Vec<Vec<Instruction>> {
     let samples = samples().into_iter();
     let harmless = samples.filter_map(|(_, sample)| {
@@ -68,8 +68,18 @@ pub(super) fn every_instruction() -> Vec<Vec<Instruction>> {
                 index,
             }],
             CallTable { base, index, .. } => {
-                let call = CallTable { sig: 0, base, index };
-                vec![call, Objects { table: 0, source: 0 }]
+                let call = CallTable {
+                    sig: 0,
+                    base,
+                    index,
+                };
+                vec![
+                    call,
+                    Objects {
+                        table: 0,
+                        source: 0,
+                    },
+                ]
             }
             ReturnCall { base, .. } => vec![ReturnCall { func: 0, base }],
             ReturnCallIndirect { base, index, .. } => vec![ReturnCallIndirect {
@@ -78,8 +88,18 @@ pub(super) fn every_instruction() -> Vec<Vec<Instruction>> {
                 index,
             }],
             ReturnCallTable { base, index, .. } => {
-                let call = ReturnCallTable { sig: 0, base, index };
-                vec![call, Objects { table: 0, source: 0 }]
+                let call = ReturnCallTable {
+                    sig: 0,
+                    base,
+                    index,
+                };
+                vec![
+                    call,
+                    Objects {
+                        table: 0,
+                        source: 0,
+                    },
+                ]
             }
             // the module has no import that gives as little as the function
             ReturnCallHost { .. } => return None,
@@ -122,8 +142,8 @@ fn covered(values: impl Iterator<Item = (Reg, usize)>) -> Vec<Reg> {
     all
 }
 
-/// The table says of each field what the instruction's own list of operands says, and of each window that
-/// it starts there.
+/// The table says of each field what the instruction's own list of operands says, and of each
+/// window that it starts there.
 #[test]
 fn the_table_of_the_check_equals_the_operands() {
     let samples = samples();
@@ -180,8 +200,9 @@ fn the_table_of_the_check_equals_the_operands() {
     assert_eq!(ENTRIES.len(), 0x14e);
 }
 
-/// Every place lies on a register and every field without a use is zero, in each instruction and also in the
-/// windows of calls and returns, about which today's check of numbers has nothing to say.
+/// Every place lies on a register and every field without a use is zero, in each instruction and
+/// also in the windows of calls and returns, about which today's check of numbers has nothing to
+/// say.
 #[test]
 fn the_check_takes_no_place_between_two_registers_and_no_unused_field() {
     let host = ReturnCallHost { import: 0, base: 4 };

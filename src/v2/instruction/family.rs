@@ -40,8 +40,8 @@ pub enum MemoryOffset {
     Long,
 }
 
-/// An [`Instruction`] by its family: the arithmetic, memory and compare-branch instructions
-/// carry their operation instead of one variant per operation and form, and a register is named by its
+/// An [`Instruction`] by its family: the arithmetic, memory and compare-branch instructions carry
+/// their operation instead of one variant per operation and form, and a register is named by its
 /// number.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Family {

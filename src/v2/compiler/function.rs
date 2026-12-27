@@ -329,8 +329,8 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     fn slot(&self, height: usize) -> Reg {
-        // `reserve` keeps `local_words + max_height` at most `MAX_STACK_SLOTS`, and a slot past those
-        // is refused before any instruction is encoded
+        // `reserve` keeps `local_words + max_height` at most `MAX_STACK_SLOTS`, and a slot past
+        // those is refused before any instruction is encoded
         (self.local_words + height) as Reg
     }
 

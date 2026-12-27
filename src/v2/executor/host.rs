@@ -9,9 +9,9 @@ use smallvec::SmallVec;
 /// [`SyscallHandler`](crate::SyscallHandler), over a [`HostCaller`].
 ///
 /// It gets the host's function id, the params, and one zero of its type per result, which it
-/// overwrites. An error ends the run with that code, but for [`TrapCode::InterruptionCalled`]: that one
-/// [pauses](crate::v2::Outcome::Paused) it, and [`Instance::resume`](crate::v2::Instance::resume) takes the
-/// results of the call.
+/// overwrites. An error ends the run with that code, but for [`TrapCode::InterruptionCalled`]: that
+/// one [pauses](crate::v2::Outcome::Paused) it, and
+/// [`Instance::resume`](crate::v2::Instance::resume) takes the results of the call.
 pub type HostHandler<T> =
     fn(&mut HostCaller<'_, T>, SysFuncIdx, &[Value], &mut [Value]) -> Result<(), TrapCode>;
 

@@ -1,9 +1,9 @@
-//! Both limits of the open calls against numbers written by hand: 1,024 calls, and 8,205 registers for
-//! all their frames. Every way of entering a function meets both.
+//! Both limits of the open calls against numbers written by hand: 1,024 calls, and 8,205 registers
+//! for all their frames. Every way of entering a function meets both.
 
 use super::*;
-use crate::v2::{HostSchedule, Import, Metering, Table};
 use crate::v2::Instruction::*;
+use crate::v2::{HostSchedule, Import, Metering, Table};
 
 const SLOTS: u16 = 8205;
 
@@ -35,8 +35,8 @@ impl Way {
         )
     }
 
-    /// Calls function `func`, which entry `func` of both tables is, with signature 0 and its param and
-    /// result in register `base`. The register behind that is lost.
+    /// Calls function `func`, which entry `func` of both tables is, with signature 0 and its param
+    /// and result in register `base`. The register behind that is lost.
     fn code(self, func: u32, base: Reg) -> Vec<Instruction> {
         let index = base + 1;
         let number = Const {
@@ -59,8 +59,8 @@ impl Way {
     }
 }
 
-/// A module of functions that take and give one number, with registers and code as given. Import 0 has
-/// the entry behind them in both tables.
+/// A module of functions that take and give one number, with registers and code as given. Import 0
+/// has the entry behind them in both tables.
 fn module(functions: Vec<(u16, Vec<Instruction>)>, metering: Metering) -> Module {
     let count = functions.len() as u32;
     let entries: Vec<u32> = (0..count).map(|func| 2 + func).chain([1]).collect();
@@ -105,10 +105,21 @@ const OVERFLOW: Result<Vec<i32>, TrapCode> = Err(TrapCode::StackOverflow);
 
 /// `f(n) = f(n - 1) + 1` with `f(0) = last(0)`: `n` calls are open where `last` runs.
 fn recursion(way: Way, last: Vec<Instruction>) -> Module {
-    let mut code = vec![BrEqz { cond: 0, target: 0 }, I32AddImm { dst: 1, lhs: 0, rhs: -1 }];
+    let mut code = vec![
+        BrEqz { cond: 0, target: 0 },
+        I32AddImm {
+            dst: 1,
+            lhs: 0,
+            rhs: -1,
+        },
+    ];
     code.extend(way.code(0, 1));
     code.extend([
-        I32AddImm { dst: 1, lhs: 1, rhs: 1 },
+        I32AddImm {
+            dst: 1,
+            lhs: 1,
+            rhs: 1,
+        },
         Return { base: 1, count: 1 },
     ]);
     code[0] = BrEqz {
@@ -150,33 +161,55 @@ fn no_more_than_1024_calls_are_open() {
     }
 }
 
-/// A call `way` from a frame that starts at register `below`, if that is not zero, with the callee's
-/// frame of `registers` at `base` of it. The callers check what they have in their registers when they
-/// go on, and the callee ends with a write to its last one.
+/// A call `way` from a frame that starts at register `below`, if that is not zero, with the
+/// callee's frame of `registers` at `base` of it. The callers check what they have in their
+/// registers when they go on, and the callee ends with a write to its last one.
 fn entering(way: Way, below: u16, base: Reg, registers: u16) -> Module {
     let enters = |way: Way, func: u32, base: Reg| {
         let kept = base - 1;
         let mut code = vec![
-            Const { dst: kept, value: 0x5a5a },
+            Const {
+                dst: kept,
+                value: 0x5a5a,
+            },
             Move { dst: base, src: 0 },
         ];
         code.extend(way.code(func, base));
         code.extend([
-            I32SubImm { dst: kept, lhs: kept, rhs: 0x5a5a },
-            I32Add { dst: base, lhs: base, rhs: kept },
+            I32SubImm {
+                dst: kept,
+                lhs: kept,
+                rhs: 0x5a5a,
+            },
+            I32Add {
+                dst: base,
+                lhs: base,
+                rhs: kept,
+            },
             Return { base, count: 1 },
         ]);
         (base + 2, code)
     };
     let last = registers - 1;
     let callee = vec![
-        Const { dst: last, value: 7 },
-        I32Add { dst: 0, lhs: 0, rhs: last },
+        Const {
+            dst: last,
+            value: 7,
+        },
+        I32Add {
+            dst: 0,
+            lhs: 0,
+            rhs: last,
+        },
         Return { base: 0, count: 1 },
     ];
     let mut functions = vec![enters(way, 1, base), (registers, callee)];
     if below != 0 {
-        functions = vec![enters(Way::Call, 1, below), enters(way, 2, base), functions.remove(1)];
+        functions = vec![
+            enters(Way::Call, 1, below),
+            enters(way, 2, base),
+            functions.remove(1),
+        ];
     }
     module(functions, Metering::Off)
 }
@@ -190,7 +223,11 @@ fn all_frames_together_have_no_more_than_8205_registers() {
             let most = SLOTS - start;
             for (registers, end) in [(2, 9), (most / 3, 9), (most, 9)] {
                 let ran = end_of(&entering(way, below, base, registers), 2, None).0;
-                assert_eq!(ran, Ok(vec![end]), "{way:?} at {below} + {base}, {registers}");
+                assert_eq!(
+                    ran,
+                    Ok(vec![end]),
+                    "{way:?} at {below} + {base}, {registers}"
+                );
             }
             if most < SLOTS {
                 let ran = end_of(&entering(way, below, base, most + 1), 2, None).0;
@@ -200,7 +237,8 @@ fn all_frames_together_have_no_more_than_8205_registers() {
     }
 }
 
-/// The entry's frame alone may be all there is, and a host call at its last register needs none beside.
+/// The entry's frame alone may be all there is, and a host call at its last register needs none
+/// beside.
 #[test]
 fn a_host_call_takes_no_registers_of_its_own() {
     let code = vec![
@@ -228,9 +266,17 @@ fn a_deep_recursion_keeps_the_registers_of_every_caller() {
     let mut code = vec![
         BrEqz { cond: 0, target: 6 },
         Move { dst: 88, src: 0 },
-        I32AddImm { dst: 90, lhs: 0, rhs: -1 },
+        I32AddImm {
+            dst: 90,
+            lhs: 0,
+            rhs: -1,
+        },
         Call { func: 0, base: 90 },
-        I32Add { dst: 0, lhs: 90, rhs: 88 },
+        I32Add {
+            dst: 0,
+            lhs: 90,
+            rhs: 88,
+        },
         Return { base: 0, count: 1 },
     ];
     code.push(Return { base: 0, count: 1 });
@@ -256,8 +302,8 @@ fn an_overflow_is_found_behind_the_first_charge() {
             let code = vec![Fuel { cost: 100 }, Return { base: 0, count: 1 }];
             (registers, code)
         };
-        // a call in tail position never leaves the start, so its callee has to be larger than any frame
-        // may be; what is left is a caller below it
+        // a call in tail position never leaves the start, so its callee has to be larger than any
+        // frame may be; what is left is a caller below it
         let functions = if way.is_tail() {
             let below = vec![Call { func: 2, base: 4 }, Return { base: 4, count: 1 }];
             let mut code = vec![Fuel { cost: 10 }];

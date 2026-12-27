@@ -25,10 +25,11 @@ pub struct Broken {
 /// The registers of the first function in [`stage`].
 const REGISTERS: u16 = 6;
 
-/// A module whose first function has `code`, no params and no results. What an instruction can name is
-/// there twice, tables, globals and the segments of both kinds, and there are two functions:
+/// A module whose first function has `code`, no params and no results. What an instruction can name
+/// is there twice, tables, globals and the segments of both kinds, and there are two functions:
 ///
-/// - signature 0 is `() -> ()`, that of the function, 1 is `(i32, i32) -> i32`, 2 is `() -> (i32, i32)`;
+/// - signature 0 is `() -> ()`, that of the function, 1 is `(i32, i32) -> i32`, 2 is `() -> (i32,
+///   i32)`;
 /// - import 0 has signature 1.
 pub(crate) fn stage(code: Code) -> Parts {
     let words = |count: usize| vec![I32; count];
@@ -151,7 +152,11 @@ fn code_broken(all: &mut Vec<Broken>) {
             },
             6,
         ),
-        ("a global's register outside", GlobalGet { dst: 6, cell: 0 }, 6),
+        (
+            "a global's register outside",
+            GlobalGet { dst: 6, cell: 0 },
+            6,
+        ),
         (
             "a table entry's register outside",
             TableGet {
@@ -161,7 +166,11 @@ fn code_broken(all: &mut Vec<Broken>) {
             },
             6,
         ),
-        ("a table size's register outside", TableSize { dst: 6, table: 0 }, 6),
+        (
+            "a table size's register outside",
+            TableSize { dst: 6, table: 0 },
+            6,
+        ),
         (
             "an indirect call's index outside",
             CallIndirect {
@@ -195,10 +204,22 @@ fn code_broken(all: &mut Vec<Broken>) {
     );
     let [dst, src, len] = [0, 0, 0];
     for (name, instruction) in [
-        ("a table fill's register outside", TableFill { dst, value: 6, len }),
-        ("a table copy's register outside", TableCopy { dst, src: 6, len }),
-        ("a table init's register outside", TableInit { dst, src: 6, len }),
-        ("a memory init's register outside", MemoryInit { dst, src: 6, len }),
+        (
+            "a table fill's register outside",
+            TableFill { dst, value: 6, len },
+        ),
+        (
+            "a table copy's register outside",
+            TableCopy { dst, src: 6, len },
+        ),
+        (
+            "a table init's register outside",
+            TableInit { dst, src: 6, len },
+        ),
+        (
+            "a memory init's register outside",
+            MemoryInit { dst, src: 6, len },
+        ),
         (
             "a call through a table with its index outside",
             CallTable {
@@ -233,12 +254,20 @@ fn code_broken(all: &mut Vec<Broken>) {
     let [lhs, target] = [0, 2];
     case(
         "a comparison jumps behind the code",
-        returning(BrEq { lhs, rhs: 0, target }),
+        returning(BrEq {
+            lhs,
+            rhs: 0,
+            target,
+        }),
         rule,
     );
     case(
         "a comparison with a number jumps behind the code",
-        returning(BrEqImm { lhs, rhs: 0, target }),
+        returning(BrEqImm {
+            lhs,
+            rhs: 0,
+            target,
+        }),
         rule,
     );
     let rule = Rule::TargetIsRecord { pc: 0, target: 2 };
@@ -340,7 +369,11 @@ fn code_broken(all: &mut Vec<Broken>) {
         ("a call through a table with a source", call),
         ("a tail call through a table with a source", tail),
     ] {
-        case(name, on_table(instruction, 0, 1), Rule::StrayObjects { pc: 1 });
+        case(
+            name,
+            on_table(instruction, 0, 1),
+            Rule::StrayObjects { pc: 1 },
+        );
     }
     case(
         "a memory init with a table",
@@ -370,17 +403,40 @@ fn code_broken(all: &mut Vec<Broken>) {
     let table = 2;
     for (name, instruction) in [
         ("a table entry read", TableGet { dst, index, table }),
-        ("a table entry written", TableSet { index, value, table }),
+        (
+            "a table entry written",
+            TableSet {
+                index,
+                value,
+                table,
+            },
+        ),
         ("a table's size", TableSize { dst, table }),
     ] {
         case(name, returning(instruction), no_table(0));
     }
     for segment in [2, u32::MAX] {
         let rule = |pc| Rule::SegmentOutOfRange { pc, segment };
-        case("a table init's segment", on_table(table_init, 0, segment), rule(1));
-        case("a memory init's segment", on_table(memory_init, 0, segment), rule(1));
-        case("an element segment dropped", returning(ElemDrop { segment }), rule(0));
-        case("a data segment dropped", returning(DataDrop { segment }), rule(0));
+        case(
+            "a table init's segment",
+            on_table(table_init, 0, segment),
+            rule(1),
+        );
+        case(
+            "a memory init's segment",
+            on_table(memory_init, 0, segment),
+            rule(1),
+        );
+        case(
+            "an element segment dropped",
+            returning(ElemDrop { segment }),
+            rule(0),
+        );
+        case(
+            "a data segment dropped",
+            returning(DataDrop { segment }),
+            rule(0),
+        );
     }
     for cell in [2, u32::MAX] {
         let rule = Rule::GlobalOutOfRange { pc: 0, cell };
@@ -410,7 +466,8 @@ fn code_broken(all: &mut Vec<Broken>) {
     }
 }
 
-/// Signature 1 takes two registers and gives one, signature 2 the reverse without params; the frame has six.
+/// Signature 1 takes two registers and gives one, signature 2 the reverse without params; the frame
+/// has six.
 fn calls_broken(case: &mut impl FnMut(&str, Code, Rule)) {
     let index = 0;
     let own_window = Rule::CallOutOfRange { pc: 0 };
@@ -419,7 +476,11 @@ fn calls_broken(case: &mut impl FnMut(&str, Code, Rule)) {
         let table = CallTable { sig, base, index };
         case("a table call's window", through(table), own_window);
         let indirect = CallIndirect { sig, base, index };
-        case("an indirect call's window", vec![indirect, RETURN], own_window);
+        case(
+            "an indirect call's window",
+            vec![indirect, RETURN],
+            own_window,
+        );
     }
     let base = 5;
     for (name, call) in [
@@ -431,12 +492,24 @@ fn calls_broken(case: &mut impl FnMut(&str, Code, Rule)) {
     // through a table and to the host the count of results is a rule of its own
     for func in [2, u32::MAX] {
         let rule = Rule::CalleeOutOfRange { pc: 0, func };
-        case("a call of no function", vec![Call { func, base: 0 }, RETURN], rule);
-        case("a tail call of no function", vec![ReturnCall { func, base: 0 }], rule);
+        case(
+            "a call of no function",
+            vec![Call { func, base: 0 }, RETURN],
+            rule,
+        );
+        case(
+            "a tail call of no function",
+            vec![ReturnCall { func, base: 0 }],
+            rule,
+        );
     }
     for import in [1, u32::MAX] {
         let rule = Rule::ImportOutOfRange { pc: 0, import };
-        case("a call of no import", vec![CallHost { import, base: 0 }, RETURN], rule);
+        case(
+            "a call of no import",
+            vec![CallHost { import, base: 0 }, RETURN],
+            rule,
+        );
         case(
             "a tail call of no import",
             vec![ReturnCallHost { import, base: 0 }],
@@ -514,23 +587,83 @@ fn records_broken(all: &mut Vec<Broken>) {
     let size = MemorySize { dst: 0 };
     let jump = Br { target: 1 };
     let unreachable = TrapCode::UnreachableCodeReached;
-    case("a jump's unused field", returning(jump), (0, 0), 1 << 16, unused);
-    case("a charge's unused field", returning(Fuel { cost: 1 }), (0, 0), 1 << 31, unused);
+    case(
+        "a jump's unused field",
+        returning(jump),
+        (0, 0),
+        1 << 16,
+        unused,
+    );
+    case(
+        "a charge's unused field",
+        returning(Fuel { cost: 1 }),
+        (0, 0),
+        1 << 31,
+        unused,
+    );
     case("one more field unused", returning(size), (0, 1), 1, unused);
-    case("two fields unused", returning(size), (0, 1), 1 << 16, unused);
-    case("a move's unused field", returning(Move { dst: 0, src: 1 }), (0, 1), 1 << 16, unused);
-    case("a trap's second field", trap(unreachable), (0, 1), 1, unused);
-    case("a trap's third field", trap(unreachable), (0, 1), 1 << 16, unused);
-    case("a return's unused field", vec![RETURN], (0, 1), 1 << 16, unused);
+    case(
+        "two fields unused",
+        returning(size),
+        (0, 1),
+        1 << 16,
+        unused,
+    );
+    case(
+        "a move's unused field",
+        returning(Move { dst: 0, src: 1 }),
+        (0, 1),
+        1 << 16,
+        unused,
+    );
+    case(
+        "a trap's second field",
+        trap(unreachable),
+        (0, 1),
+        1,
+        unused,
+    );
+    case(
+        "a trap's third field",
+        trap(unreachable),
+        (0, 1),
+        1 << 16,
+        unused,
+    );
+    case(
+        "a return's unused field",
+        vec![RETURN],
+        (0, 1),
+        1 << 16,
+        unused,
+    );
     let load = I32LoadLong { dst: 0, base: 0 };
     let offset = Rule::UnusedField { pc: 1 };
-    case("an offset's unused field", vec![load, OFFSET, RETURN], (1, 0), 1 << 16, offset);
+    case(
+        "an offset's unused field",
+        vec![load, OFFSET, RETURN],
+        (1, 0),
+        1 << 16,
+        offset,
+    );
 
     let unknown = |opcode| Rule::UnknownOpcode { pc: 0, opcode };
     // `Const` is 1; there is no 0 and nothing behind 0x14d
     case("opcode zero", returning(nop), (0, 0), 1, unknown(0));
-    case("the opcode behind the last", returning(nop), (0, 0), 1 ^ 0x14e, unknown(0x14e));
-    case("the largest opcode", returning(nop), (0, 0), 1 ^ 0xffff, unknown(0xffff));
+    case(
+        "the opcode behind the last",
+        returning(nop),
+        (0, 0),
+        1 ^ 0x14e,
+        unknown(0x14e),
+    );
+    case(
+        "the largest opcode",
+        returning(nop),
+        (0, 0),
+        1 ^ 0xffff,
+        unknown(0xffff),
+    );
 
     let code = unreachable as u32;
     for wrong in [0x42, 0x0100 | code] {
@@ -538,17 +671,41 @@ fn records_broken(all: &mut Vec<Broken>) {
             pc: 0,
             code: wrong as u16,
         };
-        case("a trap of no code", trap(unreachable), (0, 0), (code ^ wrong) << 16, rule);
+        case(
+            "a trap of no code",
+            trap(unreachable),
+            (0, 0),
+            (code ^ wrong) << 16,
+            rule,
+        );
     }
 
     let unaligned = |distance| Rule::UnalignedRegister { pc: 0, distance };
     let call = Call { func: 0, base: 1 };
     for off in 1..4 {
         let rule = unaligned(off as u16);
-        case("a place between registers", returning(nop), (0, 0), off << 16, rule);
-        case("a return between registers", vec![RETURN], (0, 0), off << 16, rule);
+        case(
+            "a place between registers",
+            returning(nop),
+            (0, 0),
+            off << 16,
+            rule,
+        );
+        case(
+            "a return between registers",
+            vec![RETURN],
+            (0, 0),
+            off << 16,
+            rule,
+        );
         let rule = unaligned(4 + off as u16);
-        case("a call between registers", returning(call), (0, 0), off << 16, rule);
+        case(
+            "a call between registers",
+            returning(call),
+            (0, 0),
+            off << 16,
+            rule,
+        );
     }
 }
 
@@ -627,7 +784,10 @@ fn parts_broken(all: &mut Vec<Broken>) {
     let window = Rule::CallOutOfRange { pc: 0 };
     let sig = 1;
     let index = 0;
-    for (base, name) in [(5, "a tail call's window"), (6, "a tail call's window outside")] {
+    for (base, name) in [
+        (5, "a tail call's window"),
+        (6, "a tail call's window outside"),
+    ] {
         for code in [
             vec![ReturnCall { func: 1, base }],
             vec![ReturnCallHost { import: 0, base }],
@@ -637,7 +797,8 @@ fn parts_broken(all: &mut Vec<Broken>) {
             case(name, &results(1), code, window);
         }
     }
-    // the callee takes nothing and gives eight registers, which a host writes over the start of the frame
+    // the callee takes nothing and gives eight registers, which a host writes over the start of the
+    // frame
     let eight = |parts: &mut Parts| {
         let many = Signature::new(vec![], vec![WasmType::I64; 4]);
         parts.signatures[0] = many.clone();

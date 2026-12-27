@@ -30,9 +30,9 @@ const PROFILES: [FuelConfig; 3] = [
     },
 ];
 
-/// Runs `input` without a limit and then under each limit where version 1 stops at another charge, from
-/// the last to the first, and one below it: a run that stops has consumed what the charges before
-/// the failed one took, which is the next limit. A run with more than `most` charges skips
+/// Runs `input` without a limit and then under each limit where version 1 stops at another charge,
+/// from the last to the first, and one below it: a run that stops has consumed what the charges
+/// before the failed one took, which is the next limit. A run with more than `most` charges skips
 /// evenly.
 fn walk(pair: &Pair, input: &[i32], most: u64) -> Vec<String> {
     let inputs = [input.to_vec()];
@@ -165,9 +165,9 @@ fn a_limit_of_the_largest_number_never_runs_out() {
     }
 }
 
-/// A module that charges for itself: its code pays nothing, a host call takes the fuel, and what it keeps
-/// between calls is its memory and its globals. `main(add, low, high)` burns the i64 of the last two and
-/// ends by the parity of the sum so far.
+/// A module that charges for itself: its code pays nothing, a host call takes the fuel, and what it
+/// keeps between calls is its memory and its globals. `main(add, low, high)` burns the i64 of the
+/// last two and ends by the parity of the sum so far.
 #[test]
 fn a_host_charge_takes_any_amount_up_to_what_is_left() {
     let wasm = wat::parse_str(

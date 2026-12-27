@@ -96,8 +96,8 @@ impl Started {
         written.expect("the place is in the memory");
     }
 
-    /// Calls `function` on the `len` bytes at `at`. Returns its answer and how many Wasm operations it
-    /// took.
+    /// Calls `function` on the `len` bytes at `at`. Returns its answer and how many Wasm operations
+    /// it took.
     ///
     /// # Panics
     ///
@@ -114,7 +114,8 @@ impl Started {
         (answer, before - after)
     }
 
-    /// What the guest's decoder says of the `len` bytes at `at`: nothing of a module, else its error.
+    /// What the guest's decoder says of the `len` bytes at `at`: nothing of a module, else its
+    /// error.
     ///
     /// # Panics
     ///

@@ -161,8 +161,8 @@ pub fn import_linker() -> ImportLinker {
     linker
 }
 
-/// A linker that knows whatever `wasm` imports, by the place among its imports and free of charge. The
-/// types that it names are never freed.
+/// A linker that knows whatever `wasm` imports, by the place among its imports and free of charge.
+/// The types that it names are never freed.
 ///
 /// # Panics
 ///
@@ -183,9 +183,8 @@ pub fn linker_of(wasm: &[u8]) -> ImportLinker {
                         panic!("{} is no function", import.name);
                     };
                     let ty: &FuncType = &types[ty as usize];
-                    let leak = |types: &[ValType]| -> &'static [ValType] {
-                        Vec::leak(types.to_vec())
-                    };
+                    let leak =
+                        |types: &[ValType]| -> &'static [ValType] { Vec::leak(types.to_vec()) };
                     linker.insert_function(
                         ImportName::new(import.module, import.name),
                         id,

@@ -102,12 +102,12 @@ impl Pair {
         })
     }
 
-    /// Runs the program on every input in turn, on one instance of each version, which keeps its memory,
-    /// globals, fuel and log of host calls between runs, and describes each disagreement.
+    /// Runs the program on every input in turn, on one instance of each version, which keeps its
+    /// memory, globals, fuel and log of host calls between runs, and describes each disagreement.
     ///
-    /// Where a run of version 1 has no room on its stack and the same one of version 2 goes on, the two
-    /// have nothing in common from there on, and both begin anew. The reverse is a disagreement: nothing
-    /// takes more of the stack than it did.
+    /// Where a run of version 1 has no room on its stack and the same one of version 2 goes on, the
+    /// two have nothing in common from there on, and both begin anew. The reverse is a
+    /// disagreement: nothing takes more of the stack than it did.
     pub fn run(&self, inputs: &[Vec<i32>], limit: Option<u64>) -> Found {
         let mut found = Found::default();
         let (mut v1, mut v2) = match (self.on_v1(limit), self.on_v2(limit)) {
@@ -155,8 +155,8 @@ impl Pair {
         found
     }
 
-    /// One call of each of `calls`, an input and a fuel limit of its own, on one instance of each version
-    /// with a new host for each call, and what differs.
+    /// One call of each of `calls`, an input and a fuel limit of its own, on one instance of each
+    /// version with a new host for each call, and what differs.
     pub fn calls(&self, calls: &[(Vec<i32>, u64)]) -> Vec<String> {
         let mut v1 = self.on_v1(Some(0)).expect("nothing is charged");
         let mut v2 = self.on_v2(Some(0)).expect("nothing is charged");
@@ -258,8 +258,8 @@ fn mutable_globals(wasm: &[u8]) -> Vec<(u32, ValType)> {
     globals
 }
 
-/// What a program can tell of a reference: that of version 1 is a place in its code, that of version 2 a
-/// number.
+/// What a program can tell of a reference: that of version 1 is a place in its code, that of
+/// version 2 a number.
 fn as_seen(reference: u32) -> u32 {
     u32::from(reference != 0)
 }

@@ -116,10 +116,7 @@ fn every_instruction_names_its_family_and_operation() {
                 cond: 3,
             },
         ),
-        (
-            Numbered::Offset { value: 7 },
-            Family::Offset { value: 7 },
-        ),
+        (Numbered::Offset { value: 7 }, Family::Offset { value: 7 }),
         (
             Numbered::MemorySize { dst: 1 },
             Family::MemorySize { dst: 1 },

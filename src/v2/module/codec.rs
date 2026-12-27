@@ -10,8 +10,8 @@
 //!   a function, `6f` for one to something of the host;
 //! - `u32` import count; per import the `u32` id of the host function, its `u16` signature index,
 //!   the `u32` charge for its params and its schedule, one byte and the fields after it: `00` for
-//!   none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost and base, `03` and the
-//!   `u16` param, `u32` word cost, divisor and rate;
+//!   none, `01` and the `u32` cost, `02` and the `u16` param, `u32` word cost and base, `03` and
+//!   the `u16` param, `u32` word cost, divisor and rate;
 //! - `u32` function count; per function `u16` signature index, locals and registers and a `u32`
 //!   instruction count;
 //! - `u32` initial pages and page limit, `u32` data segment count; per segment `u32` offset,
@@ -19,12 +19,13 @@
 //! - `u32` global cell count and a `u32` per cell;
 //! - `u32` table count; per table its `u32` limit, a `u32` entry count and a `u32` reference per
 //!   entry;
-//! - `u32` element segment count; per segment its `u32` declared length, a `u32` count and that many
-//!   `u32` references; the data segments that code names likewise, with bytes;
+//! - `u32` element segment count; per segment its `u32` declared length, a `u32` count and that
+//!   many `u32` references; the data segments that code names likewise, with bytes;
 //! - zeros, none to three, up to a multiple of four bytes from the start of the module;
 //! - the code of the functions, one behind the other, 8 bytes an instruction: its `u16` opcode and
-//!   three `u16` fields, the last two of which can be one `u32`; [`Instruction`] says what they are.
-//!   A register is its distance in bytes from the start of the frame, and an unused field is zero;
+//!   three `u16` fields, the last two of which can be one `u32`; [`Instruction`] says what they
+//!   are. A register is its distance in bytes from the start of the frame, and an unused field is
+//!   zero;
 //! - the `u32` length of the Wasm that the module was made of, zero where it is left out, and its
 //!   bytes.
 //!

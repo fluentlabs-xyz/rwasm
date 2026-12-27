@@ -51,10 +51,10 @@ impl Code {
 
     pub(super) fn instructions(&self) -> &[Instruction] {
         let records: &[Record] = self.words.as_chunks().0;
-        // SAFETY: `Instruction` has the size and the alignment of a record, and the assertions of its
-        // layout say which fields it reads from where. The check has found in every record the opcode
-        // of a variant and, for a trap, a code that exists; every other field is an integer. The words
-        // are private to this type, which only gives them out to read.
+        // SAFETY: `Instruction` has the size and the alignment of a record, and the assertions of
+        // its layout say which fields it reads from where. The check has found in every record the
+        // opcode of a variant and, for a trap, a code that exists; every other field is an integer.
+        // The words are private to this type, which only gives them out to read.
         unsafe { core::slice::from_raw_parts(records.as_ptr().cast(), records.len()) }
     }
 }
@@ -109,8 +109,7 @@ impl At<'_> {
     fn registers(&self, places: usize) -> Result<(), FunctionRule> {
         // neither sum can wrap: a field has 16 bits
         let far = |field: usize| {
-            field < places
-                && self.fields[field] + u32::from(self.entry.reach[field]) > self.frame
+            field < places && self.fields[field] + u32::from(self.entry.reach[field]) > self.frame
         };
         if far(0) || far(1) || far(2) {
             return Err(self.outside());
@@ -435,8 +434,8 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// The callee finds its params, and the caller its results, from the place in `window` on inside
-    /// the caller's frame.
+    /// The callee finds its params, and the caller its results, from the place in `window` on
+    /// inside the caller's frame.
     fn check_call(&self, at: &At, signature: u32, window: usize) -> Result<(), FunctionRule> {
         let types = self.signature(at.pc, signature)?;
         if !at.holds(window, types.window_words()) {
@@ -461,8 +460,8 @@ impl Context<'_> {
         Ok(())
     }
 
-    /// The host as the callee of a tail call has its params and results at the start of the frame. A
-    /// callee out of a table can be of the host.
+    /// The host as the callee of a tail call has its params and results at the start of the frame.
+    /// A callee out of a table can be of the host.
     fn check_window_at_start(&self, at: &At, signature: u32) -> Result<(), FunctionRule> {
         let types = self.signature(at.pc, signature)?;
         if types.window_words() > usize::from(at.function.registers) {

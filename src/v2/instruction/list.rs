@@ -106,10 +106,10 @@ pub(crate) use for_each_instruction_family;
 /// Lists every instruction with its opcode, its fields in the order a record has them, and the rule
 /// of the module check for it, and hands the list to `$callback`.
 ///
-/// Behind the type of a field stands what it is. `R` is a place in the frame: of an `i32`, an
-/// `i64` or an `i128`, or the start of a `window`, which can lie at the frame's end; the result of a
-/// 64-bit binary operation goes by its kind in [`for_each_instruction_family`]. Every other type is a
-/// `number`.
+/// Behind the type of a field stands what it is. `R` is a place in the frame: of an `i32`, an `i64`
+/// or an `i128`, or the start of a `window`, which can lie at the frame's end; the result of a
+/// 64-bit binary operation goes by its kind in [`for_each_instruction_family`]. Every other type is
+/// a `number`.
 ///
 /// The instruction enum, the encoder, the table of the module check and the assertion of the layout
 /// are all generated from this one list, and the executor from the enum and the families, so they

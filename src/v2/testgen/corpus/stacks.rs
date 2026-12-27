@@ -10,8 +10,8 @@ pub(super) fn locals(count: usize) -> String {
 }
 
 /// Functions that lead to `op`, which reads the locals 0 and 1, `m` and `k`, and leaves an i32, in
-/// a frame near the last register: `$coarse(126, m, k)` called at the register `s` of its
-/// frame calls through to a function that starts 8128 + `s` + 3 `m` registers up, with nothing on the
+/// a frame near the last register: `$coarse(126, m, k)` called at the register `s` of its frame
+/// calls through to a function that starts 8128 + `s` + 3 `m` registers up, with nothing on the
 /// stack but two params and a local. Its nested calls are 128 + `m`.
 pub fn at_the_end(op: &str) -> String {
     format!(
@@ -289,10 +289,19 @@ pub(super) fn host_cases() -> Vec<Case> {
             "i64.const 3 i32.const 0 call_indirect (param i64) (result i32 i64)
              i32.wrap_i64 i32.add",
         ),
-        ("a host call that is the last thing of a function", "call $last"),
+        (
+            "a host call that is the last thing of a function",
+            "call $last",
+        ),
     ] {
         let mut case = deep(name, functions, op, &[0]);
-        case.wat = module(case.wat.strip_prefix("(module").unwrap().strip_suffix(')').unwrap());
+        case.wat = module(
+            case.wat
+                .strip_prefix("(module")
+                .unwrap()
+                .strip_suffix(')')
+                .unwrap(),
+        );
         cases.push(case);
         cases.extend(ends(name, functions, op, &[0], module));
     }
