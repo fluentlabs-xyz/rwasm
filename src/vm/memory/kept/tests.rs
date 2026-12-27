@@ -102,15 +102,20 @@ impl Twin {
                 window.unwrap().copy_from_slice(&new);
             }
             3 | 4 => {
-                // as the interpreter's loop stores a word, a half and a byte
-                let way = random.random_range(0..3);
-                let store = [View::store, View::store16, View::store8][way];
-                let value: u32 = random.random();
+                // as the interpreter's loop stores a pair of words, a word, a half and a byte
+                let way = random.random_range(0..4);
+                let value: u64 = random.random();
                 let mut view = self.memory.view();
-                if store(&mut view, (at as u32).into(), 0, value.into()).is_err() {
+                let stored = if way == 0 {
+                    view.store64((at as u32).into(), 0, value)
+                } else {
+                    let store = [View::store, View::store16, View::store8][way - 1];
+                    store(&mut view, (at as u32).into(), 0, (value as u32).into())
+                };
+                if stored.is_err() {
                     return;
                 }
-                new = value.to_le_bytes()[..4 >> way].to_vec();
+                new = value.to_le_bytes()[..8 >> way].to_vec();
             }
             _ => {
                 let from = random.random_range(0..=size - len);

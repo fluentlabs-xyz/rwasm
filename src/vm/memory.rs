@@ -4,23 +4,32 @@ use core::ptr::NonNull;
 
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
 mod kept;
-#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+#[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+mod plain;
+#[cfg(target_endian = "little")]
 mod view;
 
-#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
-use kept::Buffer;
-#[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
-type Buffer = Vec<u8>;
 #[cfg(all(test, feature = "proved-interpreter", not(feature = "memory-pool")))]
 pub(crate) use kept::drain_zero_buffers;
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+use kept::{Buffer, Marks};
+#[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+use plain::Buffer;
+#[cfg(all(
+    target_endian = "little",
+    not(all(feature = "proved-interpreter", not(feature = "memory-pool")))
+))]
+use plain::Marks;
+#[cfg(target_endian = "little")]
+pub(crate) use view::View;
 
 /// Shared linear memory backing store for a running module.
 /// Tracks current size in Wasm pages and provides bounds-checked read/write helpers.
 ///
-/// The bytes live either in a `Vec` owned by the memory, grown in page-sized steps, or, with the
-/// `memory-pool` feature, in a slot leased from a [`crate::MemoryPool`] (see
+/// The bytes live either in a `Vec` of words owned by the memory, grown in page-sized steps, or, with
+/// the `memory-pool` feature, in a slot leased from a [`crate::MemoryPool`] (see
 /// [`GlobalMemory::pooled`]). Both are reached through the same base pointer and length, so the
-/// VM's access path does not branch on the backing.
+/// VM's access path does not branch on the backing. The first byte lies where a word may.
 ///
 /// With the feature `proved-interpreter`, and without `memory-pool`, the `Vec` may be longer than the
 /// memory, all zeros behind it, and goes to a later memory when this one ends: see `kept`.
@@ -47,7 +56,6 @@ pub struct GlobalMemory {
     #[cfg(all(feature = "memory-pool", unix))]
     lease: Option<crate::MemoryLease>,
     /// Whether the memory takes no kept buffer, since it would hold it for too long.
-    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
     is_lasting: bool,
 }
 
@@ -73,9 +81,6 @@ impl GlobalMemory {
         if initial_len > max_allowed_memory_pages.to_bytes().unwrap() {
             unreachable!("rwasm: initial memory size is greater than the maximum");
         }
-        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
-        let mut buffer = alloc::vec![0; initial_len];
-        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
         let mut buffer = Buffer::zeroed(initial_len);
         Self {
             base: Self::base_of(&mut buffer),
@@ -85,19 +90,14 @@ impl GlobalMemory {
             max_allowed_memory_pages,
             #[cfg(all(feature = "memory-pool", unix))]
             lease: None,
-            #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
             is_lasting: false,
         }
     }
 
     /// A zero-page memory with the limit of this one, for an instance that lives as long.
     pub(crate) fn successor(&self) -> Self {
-        #[allow(unused_mut)]
         let mut next = Self::new(Pages::new_unchecked(0), self.max_allowed_memory_pages);
-        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
-        {
-            next.is_lasting = self.is_lasting;
-        }
+        next.is_lasting = self.is_lasting;
         next
     }
 
@@ -105,10 +105,7 @@ impl GlobalMemory {
     /// after their run. They leave the kept buffers to the memories that come and go. Without
     /// kept buffers it says nothing.
     pub(crate) fn set_lasting(&mut self) {
-        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
-        {
-            self.is_lasting = true;
-        }
+        self.is_lasting = true;
     }
 
     /// The address of a `Vec`'s heap block (dangling, but non-null and aligned, when empty).
@@ -125,12 +122,13 @@ impl GlobalMemory {
     #[cfg(all(feature = "memory-pool", unix))]
     pub fn pooled(lease: crate::MemoryLease, max_allowed_memory_pages: Pages) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: Buffer::default(),
             base: lease.slot().base_ptr(),
             len: 0,
             current_pages: Pages::new_unchecked(0),
             max_allowed_memory_pages,
             lease: Some(lease),
+            is_lasting: false,
         }
     }
 
@@ -166,15 +164,26 @@ impl GlobalMemory {
         if let Some(lease) = &mut self.lease {
             lease.slot_mut().mark_dirty(offset, len);
         }
-        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
         self.buffer.mark(offset, len);
-        #[cfg(not(any(
-            all(feature = "memory-pool", unix),
-            all(feature = "proved-interpreter", not(feature = "memory-pool"))
-        )))]
-        {
-            let _ = (offset, len);
-        }
+    }
+
+    /// The memory as the loop of an interpreter holds it.
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    pub(crate) fn view(&mut self) -> View<'_> {
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let marks = self.buffer.marks();
+        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+        let marks = Marks {
+            #[cfg(all(feature = "memory-pool", unix))]
+            slot: self.lease.as_mut().map(|lease| lease.slot_mut()),
+            #[cfg(not(all(feature = "memory-pool", unix)))]
+            memory: core::marker::PhantomData,
+        };
+        // SAFETY: `base` lies on a word, being that of a `Vec` of words or of a mapping, and the
+        // `len` bytes there are the memory's and marked by its own marks. The view borrows the
+        // memory, so neither changes while it lives.
+        unsafe { View::new(self.base, self.len, marks) }
     }
 
     /// Returns the number of pages in use by the linear memory.
@@ -219,12 +228,6 @@ impl GlobalMemory {
             self.current_pages = desired_pages;
             return Some(current_pages);
         }
-        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
-        let room = self
-            .buffer
-            .try_reserve_exact(new_size.checked_sub(self.buffer.len())?)
-            .map(|()| self.buffer.resize(new_size, 0));
-        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
         let room = self.buffer.try_grow(new_size, !self.is_lasting);
         if room.is_err() {
             // In a proved program the answer would say that the limit forbids what it allows. Only

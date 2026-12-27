@@ -9,12 +9,13 @@
 use alloc::{collections::TryReserveError, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
+    marker::PhantomData,
     mem::take,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// The bytes that one mark stands for.
-pub(super) const MARKED: usize = 4096;
+const MARKED: usize = 4096;
 /// The bytes of a word. A mark is written as a byte, and they are read by the word.
 const WORD: usize = size_of::<u32>();
 /// The most bytes that a thread's kept buffers hold together, those that are lent included. A larger
@@ -33,6 +34,32 @@ pub(super) struct Buffer {
     marks: Vec<u32>,
     /// Set where the buffer counts among the kept ones of a thread.
     share: Option<Share>,
+}
+
+/// The marks of a buffer for the stores of an interpreter's loop. Nothing else can reach them
+/// meanwhile.
+pub(super) struct Marks<'m> {
+    /// The first of them, a byte each; they cover the whole buffer.
+    first: *mut u8,
+    buffer: PhantomData<&'m mut Buffer>,
+}
+
+impl Marks<'_> {
+    /// Marks a store of `SIZE` bytes at `at`.
+    ///
+    /// # Safety
+    ///
+    /// The buffer has these bytes.
+    #[inline(always)]
+    pub(super) unsafe fn mark<const SIZE: usize>(&mut self, at: usize) {
+        // SAFETY: the marks cover the whole buffer, and the caller vouches that it holds the bytes.
+        unsafe {
+            *self.first.add(at / MARKED) = 1;
+            if !at.is_multiple_of(SIZE) {
+                *self.first.add((at + SIZE - 1) / MARKED) = 1;
+            }
+        }
+    }
 }
 
 /// The part of one buffer in a thread's count of kept bytes; it leaves the count when dropped, on any
@@ -91,8 +118,16 @@ impl Buffer {
     }
 
     /// The first mark, a byte; there is one for each [`MARKED`] bytes of the buffer.
-    pub(super) fn marks(&mut self) -> *mut u8 {
+    fn first_mark(&mut self) -> *mut u8 {
         self.marks.as_mut_ptr().cast()
+    }
+
+    #[inline(always)]
+    pub(super) fn marks(&mut self) -> Marks<'_> {
+        Marks {
+            first: self.first_mark(),
+            buffer: PhantomData,
+        }
     }
 
     /// Its size in bytes.
@@ -137,7 +172,7 @@ impl Buffer {
         let (first, last) = (offset / MARKED, (offset + len - 1) / MARKED);
         let count = self.marks.len() * WORD;
         // SAFETY: a word is as many bytes that are all numbers, and `self` is borrowed for as long.
-        let marks = unsafe { core::slice::from_raw_parts_mut(self.marks(), count) };
+        let marks = unsafe { core::slice::from_raw_parts_mut(self.first_mark(), count) };
         if first == last {
             marks[first] = 1;
         } else {
