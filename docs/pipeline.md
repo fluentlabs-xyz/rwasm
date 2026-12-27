@@ -118,32 +118,44 @@ meter rather than what the language allows.
   case; the bound covers the rest. The Wasmtime strategy inherits the bound through the rwasm
   front end it runs first.
 
-### Stack limits on both backends
+### Stack limits
 
-The rwasm VM stops an execution at `N_MAX_RECURSION_DEPTH` (1024) frames, or when the frames on
-the call chain no longer fit its value-stack window (`N_MAX_STACK_SIZE` slots plus
-`N_STACK_TRAMPOLINE_HEADROOM`). The Wasmtime backend emulates both limits in compiled code, so a
-call chain traps `StackOverflow` at the same frame on both (`wasmtime::RwasmStackLimits`, set by
-`wasmtime_engine`):
+There are two rules, one of the register machine (`src/v2`) and of the code that Wasmtime compiles, and
+one of the stack machine.
 
-- every module compiled for the Wasmtime engine carries the `rwasm.frames` custom section, the
-  `StackCheck` the rwasm translator emitted for each function (`ModuleParser::frame_heights`); a
-  function prologue traps when its frame base plus its parameters and that height exceed the
-  window, like `StackCheck` on rwasm;
+**The register machine and Wasmtime.** A call, one of the host included, traps `StackOverflow` when
+`N_MAX_RECURSION_DEPTH` (1024) calls are open; a call in tail position opens none. A function traps when
+its frame, behind the registers of its callers that the call leaves in use, does not end within
+`v2::MAX_STACK_SLOTS` registers, behind its first charge of fuel. An `i64` operator and the price of a
+host call take nothing of either. Compiled code holds both limits with counters of its own
+(`wasmtime::RwasmStackLimits`, set by `wasmtime_engine`):
+
+- every module compiled for the Wasmtime engine carries the `rwasm.frames` custom section: for each
+  function the registers of the v2 module's one less its params, and zero for an import. A function
+  prologue traps when its frame base plus its parameters and that number exceed the limit;
 - a call site traps when the call stack is full, then publishes the callee's depth and frame base
   (the caller's base plus its parameters, locals and the operands below the arguments) to the
   store; nothing is restored after the call, the caller keeps its own counters in registers, so a
-  tail call publishes the caller's own depth and base again, like `ReturnCallInternal`, in case
-  an earlier call of the same frame left the callee's in the store;
-- an `i64` operator that rwasm runs in a hidden snippet frame checks that frame's depth (two frames
-  for div/rem, which call the shared `UDivMod64` core) and height before the operator runs;
-- the host trampolines check the import trampoline's frame (the parameters plus the temporaries of
-  its syscall fuel prologue) on every path into an import, next to the syscall fuel.
+  tail call publishes the caller's own depth and base again, in case an earlier call of the same
+  frame left the callee's in the store.
 
-`WASMTIME_MAX_WASM_STACK` sizes the native stack so that every execution these limits admit fits
-(8 bytes per slot of the window, because Cranelift spills every live value into an 8-byte slot,
-plus a per-frame allowance for the deepest chain): it is a backstop, not a limit a module can
-observe. `tests/stack-overflow.rs` pins both engines to the same outcome at each boundary.
+A module with a start function or an import other than a function is none of v2; its frames are those
+that the stack machine's translator gives (`ModuleParser::frame_heights`).
+
+One order differs: with 1024 calls open, a call through a table of an entry with another type ends as
+`StackOverflow` on the register machine and as `BadSignature` in compiled code.
+
+`WASMTIME_MAX_WASM_STACK` sizes the native stack: 8 bytes per register, because Cranelift spills every
+live value into an 8-byte slot, plus an allowance for each frame of the deepest chain. The allowance
+has room for 40 values beside the registers: an expression that a function has on both sides of a call is
+computed once and kept. A function with many more of them that also recurses to the last depth runs out
+of the native stack first. `src/v2/executor/tests/compiled.rs`, `tests/stack-overflow.rs` and
+`src/wasmtime/tests.rs` hold the two together at each boundary.
+
+**The stack machine** stops an execution at `N_MAX_RECURSION_DEPTH` frames too, or when the frames on
+the call chain no longer fit its value-stack window (`N_MAX_STACK_SIZE` slots plus
+`N_STACK_TRAMPOLINE_HEADROOM`). An `i64` operator that it runs in a snippet and the trampoline of an
+import are frames there and take slots, so it can stop where the other two go on.
 
 ## 3) Module construction
 

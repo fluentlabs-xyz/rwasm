@@ -4,6 +4,9 @@
 //! of them use every item, so unused-item warnings are suppressed.
 #![allow(dead_code)]
 
+#[cfg(feature = "wasmtime")]
+pub mod registers;
+
 use rwasm::{ImportLinker, ImportName, StoreTr, TrapCode, TypedCaller, Value};
 use rwasm_fuel_policy::SyscallFuelParams;
 use std::{str::from_utf8, sync::Arc};

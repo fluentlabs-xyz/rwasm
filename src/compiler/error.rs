@@ -61,6 +61,10 @@ pub enum CompilationError {
         size: u32,
         limit: u32,
     },
+    /// The compiler of [`v2`](crate::v2), whose functions give the Wasmtime backend its frames,
+    /// does not take the module.
+    #[cfg(feature = "wasmtime")]
+    Registers(alloc::boxed::Box<crate::v2::Error>),
     /// Wasmtime rejected a binary that passed rwasm validation.
     #[cfg(feature = "wasmtime")]
     WasmtimeCompilationFailed(wasmtime::Error),
@@ -144,6 +148,8 @@ impl core::fmt::Display for CompilationError {
             CompilationError::TableSizeExceedsLimit { size, limit } => {
                 write!(f, "table size {size} exceeds compilation limit {limit}")
             }
+            #[cfg(feature = "wasmtime")]
+            CompilationError::Registers(err) => write!(f, "no register frames ({err})"),
             #[cfg(feature = "wasmtime")]
             CompilationError::WasmtimeCompilationFailed(err) => {
                 write!(f, "wasmtime compilation failed ({err})")

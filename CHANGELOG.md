@@ -21,6 +21,25 @@ are in `.claude/skills/bump-version/SKILL.md`.
   without the feature. With `memory-pool` only the 64-bit operations remain of it.
 
 ### Changed
+- The register machine (`v2`) stores the operations that it runs: `Module::decode` checks them
+  and an `Instance` runs them where they lie, with nothing prepared from them. A register stands in
+  the code by its distance in bytes. The layout is that of `src/v2/module/codec.rs`; no module of the
+  former one decodes. Breaking for its users:
+  - `Module::compile` takes an `Entry` (one name, or several of which each may have a type), whether
+    the module carries its `Source`, and gives a `Compiled`: the module and what its Wasm carries as
+    constructor params. `Module::from_parts` and the decoder run one check; `Error::EntryType`,
+    `Error::NoEntry` and `FunctionRule` name what they refuse.
+  - `Instance::execute` takes the place of an entry, and gives `Outcome::Paused` where the host's
+    handler returns `TrapCode::InterruptionCalled`; `Instance::resume` goes on with the results of
+    that call. An `Instance` shares its `Module`, and is a `StoreTr`.
+  - The end of the stack is no longer that of the stack machine: a function takes its own registers,
+    of `MAX_STACK_SLOTS` (8205) for all open frames, and neither an `i64` operator nor a host call
+    takes any. A run that ended in `StackOverflow` there can go on.
+- The Wasmtime backend holds those limits instead of the stack machine's, whose own stay as they
+  were. The frames come from the v2 compiler, so `compile_wasmtime_module` refuses a function above
+  `v2::MAX_STACK_SLOTS` registers with `CompilationError::Registers`. `wasmtime_syscall_handler` no
+  longer takes the result types. `WASMTIME_MAX_WASM_STACK` is 512 KiB, up from 224 KiB: the
+  thread that runs compiled code needs that much. The `wasmtime` feature needs a little-endian target.
 - The version byte of a module numbers the compiler's output (`RwasmVersion`), and the compiler now
   writes 3. Modules with 1 decode and run as before, and `RwasmModuleInner::version` keeps the number
   when a module is encoded again. 2 is the format of the register machine. **Every node and every

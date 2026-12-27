@@ -1,4 +1,6 @@
 mod accesses;
+#[cfg(feature = "wasmtime")]
+mod compiled;
 mod pause;
 #[cfg(all(feature = "memory-pool", unix))]
 mod pool;
@@ -37,9 +39,11 @@ fn result_words(module: &Module) -> usize {
 }
 
 fn hosted(module: &Module) -> Instance<Host> {
-    Instance::with_host(module.clone(), Host::default(), |caller, id, params, results| {
-        host::handler(caller, id, params, results)
-    })
+    Instance::with_host(
+        module.clone(),
+        Host::default(),
+        |caller, id, params, results| host::handler(caller, id, params, results),
+    )
 }
 
 fn untyped(words: &[i32]) -> Vec<UntypedValue> {
@@ -89,14 +93,20 @@ fn generated_programs_reach_every_instruction_family_and_trap() {
     for seed in 0..300 {
         let program = generate(seed);
         let module = compile(&program.wasm);
-        for code in module.functions().iter().map(|function| module.code(function)) {
+        for code in module
+            .functions()
+            .iter()
+            .map(|function| module.code(function))
+        {
             for (pc, instruction) in code.iter().enumerate() {
                 let family = format!("{:?}", instruction.family());
                 families.insert(family.split(' ').next().unwrap().to_owned());
                 if instruction.target().is_some_and(|to| to as usize <= pc) {
                     shapes.insert("back edge");
                 }
-                if matches!(instruction, crate::v2::Instruction::Return { .. }) && pc + 1 < code.len() {
+                if matches!(instruction, crate::v2::Instruction::Return { .. })
+                    && pc + 1 < code.len()
+                {
                     shapes.insert("early return");
                 }
             }
@@ -249,7 +259,11 @@ fn memory_grows_to_the_compilers_limit() {
     for (memory, page_limit, pages) in [("1", 3, 3), ("1 8", 3, 3), ("1 2", 3, 2), ("3", 3, 3)] {
         let mut instance = Instance::new(compile(memory, page_limit));
         let grown = [1, 3, 1, 1, -1, 0].map(|pages| run_v2(&mut instance, &[pages]));
-        assert_eq!(grown[5], Ok(vec![pages]), "(memory {memory}) under {page_limit}");
+        assert_eq!(
+            grown[5],
+            Ok(vec![pages]),
+            "(memory {memory}) under {page_limit}"
+        );
     }
     let above = N_MAX_ALLOWED_MEMORY_PAGES + 1;
     let limit = compile("0", above).memory().page_limit;
@@ -272,8 +286,11 @@ fn a_counted_run_counts_executed_instructions_and_function_entries() {
     );
     let run = |params: [i32; 2]| {
         let mut out = [UntypedValue::default()];
-        let (result, counts) =
-            Instance::new(module.clone()).execute_counted(0, &params.map(UntypedValue::from), &mut out);
+        let (result, counts) = Instance::new(module.clone()).execute_counted(
+            0,
+            &params.map(UntypedValue::from),
+            &mut out,
+        );
         (result.map_err(|err| format!("{err}")), counts)
     };
     // `$load`: the long load, its `Offset`, `Return`; `main` per iteration: `Move`, `Call`,
@@ -351,8 +368,9 @@ fn a_host_result_of_another_type_ends_the_run() {
         r#"(module (import "host" "split" (func $split (param i64) (result i32 i64)))
           (func (export "main") (result i32) i64.const 7 call $split drop))"#,
     );
-    let run =
-        |handler: HostHandler<()>| run_v2(&mut Instance::with_host(module.clone(), (), handler), &[]);
+    let run = |handler: HostHandler<()>| {
+        run_v2(&mut Instance::with_host(module.clone(), (), handler), &[])
+    };
     assert_eq!(run(|_, _, _, _| Ok(())), Ok(vec![0]));
     let mistyped = run(|_, _, _, results| {
         results[1] = Value::I32(1);

@@ -16,8 +16,8 @@ pub use self::{
     syscall_handler::wasmtime_syscall_handler,
 };
 use crate::{
-    wasmtime::context::WrappedContext, CompilationConfig, CompilationError, ImportName,
-    ModuleParser, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
+    v2, wasmtime::context::WrappedContext, CompilationConfig, CompilationError, ImportLinker,
+    ImportName, ModuleParser, N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
 };
 use lru::LruCache;
 use rwasm_fuel_policy::SyscallFuelParams;
@@ -213,20 +213,48 @@ fn check_compile_limits(
     Ok(())
 }
 
-/// The frame height of every function of `wasm_binary` under `compilation_config`, as the rwasm
-/// translator records it (see [`ModuleParser::frame_heights`]).
+/// What the frame of every function of `wasm_binary` has beside its params, in Wasm index order
+/// with the imports first: the registers of the v2 module's functions.
 ///
-/// Runs the rwasm translator without finalizing a module: the entrypoint, start-section and
-/// code-size policies of [`crate::RwasmModule::compile`] do not apply, the translator's own
-/// rejections (an unresolved import, an unsupported local type, a frame past
-/// `N_MAX_STACK_SIZE`) do.
-fn rwasm_frame_heights(
+/// Start functions and imported globals and tables are no part of v2, so no instance of it runs
+/// beside the compiled code of a module with one. The frames are those of the stack machine's
+/// translator then, which are never smaller than what the operators need.
+fn frame_heights(
     compilation_config: &CompilationConfig,
     wasm_binary: &[u8],
 ) -> Result<Vec<u32>, CompilationError> {
-    let mut parser = ModuleParser::new(compilation_config.clone());
-    parser.parse(wasm_binary)?;
-    Ok(parser.frame_heights())
+    let compiled = v2::Module::compile(
+        wasm_binary,
+        // which functions the host may enter is not asked here
+        v2::Entry::AnyOf(&[]),
+        compilation_config.max_allowed_memory_pages,
+        compilation_config.max_code_len,
+        compilation_config
+            .import_linker
+            .as_deref()
+            .unwrap_or(&ImportLinker::default()),
+        // the frames are the same with fuel, whose prices the executor charges
+        None,
+        v2::Source::LeftOut,
+    );
+    match compiled {
+        Ok(compiled) => {
+            let module = compiled.module;
+            let imports = module.imports().iter().map(|_| 0);
+            let functions = module.functions().iter();
+            let beside = functions.map(|it| u32::from(it.registers()) - u32::from(it.params()));
+            Ok(imports.chain(beside).collect())
+        }
+        Err(v2::Error::Unsupported(_) | v2::Error::UnsupportedOperator(_)) => {
+            let mut parser = ModuleParser::new(compilation_config.clone());
+            parser.parse(wasm_binary)?;
+            Ok(parser.frame_heights())
+        }
+        Err(v2::Error::Wasm(error)) => Err(CompilationError::MalformedWasmBinary(error)),
+        Err(v2::Error::UnknownImport(_)) => Err(CompilationError::UnresolvedImportFunction),
+        Err(v2::Error::ImportTypeMismatch(_)) => Err(CompilationError::MalformedImportFunctionType),
+        Err(error) => Err(CompilationError::Registers(Box::new(error))),
+    }
 }
 
 /// Appends the [`wasmtime::RWASM_FRAMES_SECTION`] custom section to `wasm_binary`: one
@@ -261,9 +289,9 @@ pub(crate) fn with_frame_heights_section(wasm_binary: &[u8], frame_heights: &[u3
 
 /// Compiles a wasm binary with the Wasmtime engine configured by `compilation_config`.
 ///
-/// The engine emulates the rwasm stack limits (see [`crate::wasmtime::wasmtime_engine`]) and
-/// needs the frame height of every function for that, so the binary is first run through the
-/// rwasm translator (see `rwasm_frame_heights`); the heights travel to Cranelift in the
+/// The compiled code holds the stack limits of rWasm (see [`crate::wasmtime::wasmtime_engine`]) and
+/// needs the frame of every function for that, so the binary is first run through the compiler of
+/// [`v2`](crate::v2) (see `frame_heights`); the frames travel to Cranelift in the
 /// [`wasmtime::RWASM_FRAMES_SECTION`] custom section. Beyond that and Wasmtime's own validation
 /// this only enforces the rwasm compile-time resource caps (see [`check_compile_limits`]): the
 /// entrypoint and start-section policies of [`crate::RwasmModule::compile`] are not applied.
@@ -292,37 +320,49 @@ pub fn compile_wasmtime_module_on(
 ) -> Result<WasmtimeModule, CompilationError> {
     let wasm_binary = wasm_binary.as_ref();
     check_compile_limits(&compilation_config, wasm_binary)?;
-    let frame_heights = rwasm_frame_heights(&compilation_config, wasm_binary)?;
-    compile_with_frame_heights(engine, compilation_config, wasm_binary, &frame_heights)
-}
-
-/// [`compile_wasmtime_module`] for a binary whose frame heights the caller already has from
-/// the rwasm front end.
-pub(crate) fn compile_wasmtime_module_with_frame_heights(
-    compilation_config: CompilationConfig,
-    wasm_binary: &[u8],
-    frame_heights: &[u32],
-) -> Result<WasmtimeModule, CompilationError> {
-    let engine = wasmtime_engine(&compilation_config);
-    compile_with_frame_heights(&engine, compilation_config, wasm_binary, frame_heights)
-}
-
-fn compile_with_frame_heights(
-    engine: &wasmtime::Engine,
-    compilation_config: CompilationConfig,
-    wasm_binary: &[u8],
-    frame_heights: &[u32],
-) -> Result<WasmtimeModule, CompilationError> {
-    check_compile_limits(&compilation_config, wasm_binary)?;
+    let frame_heights = frame_heights(&compilation_config, wasm_binary)?;
     #[cfg(feature = "debug-print")]
     print!("compiling wasmtime module... ");
     let start = Instant::now();
-    let wasm_binary = with_frame_heights_section(wasm_binary, frame_heights);
+    let wasm_binary = with_frame_heights_section(wasm_binary, &frame_heights);
     let module = wasmtime::Module::new(engine, &wasm_binary)
         .map_err(CompilationError::WasmtimeCompilationFailed);
     #[cfg(feature = "debug-print")]
     println!("{:?}", start.elapsed());
-    module.map(|module| WasmtimeModule::new(module, &compilation_config))
+    let module = module?;
+    check_syscall_fuel(&compilation_config, &module)?;
+    Ok(WasmtimeModule::new(module, &compilation_config))
+}
+
+/// Refuses a fuel schedule of an import that no charge can be made by: a constant above `u32`, or a
+/// metered parameter that is no `i32` of the import.
+fn check_syscall_fuel(
+    compilation_config: &CompilationConfig,
+    module: &wasmtime::Module,
+) -> Result<(), CompilationError> {
+    let Some(import_linker) = compilation_config
+        .import_linker
+        .as_ref()
+        .filter(|_| compilation_config.builtins_consume_fuel)
+    else {
+        return Ok(());
+    };
+    for import in module.imports() {
+        let name = ImportName::new(import.module(), import.name());
+        let Some(entity) = import_linker.resolve_by_import_name(&name) else {
+            continue;
+        };
+        match &entity.syscall_fuel_param {
+            SyscallFuelParams::Const(base) if u32::try_from(*base).is_err() => {
+                return Err(CompilationError::SyscallFuelOutOfBounds);
+            }
+            policy if !context::meters_an_i32(policy, entity.params) => {
+                return Err(CompilationError::InvalidSyscallFuelParam);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 const MAX_CACHED_COMPILED_MODULES: usize = 10_000;
@@ -361,8 +401,8 @@ pub fn compile_wasmtime_module_cached(
 /// accepted under the same key by the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CachePolicy {
-    /// Validated by Wasmtime, the rwasm compile-time resource caps and the rwasm translator
-    /// (which records the frame heights), but not by the module-level policies of the rwasm
+    /// Validated by Wasmtime, the rwasm compile-time resource caps and the compiler that gives the
+    /// frames, but not by the module-level policies of the rwasm
     /// front end: entrypoint, start section, memory export.
     WasmtimeOnly,
     /// Validated by the full rwasm front end before Wasmtime compiled it.

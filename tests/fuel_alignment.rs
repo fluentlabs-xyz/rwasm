@@ -18,9 +18,12 @@
 //!
 //! The absolute numbers asserted below double as a record of the shared schedule.
 
+mod common;
+
+use common::registers::Both;
 use rwasm::{
-    for_each_strategy, CompilationConfig, ImportLinker, ImportName, StoreTr, SyscallHandler,
-    TrapCode, TypedCaller, Value,
+    for_each_strategy, v2::MAX_STACK_SLOTS, CompilationConfig, ImportLinker, ImportName, StoreTr,
+    SyscallHandler, TrapCode, TypedCaller, Value,
 };
 use rwasm_fuel_policy::{LinearFuelParams, QuadraticFuelParams, SyscallFuelParams};
 use std::sync::Arc;
@@ -961,13 +964,12 @@ fn out_of_fuel_matches_for_metered_builtins_called_through_a_table() {
     assert_aligned(&rwasm, &wasmtime);
 }
 
-/// The import trampoline reserves the temporaries of its fuel prologue (two slots for
-/// `LinearFuel`, four for `QuadraticFuel`). A function whose stack peak sits exactly at the
-/// value stack's initial capacity — one parameter, the locals below and one argument make 32 —
-/// used to trap `StackOverflow` on rwasm at the prologue's first push while Wasmtime ran it
-/// (audit round 5, R5-2). Every peak from well below to well above the boundary must agree.
+/// The price of a host call takes no registers: a function whose call is at the end of the
+/// registers that there are, or of those that the machine has made so far, runs and pays as
+/// compiled code does.
 #[test]
-fn metered_builtin_call_at_stack_capacity_matches() {
+fn a_metered_host_call_at_the_last_registers_matches() {
+    let host = |_: &[Value], _: &mut [Value]| Ok(());
     let mut import_linker = ImportLinker::default();
     import_linker.insert_function(
         ImportName::new("env", "linear_call"),
@@ -987,15 +989,19 @@ fn metered_builtin_call_at_stack_capacity_matches() {
             local_depth: 1,
             word_cost: 3,
             divisor: 2,
-            fuel_denom_rate: 4,
+            fuel_denom_rate: 1,
         }),
         &[ValType::I32],
         &[],
     );
-    let import_linker = Arc::new(import_linker);
-    for import in ["linear_call", "quadratic_call"] {
-        for locals in 24..=36 {
-            let wat = format!(
+    // for two words of memory
+    for (import, price) in [
+        ("linear_call", 7 + 5 * 2),
+        ("quadratic_call", 3 * 2 + 2 * 2 / 2),
+    ] {
+        // the param of `main` and that of the call beside them
+        for locals in (24..=36).chain(MAX_STACK_SLOTS - 6..=MAX_STACK_SLOTS - 2) {
+            let wasm = wat::parse_str(format!(
                 r#"
                 (module
                   (import "env" "{import}" (func $builtin (param i32)))
@@ -1005,22 +1011,20 @@ fn metered_builtin_call_at_stack_capacity_matches() {
                 )
                 "#,
                 locals = vec!["i32"; locals].join(" ")
-            );
-            let run = Run {
-                import_linker: import_linker.clone(),
-                syscall_handler: accepting_syscall_handler,
-                params: &[Value::I32(64)],
-                results: &[Value::I32(0)],
-                ..Run::plain(&wat, Some(10_000))
+            ))
+            .unwrap();
+            let both = Both::new(&wasm, import_linker.clone(), host).unwrap();
+            let run = |fuel| {
+                let [(_, v2), (_, wasmtime)] = both.run(&[Value::I32(64)], &[Value::I32(0)], fuel);
+                assert_eq!(v2, wasmtime, "{import} with {locals} locals and {fuel}");
+                v2
             };
-            let (rwasm, wasmtime) = run.execute();
-            assert_eq!(rwasm.trap, None, "{import} with {locals} locals");
-            assert_eq!(
-                rwasm.result,
-                vec![Value::I32(64)],
-                "{import} with {locals} locals"
-            );
-            assert_aligned(&rwasm, &wasmtime);
+            let ended = run(10_000);
+            assert_eq!(ended.end, Ok(vec![Value::I32(64)]), "{import}, {locals}");
+            let taken = 10_000 - ended.fuel.unwrap();
+            assert!(taken > price, "{import}, {locals}: {taken}");
+            assert_eq!(run(taken).fuel, Some(0));
+            assert_eq!(run(taken - 1).end, Err(TrapCode::OutOfFuel));
         }
     }
 }

@@ -49,6 +49,7 @@ For small documentation-only changes, `git diff --check` is a reasonable local v
 - `src/` contains the compiler, module model, opcode types, VM, strategy layer, and Wasmtime integration.
 - `e2e/` contains end-to-end harnesses and testsuite integration.
 - `snippets/` contains snippet fixtures and tests that use the pinned nightly toolchain.
+- `v1-reference/` holds the register machine (`src/v2`) against the pinned stack machine; a workspace of its own, run with `cargo test --manifest-path v1-reference/Cargo.toml`.
 - `examples/` contains sample modules and programs.
 - `benches/` contains Criterion benchmarks.
 - `.github/workflows/` contains CI, clippy, coverage, benchmark, and publish workflows.

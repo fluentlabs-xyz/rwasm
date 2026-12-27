@@ -37,7 +37,7 @@ fn param_slot_depth(params: &[ValType], param_index: u32) -> Result<LocalDepth, 
 
 /// The peak temporary stack usage of the syscall metering prologue for `syscall_fuel_param`, in
 /// 32-bit slots on top of the import's parameters; the import trampoline's `StackCheck`.
-pub(crate) fn syscall_fuel_temporary_slots(syscall_fuel_param: &SyscallFuelParams) -> u32 {
+fn syscall_fuel_temporary_slots(syscall_fuel_param: &SyscallFuelParams) -> u32 {
     match syscall_fuel_param {
         SyscallFuelParams::None | SyscallFuelParams::Const(_) => 0,
         SyscallFuelParams::LinearFuel(_) => 2,

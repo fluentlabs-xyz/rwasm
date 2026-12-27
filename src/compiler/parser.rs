@@ -150,9 +150,8 @@ impl ModuleParser {
     /// pushed. An import counts the trampoline the compiler injects for it, whose height is the
     /// temporaries of its syscall fuel prologue.
     ///
-    /// The Wasmtime backend compiles these heights into its own `StackCheck`, so both engines
-    /// stop a call chain at the same frame. Only meaningful after [`Self::parse`] and before
-    /// [`Self::finalize`], which appends the snippets.
+    /// The Wasmtime backend takes them for a module that the v2 compiler does not cover. Only
+    /// meaningful after [`Self::parse`] and before [`Self::finalize`], which appends the snippets.
     pub fn frame_heights(&self) -> Vec<u32> {
         let translation = &self.allocations.translation;
         translation

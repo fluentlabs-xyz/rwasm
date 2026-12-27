@@ -10,7 +10,8 @@ Each encoded module starts with:
 
 1. Magic byte 0: `0xEF`
 2. Magic byte 1: `0x52` (`'R'`)
-3. Version, a `RwasmVersion`: `0x01` or `0x03`; `0x02` is the format of the register machine (`src/v2`)
+3. Version, a `RwasmVersion`: `0x01` or `0x03`; `0x02` is the format of the register machine, which this document
+   does not describe: its layout is at the head of `src/v2/module/codec.rs`
 
 Decode fails on another magic or an unknown version. A module keeps its version
 byte when it is encoded again. A legacy blob without `source_pc` gets these four bytes then, so

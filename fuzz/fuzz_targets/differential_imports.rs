@@ -267,11 +267,11 @@ fn execute_one(data: &[u8]) -> Result<()> {
             let Ok(args) = args else { break };
             let lhs = observe(&mut rwasm, &name, &args, &results);
             let rhs = observe(&mut wasmtime, &name, &args, &results);
-            // documented residual: the call-depth limits differ (rwasm: 1024 frames / the value
-            // stack window, Wasmtime: its native stack), so a recursion overflow happens at a
-            // different depth and leaves different fuel behind
-            if lhs.outcome == Err(TrapCode::StackOverflow)
-                && rhs.outcome == Err(TrapCode::StackOverflow)
+            // the stack machine counts frames for `i64` operators and imports, compiled code holds
+            // the limits of the register machine: one can stop where the other goes on
+            if [&lhs, &rhs]
+                .iter()
+                .any(|it| it.outcome == Err(TrapCode::StackOverflow))
             {
                 break;
             }

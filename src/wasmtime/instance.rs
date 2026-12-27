@@ -1,7 +1,7 @@
 use crate::{
     checked_memory_range_end,
     wasmtime::{
-        context::{missing_memory_access, RecordingStoreLimits},
+        context::{meters_an_i32, missing_memory_access, RecordingStoreLimits},
         types::map_wasmtime_error,
         wasmtime_import_linker, WasmtimeModule, WrappedContext,
     },
@@ -364,24 +364,11 @@ impl<T: 'static> WasmtimeExecutor<T> {
             let Some(policy) = module.syscall_fuel().get(&import_name) else {
                 continue;
             };
-            let metered = match policy {
-                SyscallFuelParams::None | SyscallFuelParams::Const(_) => None,
-                SyscallFuelParams::LinearFuel(params) => Some(params.param_index),
-                SyscallFuelParams::QuadraticFuel(params) => Some(params.local_depth),
-            };
-            if let Some(param_index) = metered {
-                let is_i32 = usize::try_from(param_index)
-                    .ok()
-                    .filter(|index| *index >= 1)
-                    .and_then(|index| entity.params.len().checked_sub(index))
-                    .and_then(|index| entity.params.get(index))
-                    .is_some_and(|ty| *ty == wasmparser::ValType::I32);
-                if !is_i32 {
-                    return Err(wasmtime::Error::msg(format!(
-                        "wasmtime: syscall fuel of import `{import_name}` meters a parameter that is not an i32"
-                    ))
-                    .context(TrapCode::BadSignature));
-                }
+            if !meters_an_i32(policy, entity.params) {
+                return Err(wasmtime::Error::msg(format!(
+                    "wasmtime: syscall fuel of import `{import_name}` meters a parameter that is not an i32"
+                ))
+                .context(TrapCode::BadSignature));
             }
             syscall_fuel.insert(entity.sys_func_idx, policy.clone());
         }

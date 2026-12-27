@@ -1601,6 +1601,11 @@ fn test_misaddressed_syscall_fuel_parameter_is_rejected_at_instantiation() {
         compile_wasmtime_module(config(&misaddressed), &wasm),
         Err(CompilationError::InvalidSyscallFuelParam)
     ));
+    let above_u32 = linker(SyscallFuelParams::Const(1 << 32));
+    assert!(matches!(
+        compile_wasmtime_module(config(&above_u32), &wasm),
+        Err(CompilationError::SyscallFuelOutOfBounds)
+    ));
     let compiled = compile_wasmtime_module(config(&linker(SyscallFuelParams::Const(1))), &wasm)
         .unwrap()
         .into_module();
@@ -1618,14 +1623,16 @@ fn test_misaddressed_syscall_fuel_parameter_is_rejected_at_instantiation() {
     assert_eq!(err, TrapCode::BadSignature);
 }
 
-/// The engine's `max_wasm_stack` must hold every frame the rwasm compiler accepts. The compiler
-/// bounds a frame by `N_MAX_STACK_SIZE` 32-bit slots and the engine used to be sized as that many
-/// bytes times four, but Cranelift spills each live value into an 8-byte slot, so a single
-/// function whose live operands filled more than about half of the rwasm window was executed by
-/// the rwasm VM and trapped `StackOverflow` at entry on this backend (audit 2026-09-18).
+/// The engine's `max_wasm_stack` must hold every chain of frames that fits the two limits of the
+/// open calls, whatever the values in them are: compiled code that ran out of it would end where
+/// the machine of [`v2`] goes on.
 mod native_frame_size {
     use super::*;
-    use crate::{always_failing_syscall_handler, ExecutionEngine, RwasmModule, RwasmStore};
+    use crate::{
+        always_failing_syscall_handler,
+        v2::{Entry, Instance, Module, Outcome, Source, MAX_STACK_SLOTS},
+        UntypedValue, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_RECURSION_DEPTH,
+    };
 
     /// `n` i32 locals loaded from memory (so nothing folds), all live until the final sum.
     fn live_frame(n: usize) -> Vec<u8> {
@@ -1698,98 +1705,124 @@ mod native_frame_size {
         .unwrap()
     }
 
-    /// Runs `main` on the rwasm VM; the chains below must be accepted there before they mean
-    /// anything for the Wasmtime backend.
-    fn run_on_rwasm(wasm: &[u8]) -> Result<Value, TrapCode> {
-        let config = CompilationConfig::default().with_entrypoint_name("main".into());
-        let module = RwasmModule::compile(config, wasm)
-            .expect("the module is within the compiler's limits")
-            .0;
-        let linker = Arc::new(ImportLinker::default());
-        let mut store = RwasmStore::<()>::new(
-            linker.clone(),
-            (),
-            always_failing_syscall_handler,
+    /// Runs `main` on the machine of [`v2`], and says how many registers the function that it
+    /// enters last has.
+    fn run_on_v2(wasm: &[u8]) -> (Result<Value, TrapCode>, u16) {
+        let compiled = Module::compile(
+            wasm,
+            Entry::Named("main"),
+            N_DEFAULT_MAX_MEMORY_PAGES,
+            N_DEFAULT_MAX_CODE_LEN,
+            &ImportLinker::default(),
             None,
-            None,
+            Source::LeftOut,
         );
-        let instance = linker.instantiate(&mut store, ExecutionEngine::new(), module)?;
-        let mut result = [Value::I32(0)];
-        instance.execute(&mut store, &[], &mut result)?;
-        Ok(result[0].clone())
+        let module = compiled
+            .expect("the module is within the compiler's limits")
+            .module;
+        let registers = module.functions()[0].registers();
+        let mut instance = Instance::new(module);
+        let mut result = [UntypedValue::default()];
+        let end = match instance.execute(0, &[], &mut result) {
+            Ok(Outcome::Ended) => Ok(Value::I32(result[0].as_i32())),
+            Err(crate::v2::Error::Trap(code)) => Err(code),
+            other => panic!("{other:?}"),
+        };
+        (end, registers)
     }
 
-    /// The deepest call chains the rwasm VM accepts (up to `N_MAX_RECURSION_DEPTH` frames, or
-    /// the value-stack window, whichever is reached first) must fit the native stack too: the
-    /// per-frame allowance in `WASMTIME_MAX_WASM_STACK` is what pays for their fixed frame cost.
+    /// The deepest call chains (up to `N_MAX_RECURSION_DEPTH` calls, or all registers, whichever is
+    /// reached first) must fit the native stack too: the per-frame allowance in
+    /// `WASMTIME_MAX_WASM_STACK` is what pays for their fixed frame cost.
     #[test]
     fn an_accepted_call_chain_fits_the_native_stack() {
-        let mut failures = Vec::new();
-        // (live i32 locals per frame, recursion depth): the deepest chain, one with a few live
-        // values per frame, and wider frames that fill the rwasm window at a lower depth
-        for (live, depth) in [(0usize, 1023u32), (3, 1023), (7, 700), (15, 400), (60, 120)] {
+        // live i32 locals per frame: the deepest chain, one with a few live values per frame, one
+        // that nearly fills both limits at once, and wider frames that fill the registers at a
+        // lower depth
+        for live in [0usize, 3, 5, 6, 7, 15, 60, 500, 2000] {
+            let registers = usize::from(run_on_v2(&call_chain(live, 0)).1);
+            // the callee's param is the first register behind the param and the locals of its
+            // caller
+            let of_registers = (MAX_STACK_SLOTS - registers) / (1 + live);
+            let depth = of_registers.min(N_MAX_RECURSION_DEPTH - 1) as u32;
             let wasm = call_chain(live, depth);
-            let expected = Value::I32(if live > 0 { depth as i32 + 1 } else { 0 });
+            let expected = Ok(Value::I32(if live > 0 { depth as i32 + 1 } else { 0 }));
+            assert_eq!(run_on_v2(&wasm).0, expected, "{live} live locals x {depth}");
             assert_eq!(
-                run_on_rwasm(&wasm),
-                Ok(expected.clone()),
-                "{live} live locals x {depth} frames: the rwasm VM accepts the chain"
+                run(&wasm),
+                expected,
+                "{live} live locals x {depth}, compiled"
             );
-            let outcome = run(&wasm);
-            if outcome != Ok(expected) {
-                failures.push(format!("{live} live locals x {depth} frames: {outcome:?}"));
-            }
+            let wasm = call_chain(live, depth + 1);
+            let expected = Err(TrapCode::StackOverflow);
+            assert_eq!(run_on_v2(&wasm).0, expected, "{live} live locals, one more");
+            assert_eq!(
+                run(&wasm),
+                expected,
+                "{live} live locals, one more, compiled"
+            );
         }
+    }
+
+    /// `f(depth)` computes `values` products of its param before and after its recursive call. The
+    /// compiler of v2 gives them one register in turn; Cranelift computes each once and keeps it
+    /// across the call. Returns the sum of all of them, modulo 2^32.
+    fn chain_of_products(values: u32, depth: u32) -> Vec<u8> {
+        let sum: String = (0..values)
+            .map(|i| {
+                format!(
+                    "(i32.mul (local.get 0) (i32.const {})) (i32.xor)
+",
+                    2 * i + 3
+                )
+            })
+            .collect();
+        wat::parse_str(format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (func $f (param i32) (result i32)
+                  (i32.const 1) {sum}
+                  (if (result i32) (i32.eqz (local.get 0))
+                    (then (i32.const 0))
+                    (else (call $f (i32.sub (local.get 0) (i32.const 1)))))
+                  (i32.add) {sum})
+                (func (export "main") (result i32) (call $f (i32.const {depth}))))"#
+        ))
+        .unwrap()
+    }
+
+    /// Values that no register holds take native stack too: there is room for forty in each frame
+    /// of the deepest chain.
+    #[test]
+    fn forty_values_without_registers_fit_each_native_frame() {
+        let wasm = chain_of_products(40, N_MAX_RECURSION_DEPTH as u32 - 1);
+        let (expected, registers) = run_on_v2(&wasm);
         assert!(
-            failures.is_empty(),
-            "a call chain the rwasm VM runs must run on the Wasmtime backend:\n{}",
-            failures.join("\n")
+            expected.is_ok() && registers < 10,
+            "{expected:?} in {registers}"
         );
+        assert_eq!(run(&wasm), expected);
     }
 
     #[test]
     fn an_accepted_frame_fits_the_native_stack() {
-        let mut failures = Vec::new();
-        for n in [4000usize, 6000, 8000] {
-            let wasm = live_frame(n);
-            // the rwasm compiler accepts the frame and its VM runs it
-            let config = CompilationConfig::default().with_entrypoint_name("main".into());
-            let module = RwasmModule::compile(config, &wasm)
-                .expect("the frame is within the compiler's limit")
-                .0;
-            let linker = Arc::new(ImportLinker::default());
-            let mut store = RwasmStore::<()>::new(
-                linker.clone(),
-                (),
-                always_failing_syscall_handler,
-                None,
-                None,
-            );
-            let instance = linker
-                .instantiate(&mut store, ExecutionEngine::new(), module)
-                .unwrap();
-            let mut result = [Value::I32(0)];
-            instance.execute(&mut store, &[], &mut result).unwrap();
-            assert_eq!(result[0], Value::I32(1), "{n} locals: rwasm VM");
-
-            let outcome = run(&wasm);
-            if outcome != Ok(Value::I32(1)) {
-                failures.push(format!("{n} live i32 locals: {outcome:?}"));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "a frame the compiler accepts must run on the Wasmtime backend:\n{}",
-            failures.join("\n")
+        // two registers for the operands of the sum
+        let n = MAX_STACK_SLOTS - 2;
+        let wasm = live_frame(n);
+        assert_eq!(run_on_v2(&wasm).0, Ok(Value::I32(1)), "{n} live i32 locals");
+        assert_eq!(
+            run(&wasm),
+            Ok(Value::I32(1)),
+            "{n} live i32 locals, compiled"
         );
     }
 }
 
-/// The frame heights the Wasmtime backend checks come from the rwasm translator, attached to the
-/// binary as the `rwasm.frames` custom section: one `u32` per function, imports first.
+/// The frames that compiled code tests are those of the module of [`v2`], attached to the binary as
+/// the `rwasm.frames` custom section: for each function, imports first, a `u32` of its registers
+/// without its params.
 #[test]
 fn frame_heights_section_records_every_function() {
-    use crate::{ModuleParser, N_SYSCALL_FUEL_PROLOGUE_SLOTS};
     use wasmparser::{Parser, Payload};
     let mut import_linker = ImportLinker::default();
     import_linker.insert_function(
@@ -1807,20 +1840,19 @@ fn frame_heights_section_records_every_function() {
     let wasm = wat::parse_str(
         r#"(module
           (import "env" "quad" (func $quad (param i32)))
-          (func (export "main") (local i32 i64) (i32.const 1) (i64.const 2) (i64.const 3)
-            (drop (i64.add)) (call $quad))
+          (func (export "main") (param i64 i32) (local i32 i64)
+            (call $quad (local.get 1)) (drop (call $two)))
+          (func $two (result i64) (i64.const 1))
           (func $leaf))"#,
     )
     .unwrap();
     let config = CompilationConfig::default()
         .with_import_linker(Arc::new(import_linker))
         .with_builtins_consume_fuel(true);
-    let mut parser = ModuleParser::new(config.clone());
-    parser.parse(&wasm).unwrap();
-    // the trampoline's temporaries; `main`: three local slots plus one i32 and two i64 operands;
-    // `leaf`: nothing
-    let heights = parser.frame_heights();
-    assert_eq!(heights, [N_SYSCALL_FUEL_PROLOGUE_SLOTS as u32, 3 + 5, 0]);
+    // a host call takes nothing; `main`: three registers of locals and two for the result of
+    // `$two`, where the param of the import has one; `$two`: its result; `$leaf`: nothing
+    let heights = super::frame_heights(&config, &wasm).unwrap();
+    assert_eq!(heights, [0, 3 + 2, 2, 0]);
 
     let binary = super::with_frame_heights_section(&wasm, &heights);
     let mut found = None;
@@ -1838,86 +1870,24 @@ fn frame_heights_section_records_every_function() {
     assert_eq!(module.module().imports().count(), 1);
 }
 
-/// The frames the engine assumes behind an `i64` operator are the snippets the rwasm compiler
-/// emits: the same frame count and the same `StackCheck`.
-#[test]
-fn snippet_frames_match_the_snippet_definitions() {
-    use crate::compiler::snippets::Snippet;
-    use wasmparser::Operator;
-    let table = [
-        (Operator::I64Eq, Snippet::I64Eq),
-        (Operator::I64Ne, Snippet::I64Ne),
-        (Operator::I64LtS, Snippet::I64LtS),
-        (Operator::I64LtU, Snippet::I64LtU),
-        (Operator::I64GtS, Snippet::I64GtS),
-        (Operator::I64GtU, Snippet::I64GtU),
-        (Operator::I64LeS, Snippet::I64LeS),
-        (Operator::I64LeU, Snippet::I64LeU),
-        (Operator::I64GeS, Snippet::I64GeS),
-        (Operator::I64GeU, Snippet::I64GeU),
-        (Operator::I64Add, Snippet::I64Add),
-        (Operator::I64Sub, Snippet::I64Sub),
-        (Operator::I64Mul, Snippet::I64Mul),
-        (Operator::I64DivS, Snippet::I64DivS),
-        (Operator::I64DivU, Snippet::I64DivU),
-        (Operator::I64RemS, Snippet::I64RemS),
-        (Operator::I64RemU, Snippet::I64RemU),
-        (Operator::I64Shl, Snippet::I64Shl),
-        (Operator::I64ShrS, Snippet::I64ShrS),
-        (Operator::I64ShrU, Snippet::I64ShrU),
-        (Operator::I64Rotl, Snippet::I64RotL),
-        (Operator::I64Rotr, Snippet::I64RotR),
-    ];
-    let mut mismatches = Vec::new();
-    for (op, snippet) in &table {
-        let frames = wasmtime::rwasm_snippet_frames(op);
-        let expected = wasmtime::RwasmSnippetFrames {
-            frames: 1 + snippet.dependencies().len() as u32,
-            max_stack_height: snippet.max_stack_height(),
-        };
-        if frames != Some(expected) {
-            mismatches.push(format!("{op:?}: {frames:?}, rwasm emits {expected:?}"));
-        }
-    }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    // every snippet an operator can reach is in the table; the core is only called by them
-    let covered: Vec<Snippet> = table.iter().map(|(_, snippet)| *snippet).collect();
-    for snippet in Snippet::ALL {
-        assert!(
-            covered.contains(&snippet) || snippet == Snippet::UDivMod64,
-            "{snippet:?} is not covered"
-        );
-    }
-    // operators the compiler inlines push no frame
-    for op in [
-        Operator::I64And,
-        Operator::I64Clz,
-        Operator::I32Add,
-        Operator::I64Eqz,
-    ] {
-        assert_eq!(wasmtime::rwasm_snippet_frames(&op), None, "{op:?}");
-    }
-}
-
-/// The Wasmtime compile path runs the rwasm translator for the frame heights, so a frame the
-/// rwasm compiler rejects is rejected here as well, with the same error.
+/// The compile path for Wasmtime runs the compiler of [`v2`] for the frames, so one that has no
+/// room there is refused here as well.
 #[test]
 fn oversized_frame_is_rejected_on_the_wasmtime_path() {
-    let wasm = wat::parse_str(format!(
-        r#"(module (func (export "main") (result i32) {} (i32.const 42)))"#,
-        "(local i32)".repeat(crate::N_MAX_STACK_SIZE)
-    ))
-    .unwrap();
-    let outcome = compile_wasmtime_module(CompilationConfig::default(), &wasm).map(|_| ());
+    let compile = |locals: usize| {
+        let locals = "(local i32)".repeat(locals);
+        let wasm = wat::parse_str(format!(r#"(module (func (export "main") {locals}))"#)).unwrap();
+        compile_wasmtime_module(CompilationConfig::default(), &wasm).map(|_| ())
+    };
+    let most = crate::v2::MAX_STACK_SLOTS;
+    compile(most).unwrap();
+    let outcome = compile(most + 1);
+    let Err(CompilationError::Registers(error)) = &outcome else {
+        panic!("{outcome:?}");
+    };
     assert!(
-        matches!(
-            outcome,
-            Err(CompilationError::StackHeightExceeded {
-                height: 8193,
-                limit: 8192
-            })
-        ),
-        "{outcome:?}"
+        matches!(**error, crate::v2::Error::TooManyRegisters { function: 0, registers } if registers == most + 1),
+        "{error:?}"
     );
 }
 

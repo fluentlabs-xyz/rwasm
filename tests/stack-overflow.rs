@@ -1,5 +1,5 @@
-//! Value-stack window and native-stack limits: a frame the compiler accepts must run on the
-//! rwasm VM and on the Wasmtime backend alike.
+//! The limits of the stack: whatever fits them must run on the v2 machine and as code that Wasmtime
+//! compiles alike.
 
 use rwasm::{CompilationConfig, ExecutionEngine, ImportLinker, RwasmModule, RwasmStore, Value};
 
@@ -104,308 +104,137 @@ fn test_stack_overflow_33_params() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "wasmtime")]
-mod strategy {
-    use rwasm::{
-        always_failing_syscall_handler, for_each_strategy, CompilationConfig, ImportLinker,
-        StrategyDefinition, StrategyError, TrapCode, Value,
-    };
-    use std::sync::Arc;
+mod common;
 
-    /// Runs `main` on both strategies: `(strategy, outcome)` in the order rwasm, Wasmtime.
+/// The v2 machine and the code that Wasmtime compiles hold the limits of the stack each in its own
+/// way, and must end every run alike.
+#[cfg(feature = "wasmtime")]
+mod strategy {
+    use crate::common::registers::{Both, FUEL};
+    use rwasm::{ImportLinker, TrapCode, Value};
+
+    /// Runs `main` on both: `(machine, outcome)` in the order v2, Wasmtime.
     pub fn both(
         wasm: &[u8],
         params: &[Value],
         result: Value,
     ) -> Vec<(&'static str, Result<Value, TrapCode>)> {
-        let config =
-            CompilationConfig::default_strategy_compatible().with_entrypoint_name("main".into());
-        let mut out = Vec::new();
-        for_each_strategy(
-            |definition| {
-                let name = match &definition {
-                    StrategyDefinition::Rwasm { .. } => "rwasm",
-                    _ => "wasmtime",
-                };
-                let mut executor = definition.create_executor(
-                    Arc::new(ImportLinker::default()),
-                    (),
-                    always_failing_syscall_handler,
-                    Some(100_000_000),
-                    None,
-                )?;
-                let mut result = [result.clone()];
-                let outcome = executor
-                    .execute("main", params, &mut result)
-                    .map(|_| result[0].clone());
-                out.push((name, outcome));
-                Ok::<(), StrategyError>(())
-            },
-            config,
-            wasm,
-        )
-        .unwrap();
-        out
+        let no_import = |_: &[Value], _: &mut [Value]| Err(TrapCode::UnknownExternalFunction);
+        Both::new(wasm, ImportLinker::default(), no_import)
+            .expect("the module compiles")
+            .run(params, &[result], FUEL)
+            .map(|(name, ended)| (name, ended.end.map(|mut results| results.remove(0))))
+            .into()
     }
 }
 
 #[cfg(feature = "wasmtime")]
-mod snippet_frame_headroom {
-    //! HIGH: an `i64` operator lowered to a code snippet runs in a hidden frame of its own
-    //! (`StackCheck(MSH_*)` on top of the caller's operands), which the compile-time frame check
-    //! (`params + peak <= N_MAX_STACK_SIZE`) does not see and which `N_STACK_TRAMPOLINE_HEADROOM`
-    //! (then 4) did not cover for `i64.mul` (5), `i64.div_u`/`i64.rem_u` (8) and
-    //! `i64.div_s`/`i64.rem_s` (13). A module both compilers accept trapped `StackOverflow` on the
-    //! rwasm VM while the Wasmtime backend, where the operator is a native instruction, returned
-    //! the result. Same class as HIGH-3/HIGH-6 of the 2026-09-13 report (the import trampoline's
-    //! temporaries); the headroom now covers the deepest snippet frame.
+mod i64_operators {
+    //! An `i64` operator is one operation and takes nothing of the stack: the largest frame can end
+    //! with one.
 
     use super::strategy::both;
-    use rwasm::{Value, N_MAX_STACK_SIZE};
+    use rwasm::{v2::MAX_STACK_SLOTS, Value};
 
-    /// `main` computes `91 op 7` with `locals` i32 locals below the two i64 operands.
+    /// `main` computes `op` of 91 in memory and 7, with `locals` i32 locals below the two i64
+    /// operands.
     fn module(op: &str, locals: usize) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(module
-                (memory (export "memory") 1)
+                (memory (export "memory") 1) (data (i32.const 0) "\5b")
                 (func (export "main") (result i64) {locals}
-                  i64.const 91 i64.const 7 {op}))"#,
+                  (i64.load (i32.const 0)) (i64.load (i32.const 0)) {op}))"#,
             locals = "(local i32)".repeat(locals)
         ))
         .unwrap()
     }
 
     #[test]
-    fn snippet_calls_at_the_frame_ceiling_run_on_both_strategies() {
-        // (operator, the snippet's `StackCheck`)
+    fn an_operator_in_the_largest_frame_runs_on_both() {
         let ops = [
-            ("i64.add", 4),
-            ("i64.mul", 5),
-            ("i64.div_u", 8),
-            ("i64.rem_u", 8),
-            ("i64.div_s", 13),
-            ("i64.rem_s", 13),
+            ("i64.add", 182),
+            ("i64.mul", 8281),
+            ("i64.div_u", 1),
+            ("i64.rem_u", 0),
+            ("i64.div_s", 1),
+            ("i64.rem_s", 0),
         ];
-        let mut divergences = Vec::new();
-        for (op, msh) in ops {
-            // the frame is `locals + 4` (two i64 operands); the compiler accepts up to the limit
-            let max_locals = N_MAX_STACK_SIZE - 4;
-            for locals in (max_locals - msh)..=max_locals {
-                let outcomes = both(&module(op, locals), &[], Value::I64(0));
-                if outcomes[0].1 != outcomes[1].1 {
-                    divergences.push(format!("{op} frame={}: {outcomes:?}", locals + 4));
-                }
-            }
+        for (op, expected) in ops {
+            let outcomes = both(&module(op, MAX_STACK_SLOTS - 4), &[], Value::I64(-1));
+            let expected = Ok(Value::I64(expected));
+            assert!(
+                outcomes.iter().all(|(_, outcome)| *outcome == expected),
+                "{op}: {outcomes:?}"
+            );
         }
-        assert!(
-            divergences.is_empty(),
-            "a frame the compiler accepts must run on both strategies:\n{}",
-            divergences.join("\n")
-        );
-    }
-}
-
-#[cfg(feature = "wasmtime")]
-mod wasmtime_native_frame {
-    //! HIGH: the Wasmtime engine was configured with `max_wasm_stack(N_MAX_STACK_SIZE * 4)`,
-    //! i.e. one native byte per rwasm slot byte, but Cranelift spills every live value into an
-    //! 8-byte slot. A single non-recursive function whose live operands filled more than about
-    //! half of the rwasm window (accepted by the compiler and executed by the rwasm VM) trapped
-    //! `StackOverflow` on the Wasmtime backend at function entry. The documented backend
-    //! difference covered recursion depth, not one accepted frame; the native stack is now sized
-    //! from what Cranelift needs per accepted slot and frame (`WASMTIME_MAX_WASM_STACK`).
-
-    use super::strategy::both;
-    use rwasm::Value;
-
-    /// `n` i32 locals loaded from memory (so no constant folding), all live until the final sum.
-    fn module(n: usize) -> Vec<u8> {
-        let mut body = String::new();
-        for i in 0..n {
-            body.push_str(&format!(
-                "(local.set {i} (i32.load (i32.const {})))\n",
-                (i * 4) % 65536
-            ));
-        }
-        body.push_str("(i32.const 0)\n");
-        for i in 0..n {
-            body.push_str(&format!("(local.get {i}) (i32.add)\n"));
-        }
-        wat::parse_str(format!(
-            r#"(module
-                (memory (export "memory") 1)
-                (data (i32.const 0) "\01\00\00\00")
-                (func (export "main") (result i32) (local {locals})
-                  {body}))"#,
-            locals = "i32 ".repeat(n)
-        ))
-        .unwrap()
-    }
-
-    /// `f(depth)` keeps `live` i32 locals (loaded, so not folded) alive across its recursive
-    /// call; returns `depth + 1` when `live > 0`, else 0.
-    fn call_chain(live: usize, depth: u32) -> Vec<u8> {
-        let mut sets = String::new();
-        let mut uses = String::new();
-        for i in 0..live {
-            sets.push_str(&format!(
-                "(local.set {} (i32.load (i32.const {})))\n",
-                i + 1,
-                (i * 4) % 65536
-            ));
-            uses.push_str(&format!("(local.get {}) (i32.add)\n", i + 1));
-        }
-        wat::parse_str(format!(
-            r#"(module
-                (memory (export "memory") 1)
-                (data (i32.const 0) "\01\00\00\00")
-                (func $f (param i32) (result i32) (local {locals})
-                  {sets}
-                  (if (result i32) (i32.eqz (local.get 0))
-                    (then (i32.const 0))
-                    (else (call $f (i32.sub (local.get 0) (i32.const 1)))))
-                  {uses})
-                (func (export "main") (result i32) (call $f (i32.const {depth}))))"#,
-            locals = "i32 ".repeat(live)
-        ))
-        .unwrap()
-    }
-
-    /// The deepest call chains the rwasm VM accepts must run on the Wasmtime backend as well;
-    /// the reverse direction (a chain rwasm rejects) is the documented remaining difference.
-    #[test]
-    fn an_accepted_call_chain_runs_on_both_strategies() {
-        let mut divergences = Vec::new();
-        for (live, depth) in [(0usize, 1023u32), (3, 1023), (7, 700), (15, 400), (60, 120)] {
-            let outcomes = both(&call_chain(live, depth), &[], Value::I32(0));
-            let expected = Ok(Value::I32(if live > 0 { depth as i32 + 1 } else { 0 }));
-            if outcomes[0].1 != expected || outcomes[1].1 != expected {
-                divergences.push(format!("{live} live locals x {depth} frames: {outcomes:?}"));
-            }
-        }
-        assert!(
-            divergences.is_empty(),
-            "a call chain the rwasm VM runs must run on both strategies:\n{}",
-            divergences.join("\n")
-        );
-    }
-
-    #[test]
-    fn one_accepted_frame_runs_on_both_strategies() {
-        let mut divergences = Vec::new();
-        for n in [4000usize, 5000, 6000, 8000] {
-            let outcomes = both(&module(n), &[], Value::I32(0));
-            if outcomes[0].1 != outcomes[1].1 {
-                divergences.push(format!("{n} live i32 locals: {outcomes:?}"));
-            }
-        }
-        assert!(
-            divergences.is_empty(),
-            "a frame the compiler accepts must run on both strategies:\n{}",
-            divergences.join("\n")
-        );
     }
 }
 
 #[cfg(feature = "wasmtime")]
 mod value_stack_window {
-    //! Parameters, locals and operands share one `N_MAX_STACK_SIZE` window on both strategies
-    //! (audit 2026-09-13, round 2, R2-2), and a syscall at the limit reuses its parameter slots.
+    //! Params, locals and operands share the registers, and a call of the host at the last of them
+    //! reuses those of its params.
 
+    use crate::common::registers::{Both, FUEL};
     use rwasm::{
-        CompilationConfig, CompilationError, ImportLinker, ImportName, StrategyDefinition,
-        StrategyExecutor, SyscallFuelParams, SyscallHandler, TrapCode, TypedCaller, Value,
+        v2::{self, MAX_STACK_SLOTS},
+        CompilationError, ImportLinker, ImportName, SyscallFuelParams, TrapCode, Value,
     };
-    use std::sync::Arc;
     use wasmparser::ValType;
 
-    fn wat_type(ty: &ValType) -> &'static str {
-        match ty {
-            ValType::I32 => "i32",
-            ValType::I64 => "i64",
-            ValType::F32 => "f32",
-            ValType::F64 => "f64",
-            _ => panic!("non-numeric test type"),
-        }
-    }
-
-    fn config(linker: &Arc<ImportLinker>) -> CompilationConfig {
-        CompilationConfig::default_strategy_compatible()
-            .with_entrypoint_name("main".into())
-            .with_allow_malformed_entrypoint_func_type(true)
-            .with_import_linker(linker.clone())
-    }
-
-    /// Compiles `wasm` for both strategies and instantiates each with `linker`/`handler`.
-    fn both_executors(
-        wasm: &[u8],
-        linker: Arc<ImportLinker>,
-        handler: SyscallHandler<()>,
-    ) -> (StrategyExecutor<()>, StrategyExecutor<()>) {
-        let instantiate = |definition: StrategyDefinition| {
-            definition
-                .create_executor(linker.clone(), (), handler, Some(1_000_000), None)
-                .expect("the module must instantiate")
-        };
-        let rwasm = instantiate(
-            StrategyDefinition::new_as_rwasm(config(&linker), wasm)
-                .expect("rwasm compiles the module"),
-        );
-        let wasmtime = instantiate(
-            StrategyDefinition::new_as_wasmtime(config(&linker), wasm, None)
-                .expect("wasmtime compiles the module"),
-        );
-        (rwasm, wasmtime)
-    }
-
-    /// R2-2: parameters, locals and operands share the same 8192-slot window.
     #[test]
-    fn parameter_slots_count_towards_the_value_stack_window() {
+    fn params_count_towards_the_registers() {
         const PARAMS: usize = 100;
-        for (ty, width) in [(ValType::I32, 1), (ValType::I64, 2), (ValType::F64, 2)] {
-            for height in [8191, 8192, 8193] {
-                let locals = height - PARAMS * width - 1;
+        let types = [
+            ("i32", Value::I32(0), 1),
+            ("i64", Value::I64(0), 2),
+            ("f64", Value::F64(0.0.into()), 2),
+        ];
+        for (ty, zero, width) in types {
+            for registers in [MAX_STACK_SLOTS - 1, MAX_STACK_SLOTS, MAX_STACK_SLOTS + 1] {
+                let locals = registers - PARAMS * width - 1;
                 let wasm = wat::parse_str(format!(
                     r#"(module (func (export "main") {} (result i32) {} (i32.const 42)))"#,
-                    format!("(param {})", wat_type(&ty)).repeat(PARAMS),
+                    format!("(param {ty})").repeat(PARAMS),
                     "(local i32)".repeat(locals)
                 ))
                 .unwrap();
-                let linker = Arc::new(ImportLinker::default());
-                let definitions = [
-                    StrategyDefinition::new_as_rwasm(config(&linker), &wasm),
-                    StrategyDefinition::new_as_wasmtime(config(&linker), &wasm, None),
-                ];
-                for definition in definitions {
-                    if height > 8192 {
-                        assert!(matches!(
-                            definition,
-                            Err(CompilationError::StackHeightExceeded {
-                                height: 8193,
-                                limit: 8192
-                            })
-                        ));
-                    } else {
-                        let mut executor = definition.unwrap().default_executor().unwrap();
-                        let mut result = [Value::I32(-1)];
-                        executor
-                            .execute("main", &vec![Value::default(ty); PARAMS], &mut result)
-                            .unwrap();
-                        assert_eq!(result, [Value::I32(42)]);
+                let no_import =
+                    |_: &[Value], _: &mut [Value]| Err(TrapCode::UnknownExternalFunction);
+                match Both::new(&wasm, ImportLinker::default(), no_import) {
+                    Ok(both) => {
+                        assert!(registers <= MAX_STACK_SLOTS);
+                        let params = vec![zero.clone(); PARAMS];
+                        for (name, ended) in both.run(&params, &[Value::I32(-1)], FUEL) {
+                            assert_eq!(ended.end, Ok(vec![Value::I32(42)]), "{name}");
+                        }
+                    }
+                    Err(refused) => {
+                        assert!(registers > MAX_STACK_SLOTS, "{refused:?}");
+                        let too_many = |error: &v2::Error| {
+                            matches!(error, v2::Error::TooManyRegisters { function: 0, registers }
+                                if *registers == MAX_STACK_SLOTS + 1)
+                        };
+                        assert!(too_many(&refused.registers), "{refused:?}");
+                        let CompilationError::Registers(error) = &refused.wasmtime else {
+                            panic!("{refused:?}");
+                        };
+                        assert!(too_many(error), "{refused:?}");
                     }
                 }
             }
         }
     }
 
-    /// A syscall replaces its arguments even when the operand stack fills the whole window.
+    /// The results of a host call replace its params even when these are the last registers.
     #[test]
-    fn syscall_at_the_stack_limit_reuses_parameter_slots() {
+    fn a_host_call_at_the_last_registers_reuses_its_params() {
         let wasm = wat::parse_str(format!(
             r#"(module
             (import "env" "s" (func $s (param i64 i32) (result i64)))
             (func (export "main") (result i64) {}
                 i64.const 0x123456789abcdef0 i32.const 7 call $s))"#,
-            "(local i32)".repeat(8189)
+            "(local i32)".repeat(MAX_STACK_SLOTS - 3)
         ))
         .unwrap();
         let mut linker = ImportLinker::default();
@@ -416,48 +245,35 @@ mod value_stack_window {
             &[ValType::I64, ValType::I32],
             &[ValType::I64],
         );
-        fn handler(
-            _: &mut TypedCaller<'_, ()>,
-            _: u32,
-            params: &[Value],
-            result: &mut [Value],
-        ) -> Result<(), TrapCode> {
+        let host = |params: &[Value], results: &mut [Value]| {
             assert_eq!(params, [Value::I64(0x123456789abcdef0), Value::I32(7)]);
-            result[0] = params[0].clone();
+            results[0] = params[0].clone();
             Ok(())
-        }
-        let (rwasm, wasmtime) = both_executors(&wasm, Arc::new(linker), handler);
-        for mut executor in [rwasm, wasmtime] {
-            let mut result = [Value::I64(0)];
-            executor.execute("main", &[], &mut result).unwrap();
-            assert_eq!(result, [Value::I64(0x123456789abcdef0)]);
+        };
+        let both = Both::new(&wasm, linker, host).unwrap();
+        for (name, ended) in both.run(&[], &[Value::I64(0)], FUEL) {
+            assert_eq!(
+                ended.end,
+                Ok(vec![Value::I64(0x123456789abcdef0)]),
+                "{name}"
+            );
         }
     }
 }
 
 #[cfg(feature = "wasmtime")]
 mod stack_limits {
-    //! The rwasm VM stops an execution at `N_MAX_RECURSION_DEPTH` frames, or when the frames on
-    //! the call chain no longer fit the shared value-stack window (`N_MAX_STACK_SIZE` slots plus
-    //! the trampoline headroom). The Wasmtime backend used to have no counterpart for either
-    //! limit (audit 2026-09-18): it only ran out of native stack, which `WASMTIME_MAX_WASM_STACK`
-    //! sizes so that everything rwasm admits fits, so a recursion 1024 deep or two nested frames
-    //! of 5000 slots ran on Wasmtime and trapped `StackOverflow` on rwasm. The Wasmtime engine
-    //! now emulates both limits with the frame heights the rwasm translator records
-    //! (`wasmtime::RwasmStackLimits`), including the frames the compiler hides behind an `i64`
-    //! operator and an import, so every test here expects the same outcome from both engines.
+    //! A run ends where `N_MAX_RECURSION_DEPTH` calls are open, one of the host included, or where
+    //! the frames on the call chain no longer fit `MAX_STACK_SLOTS` registers. An `i64` operator
+    //! takes nothing of either, a host call no registers.
 
     use super::strategy::both;
+    use crate::common::registers::{Both, FUEL};
     use rwasm::{
-        CompilationConfig, ImportLinker, ImportName, LinearFuelParams, StrategyDefinition,
-        SyscallFuelParams, TrapCode, TypedCaller, Value, N_MAX_RECURSION_DEPTH, N_MAX_STACK_SIZE,
-        N_STACK_TRAMPOLINE_HEADROOM,
+        v2::MAX_STACK_SLOTS, ImportLinker, ImportName, TrapCode, Value, N_MAX_RECURSION_DEPTH,
     };
-    use std::sync::Arc;
+    use rwasm_fuel_policy::{LinearFuelParams, SyscallFuelParams};
     use wasmparser::ValType;
-
-    /// The value-stack window of the rwasm VM.
-    const WINDOW: usize = N_MAX_STACK_SIZE + N_STACK_TRAMPOLINE_HEADROOM;
 
     /// `main(n)` recurses `n` deep: `f(n) = n == 0 ? 0 : 1 + f(n - 1)`.
     fn recursion() -> Vec<u8> {
@@ -545,7 +361,7 @@ mod stack_limits {
 
     /// `main(n)` recurses `n` deep and runs `91 op 7` in the innermost frame, returning the
     /// result's low word.
-    fn recursion_then_snippet(op: &str) -> Vec<u8> {
+    fn recursion_then_i64(op: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(module
                 (memory (export "memory") 1)
@@ -558,36 +374,9 @@ mod stack_limits {
         .unwrap()
     }
 
-    /// Two nested frames of `slots` i32 locals each: every frame fits the compiler's per-frame
-    /// bound on its own, only the call chain can exceed the shared window.
-    fn nested_frames(slots: usize) -> Vec<u8> {
-        wat::parse_str(format!(
-            r#"(module
-                (memory (export "memory") 1)
-                (func $g (result i32) (local {locals}) (i32.const 7))
-                (func (export "main") (result i32) (local {locals}) (call $g)))"#,
-            locals = "i32 ".repeat(slots)
-        ))
-        .unwrap()
-    }
-
-    /// `main` with `outer` i32 locals calls `$g`, which has `inner` i32 locals and computes
-    /// `91 op 7` with a snippet: the snippet's frame sits on top of both.
-    fn nested_snippet(op: &str, outer: usize, inner: usize) -> Vec<u8> {
-        wat::parse_str(format!(
-            r#"(module
-                (memory (export "memory") 1)
-                (func $g (result i64) (local {inner}) ({op} (i64.const 91) (i64.const 7)))
-                (func (export "main") (result i64) (local {outer}) (call $g)))"#,
-            inner = "i32 ".repeat(inner),
-            outer = "i32 ".repeat(outer),
-        ))
-        .unwrap()
-    }
-
-    /// Both engines must stop a recursion at the same depth: `N_MAX_RECURSION_DEPTH` frames.
+    /// Both must stop a recursion at the same depth: `N_MAX_RECURSION_DEPTH` calls.
     #[test]
-    fn recursion_depth_limit_agrees_between_strategies() {
+    fn recursion_depth_limit_is_the_same_on_both() {
         for (kind, wasm) in [
             ("call", recursion()),
             ("call_indirect", indirect_recursion()),
@@ -613,7 +402,7 @@ mod stack_limits {
             }
             assert!(
                 divergences.is_empty(),
-                "a recursion past N_MAX_RECURSION_DEPTH must trap StackOverflow on both strategies:\n{}",
+                "a recursion past N_MAX_RECURSION_DEPTH must trap StackOverflow on both:\n{}",
                 divergences.join("\n")
             );
         }
@@ -628,7 +417,7 @@ mod stack_limits {
             outcomes
                 .iter()
                 .all(|(_, outcome)| *outcome == Ok(Value::I32(0))),
-            "a tail-recursive chain must run on both strategies: {outcomes:?}"
+            "a tail-recursive chain must run on both: {outcomes:?}"
         );
     }
 
@@ -649,104 +438,67 @@ mod stack_limits {
                 outcomes
                     .iter()
                     .all(|(_, outcome)| *outcome == Ok(Value::I32(0))),
-                "{kind} after a call must run on both strategies: {outcomes:?}"
+                "{kind} after a call must run on both: {outcomes:?}"
             );
         }
     }
 
-    /// An `i64` operator compiled to a snippet runs in a hidden frame (two for div/rem, which
-    /// call the shared `UDivMod64` core), which counts towards the recursion limit.
+    /// An `i64` operator is no call, so it runs in the deepest function.
     #[test]
-    fn snippet_frames_count_towards_the_recursion_limit() {
-        let limit = N_MAX_RECURSION_DEPTH as i32;
-        // (operator, frames the operator pushes, the low word of `91 op 7`)
-        let ops = [
-            ("i64.mul", 1, 637),
-            ("i64.div_s", 2, 13),
-            ("i64.rem_u", 2, 0),
-        ];
-        let mut divergences = Vec::new();
-        for (op, frames, expected) in ops {
-            let wasm = recursion_then_snippet(op);
-            // `f(0)` runs `n + 1` frames deep and needs `frames` more
-            let deepest = limit - frames - 1;
+    fn i64_operators_do_not_count_towards_the_recursion_limit() {
+        // (operator, the low word of `91 op 7`)
+        for (op, expected) in [("i64.mul", 637), ("i64.div_s", 13), ("i64.rem_u", 0)] {
+            let wasm = recursion_then_i64(op);
+            // `f(0)` runs `n + 1` calls deep
+            let deepest = N_MAX_RECURSION_DEPTH as i32 - 1;
             for (depth, expected) in [
                 (deepest, Ok(Value::I32(expected))),
                 (deepest + 1, Err(TrapCode::StackOverflow)),
             ] {
                 let outcomes = both(&wasm, &[Value::I32(depth)], Value::I32(-1));
-                if outcomes.iter().any(|(_, outcome)| *outcome != expected) {
-                    divergences.push(format!("{op} at depth {depth}: {outcomes:?}"));
-                }
+                assert!(
+                    outcomes.iter().all(|(_, outcome)| *outcome == expected),
+                    "{op} at depth {depth}: {outcomes:?}"
+                );
             }
         }
-        assert!(
-            divergences.is_empty(),
-            "a snippet frame must count towards the recursion limit on both strategies:\n{}",
-            divergences.join("\n")
-        );
     }
 
-    /// Both engines must stop a call chain when it exceeds rwasm's value-stack window.
+    /// Both must stop a call chain when its frames exceed the registers: those of `main` below the
+    /// call, and of `$g` its locals and the one of its result.
     #[test]
-    fn value_stack_window_limit_agrees_between_strategies() {
-        // 4000 + 4000 slots plus the frames' operands fit the window: a control
-        let control = both(&nested_frames(4000), &[], Value::I32(0));
-        assert!(
-            control
-                .iter()
-                .all(|(_, outcome)| *outcome == Ok(Value::I32(7))),
-            "control, two 4000-slot frames: {control:?}"
-        );
-        // 5000 + 5000 slots exceed it
-        let outcomes = both(&nested_frames(5000), &[], Value::I32(0));
-        assert!(
-            outcomes.iter().all(|(_, outcome)| *outcome == Err(TrapCode::StackOverflow)),
-            "a call chain past the value-stack window must trap StackOverflow on both strategies: {outcomes:?}"
-        );
-    }
-
-    /// The hidden frame of an `i64` snippet has to fit the window on top of the call chain: the
-    /// callee's own `StackCheck` admits the chain, the snippet's does not.
-    #[test]
-    fn snippet_frames_count_towards_the_value_stack_window() {
-        // (operator, the snippet's `StackCheck`, `91 op 7`)
-        let ops = [
-            ("i64.add", 4, 98),
-            ("i64.mul", 5, 637),
-            ("i64.div_u", 8, 13),
-            ("i64.rem_s", 13, 0),
-            ("i64.shl", 3, 91 << 7),
-            ("i64.rotl", 4, 91 << 7),
-        ];
+    fn the_registers_of_a_call_chain_are_limited_alike() {
+        let nested = |outer: usize, inner: usize| {
+            wat::parse_str(format!(
+                r#"(module
+                    (memory (export "memory") 1)
+                    (func $g (result i32) (local {inner}) (i32.const 7))
+                    (func (export "main") (result i32) (local {outer}) (call $g)))"#,
+                inner = "i32 ".repeat(inner),
+                outer = "i32 ".repeat(outer),
+            ))
+            .unwrap()
+        };
         const OUTER: usize = 4000;
-        let mut divergences = Vec::new();
-        for (op, msh, expected) in ops {
-            // the chain is `outer + inner + 4` slots (two i64 operands) below the snippet
-            let inner = WINDOW - msh - 4 - OUTER;
-            for (inner, expected) in [
-                (inner, Ok(Value::I64(expected))),
-                (inner + 1, Err(TrapCode::StackOverflow)),
-            ] {
-                let outcomes = both(&nested_snippet(op, OUTER, inner), &[], Value::I64(-1));
-                if outcomes.iter().any(|(_, outcome)| *outcome != expected) {
-                    divergences.push(format!("{op} chain={}: {outcomes:?}", OUTER + inner + 4));
-                }
-            }
+        let inner = MAX_STACK_SLOTS - OUTER - 1;
+        for (inner, expected) in [
+            (inner, Ok(Value::I32(7))),
+            (inner + 1, Err(TrapCode::StackOverflow)),
+            (5000, Err(TrapCode::StackOverflow)),
+        ] {
+            let outcomes = both(&nested(OUTER, inner), &[], Value::I32(0));
+            assert!(
+                outcomes.iter().all(|(_, outcome)| *outcome == expected),
+                "{inner} locals, expected {expected:?}: {outcomes:?}"
+            );
         }
-        assert!(
-            divergences.is_empty(),
-            "a snippet frame must count towards the value-stack window on both strategies:\n{}",
-            divergences.join("\n")
-        );
     }
 
-    /// The import trampoline is a frame of its own whose `StackCheck` reserves the temporaries
-    /// of its syscall fuel prologue (two for a linear schedule) on top of the import's
-    /// parameters; the Wasmtime host trampoline applies the same check.
+    /// A host call at the end of the registers runs whatever its price is made of, and both charge
+    /// it alike, down to the last unit.
     #[test]
-    fn import_trampoline_frames_count_towards_the_value_stack_window() {
-        fn module(outer: usize, inner: usize) -> Vec<u8> {
+    fn a_metered_host_call_takes_no_registers() {
+        let module = |outer: usize, inner: usize| {
             wat::parse_str(format!(
                 r#"(module
                     (import "env" "s" (func $s (param i32) (result i32)))
@@ -757,70 +509,44 @@ mod stack_limits {
                 outer = "i32 ".repeat(outer),
             ))
             .unwrap()
-        }
-        fn increment(
-            _: &mut TypedCaller<'_, ()>,
-            _: u32,
-            params: &[Value],
-            result: &mut [Value],
-        ) -> Result<(), TrapCode> {
-            result[0] = Value::I32(params[0].i32().unwrap() + 1);
-            Ok(())
-        }
+        };
         let mut linker = ImportLinker::default();
         linker.insert_function(
             ImportName::new("env", "s"),
             1,
             SyscallFuelParams::LinearFuel(LinearFuelParams {
-                base_fuel: 0,
+                base_fuel: 10,
                 param_index: 1,
                 word_cost: 1,
             }),
             &[ValType::I32],
             &[ValType::I32],
         );
-        let linker = Arc::new(linker);
-        let config = CompilationConfig::default_strategy_compatible()
-            .with_entrypoint_name("main".into())
-            .with_import_linker(linker.clone())
-            .with_consume_fuel(true)
-            .with_builtins_consume_fuel(true);
-        let run = |wasm: &[u8]| {
-            let definitions = [
-                (
-                    "rwasm",
-                    StrategyDefinition::new_as_rwasm(config.clone(), wasm),
-                ),
-                (
-                    "wasmtime",
-                    StrategyDefinition::new_as_wasmtime(config.clone(), wasm, None),
-                ),
-            ];
-            definitions.map(|(name, definition)| {
-                let mut executor = definition
-                    .expect("the module compiles")
-                    .create_executor(linker.clone(), (), increment, Some(10_000_000), None)
-                    .expect("the module instantiates");
-                let mut result = [Value::I32(-1)];
-                let outcome = executor
-                    .execute("main", &[], &mut result)
-                    .map(|()| result[0].clone());
-                (name, outcome)
-            })
+        let increment = |params: &[Value], results: &mut [Value]| {
+            results[0] = Value::I32(params[0].i32().unwrap() + 1);
+            Ok(())
         };
-        // the trampoline's frame is `outer + inner` slots below the parameter, plus the
-        // parameter and its two temporaries
         const OUTER: usize = 4000;
-        let inner = WINDOW - 3 - OUTER;
+        let inner = MAX_STACK_SLOTS - OUTER - 1;
         for (inner, expected) in [
-            (inner, Ok(Value::I32(6))),
+            (inner, Ok(vec![Value::I32(6)])),
             (inner + 1, Err(TrapCode::StackOverflow)),
         ] {
-            let outcomes = run(&module(OUTER, inner));
-            assert!(
-                outcomes.iter().all(|(_, outcome)| *outcome == expected),
-                "chain of {} slots, expected {expected:?} on both strategies: {outcomes:?}",
-                OUTER + inner + 1
+            let both = Both::new(&module(OUTER, inner), linker.clone(), increment).unwrap();
+            let run = |fuel| {
+                let [(_, v2), (_, wasmtime)] = both.run(&[], &[Value::I32(-1)], fuel);
+                assert_eq!(v2, wasmtime, "{inner} locals with {fuel}");
+                v2
+            };
+            let ended = run(FUEL);
+            assert_eq!(ended.end, expected, "{inner} locals");
+            // the last charge is that of the call, or of the function that does not fit
+            let taken = FUEL - ended.fuel.unwrap();
+            assert_eq!(run(taken).end, expected, "{inner} locals");
+            assert_eq!(
+                run(taken - 1).end,
+                Err(TrapCode::OutOfFuel),
+                "{inner} locals"
             );
         }
     }
