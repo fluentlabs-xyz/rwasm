@@ -127,8 +127,9 @@ fn block_types(ty: BlockType, declarations: &Declarations) -> Result<BlockTypes<
 }
 
 /// Resolves a validated `operator`: every index it carries names something.
+#[inline(always)]
 pub(super) fn classify<'a, 'd>(
-    operator: Operator<'a>,
+    operator: &Operator<'a>,
     declarations: &'d Declarations,
 ) -> Result<Op<'a, 'd>, Error> {
     use Operator as O;
@@ -148,7 +149,7 @@ pub(super) fn classify<'a, 'd>(
         false => Op::Store(op, memarg.offset as u32),
     };
     let global = |index: u32| declarations.globals[index as usize];
-    Ok(match operator {
+    Ok(match *operator {
         O::Nop => Op::Nop,
         O::Unreachable => Op::Trap(TrapCode::UnreachableCodeReached),
         O::Block { blockty } => Op::Block(block_types(blockty, declarations)?),
@@ -158,7 +159,7 @@ pub(super) fn classify<'a, 'd>(
         O::End => Op::End,
         O::Br { relative_depth } => Op::Br(relative_depth),
         O::BrIf { relative_depth } => Op::BrIf(relative_depth),
-        O::BrTable { targets } => Op::BrTable(targets),
+        O::BrTable { ref targets } => Op::BrTable(targets.clone()),
         O::Return => Op::Return,
         O::Drop => Op::Drop,
         O::Select => Op::Select,
@@ -402,6 +403,6 @@ pub(super) fn classify<'a, 'd>(
         | O::F64ConvertI64U
         | O::F32DemoteF64
         | O::F64PromoteF32 => Op::Trap(TrapCode::IllegalOpcode),
-        operator => return Err(unsupported_operator(&operator)),
+        _ => return Err(unsupported_operator(operator)),
     })
 }

@@ -6,6 +6,7 @@ use wasmparser::Operator;
 
 /// The fuel of `operator`. It goes by the Wasm operator: one that emits nothing or a trap costs
 /// what it does in v1.
+#[inline(always)]
 pub(super) fn operator_cost(operator: &Operator) -> u32 {
     use Operator as O;
     match operator {

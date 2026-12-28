@@ -19,7 +19,8 @@ use crate::v2::{
     ValueType, WasmType, WideOp, MAX_STACK_SLOTS,
 };
 use alloc::vec::Vec;
-use wasmparser::{FuncValidator, FunctionBody, WasmModuleResources};
+use core::mem::ManuallyDrop;
+use wasmparser::{FuncValidator, FunctionBody, Operator, VisitOperator, WasmModuleResources};
 
 /// A compile-time operand-stack entry.
 #[derive(Debug, Copy, Clone)]
@@ -114,6 +115,36 @@ pub(super) struct FunctionTranslator<'a> {
     reachable: bool,
 }
 
+/// Validates and translates the operator at `offset`.
+///
+/// The reader calls one function for each kind of operator, and all that is asked of an operator
+/// besides is answered there when this is compiled. An operator as a value would be written, moved
+/// and told from the others anew by each who looks at it.
+struct Visitor<'v, 'a, R> {
+    validator: &'v mut FuncValidator<R>,
+    translator: &'v mut FunctionTranslator<'a>,
+    offset: usize,
+}
+
+macro_rules! define_visits {
+    ($( @$proposal:ident $op:ident $({ $($arg:ident: $ty:ty),* })? => $visit:ident ($($arity:tt)*) )*) => {
+        $(
+            fn $visit(&mut self $($(, $arg: $ty)*)?) -> Self::Output {
+                self.validator.visitor(self.offset).$visit($($($arg.clone()),*)?)?;
+                // only a `try_table` owns memory, which the validator has just refused
+                let operator = ManuallyDrop::new(Operator::$op $({ $($arg),* })?);
+                self.translator.visit(&operator)
+            }
+        )*
+    };
+}
+
+impl<'a, R: WasmModuleResources> VisitOperator<'a> for Visitor<'_, '_, R> {
+    type Output = Result<(), Error>;
+
+    wasmparser::for_each_visit_operator!(define_visits);
+}
+
 impl<'a> FunctionTranslator<'a> {
     pub(super) fn new(
         declarations: &'a Declarations,
@@ -185,14 +216,15 @@ impl<'a> FunctionTranslator<'a> {
         let mut reader = body.get_operators_reader()?;
         while !reader.eof() {
             let offset = reader.original_position();
-            let operator = reader.read()?;
-            validator.op(offset, &operator)?;
-            let cost = operator_cost(&operator);
-            let op = classify(operator, self.declarations)?;
-            if self.reachable {
-                self.pay(cost)?;
+            let visited = reader.visit_operator(&mut Visitor {
+                validator: &mut *validator,
+                translator: &mut self,
+                offset,
+            });
+            // `??` would take every result apart, and nearly all are empty
+            if !matches!(visited, Ok(Ok(()))) {
+                visited??;
             }
-            self.operator(op)?;
         }
         reader.finish()?;
         Ok(Body {
@@ -212,6 +244,18 @@ impl<'a> FunctionTranslator<'a> {
         Ok(())
     }
 
+    /// Translates `operator`, which the validator has seen.
+    #[inline(always)]
+    fn visit(&mut self, operator: &Operator) -> Result<(), Error> {
+        let cost = operator_cost(operator);
+        let op = classify(operator, self.declarations)?;
+        if self.reachable {
+            self.pay(cost)?;
+        }
+        self.operator(op)
+    }
+
+    #[inline(always)]
     fn operator(&mut self, op: Op<'_, 'a>) -> Result<(), Error> {
         if !self.reachable {
             return match op {
@@ -469,30 +513,39 @@ impl<'a> FunctionTranslator<'a> {
         }
     }
 
-    /// The top `count` entries, each with its height once they are moved down to start at
+    /// Puts the entries from place `first` of the stack on into their own slots.
+    fn place_from(&mut self, first: usize) -> Result<(), Error> {
+        for at in first..self.stack.len() {
+            let entry = self.stack[at];
+            self.place(entry, entry.height)?;
+        }
+        Ok(())
+    }
+
+    /// Entry `at` of the top `count` ones, with its height once they are moved down to start at
     /// `height`.
-    fn carried(&self, height: usize, count: usize) -> impl Iterator<Item = (Entry, usize)> + '_ {
+    fn carried(&self, height: usize, count: usize, at: usize) -> (Entry, usize) {
         let entries = &self.stack[self.stack.len() - count..];
-        let first = entries.first().map_or(0, |entry| entry.height);
-        entries
-            .iter()
-            .map(move |&entry| (entry, height + entry.height - first))
+        let entry = entries[at];
+        (entry, height + entry.height - entries[0].height)
     }
 
     /// Moves the top `count` entries into the slots from `height` up, in ascending order: every
     /// carried value sits at or above its destination, so no move overwrites a source still to
     /// be read.
     fn carry(&mut self, height: usize, count: usize) -> Result<(), Error> {
-        let moves: Vec<_> = self.carried(height, count).collect();
-        for (entry, to) in moves {
+        for at in 0..count {
+            let (entry, to) = self.carried(height, count, at);
             self.place(entry, to)?;
         }
         Ok(())
     }
 
     fn carry_needs_moves(&self, height: usize, count: usize) -> bool {
-        self.carried(height, count)
-            .any(|(entry, to)| Self::needs_place(entry, to))
+        (0..count).any(|at| {
+            let (entry, to) = self.carried(height, count, at);
+            Self::needs_place(entry, to)
+        })
     }
 
     fn unary(&mut self, op: UnaryOp) -> Result<(), Error> {

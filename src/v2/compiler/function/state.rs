@@ -180,10 +180,9 @@ impl FunctionTranslator<'_> {
         let count = self.declarations.signatures[signature as usize]
             .params()
             .len();
-        let args = self.stack.split_off(self.stack.len() - count);
-        for entry in args {
-            self.place(entry, entry.height)?;
-        }
+        let first = self.stack.len() - count;
+        self.place_from(first)?;
+        self.stack.truncate(first);
         Ok(self.next_slot())
     }
 

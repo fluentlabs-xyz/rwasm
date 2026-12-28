@@ -310,21 +310,20 @@ impl<'a> FunctionTranslator<'a> {
     /// Puts the function's `count` results into their own slots and returns them; a single
     /// `Local` result is returned from the local's registers.
     pub(super) fn return_sequence(&mut self, count: usize) -> Result<(), Error> {
-        let results = self.stack.split_off(self.stack.len() - count);
+        let first = self.stack.len() - count;
+        let results = &self.stack[first..];
         let words: usize = results.iter().map(|entry| entry.ty.words()).sum();
-        let base = match results[..] {
+        let height = results.first().map_or(self.height(), |entry| entry.height);
+        let base = match *results {
             [Entry {
                 value: Value::Local(base),
                 ..
             }] => base,
             _ => {
-                for &entry in &results {
-                    self.place(entry, entry.height)?;
-                }
-                self.next_slot()
+                self.place_from(first)?;
+                self.slot(height)
             }
         };
-        self.stack.extend(results);
         self.emit(Instruction::Return {
             base,
             // validation bounds the results of a function by 1000
