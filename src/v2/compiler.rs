@@ -424,7 +424,6 @@ fn register_type(ty: ValType) -> Result<ValueType, Error> {
 }
 
 /// The bits of a constant expression; an i32 is sign-extended.
-///
 fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
     constant::evaluate(expr, reference)
         .map(|value| value as u64)

@@ -35,6 +35,7 @@ A run ends with a value of `TrapCode`: no fuel left, an access outside a memory 
 - `ImportLinker` gives each function of the host its name, number, type and schedule.
 - The handler gets a `HostCaller`, which is a `StoreTr`: it reads and writes the memory, takes fuel and reaches the host's data.
 - A handler that returns `InterruptionCalled` pauses the run at the call. The host can read and write the memory meanwhile, and `Instance::resume` goes on. Wasmtime cannot pause.
+- Wasmtime reaches a memory through its export alone. Where a module exports none, a handler that reads the memory gets `MemoryOutOfBounds`; the interpreter reads it.
 
 ## Memory pool
 

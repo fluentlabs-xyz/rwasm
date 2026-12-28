@@ -1257,6 +1257,26 @@ fn test_module_cache_distinguishes_configs_under_one_key() {
     ));
 }
 
+/// The key also holds the bytes: a host that keys by address and upgrades a contract in place runs
+/// the new code.
+#[test]
+fn test_module_cache_distinguishes_bytes_under_one_key() {
+    use crate::wasmtime::compile_wasmtime_module_cached;
+    for expected in [11, 22] {
+        let wasm = wat::parse_str(format!(
+            r#"(module (func (export "main") (result i32) i32.const {expected}))"#
+        ))
+        .unwrap();
+        let config = CompilationConfig::default();
+        let module = compile_wasmtime_module_cached(config, &wasm, [0xa5; 32]).unwrap();
+        let linker = Arc::new(ImportLinker::default());
+        let mut executor = WasmtimeExecutor::new(module, linker, (), no_host, None, None).unwrap();
+        let mut result = [Value::I32(0)];
+        executor.execute("main", &[], &mut result).unwrap();
+        assert_eq!(result[0].i32(), Some(expected));
+    }
+}
+
 /// Syscall fuel is charged by the host trampoline, so every way of reaching an import pays it:
 /// `call_indirect` and `return_call_indirect` through a table entry and an import exported as the
 /// entrypoint. Cranelift could charge it at `call` sites only, which would leave all of these free.

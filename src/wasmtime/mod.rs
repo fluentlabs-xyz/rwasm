@@ -216,6 +216,12 @@ pub(crate) fn with_frame_heights_section(wasm_binary: &[u8], frame_heights: &[u3
 /// decides what is a module of rWasm at all; the frames travel to Cranelift in the
 /// [`wasmtime::RWASM_FRAMES_SECTION`] custom section.
 ///
+/// The host reaches a memory through its export alone. A module that declares a memory and exports
+/// none compiles, and a host call that reads the memory then ends in
+/// [`crate::TrapCode::MemoryOutOfBounds`], where the interpreter reads it. A host whose calls read
+/// memory looks for the export in [`wasmtime::Module::exports`] and runs a module without one on
+/// the interpreter.
+///
 /// # Errors
 ///
 /// [`CompilationError`] says which of the two compilers refuses the module.

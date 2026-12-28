@@ -74,8 +74,9 @@ impl<T: 'static> WasmtimeExecutor<T> {
             let name = export.name();
             match export.into_extern() {
                 Extern::Func(func) => functions.push((Box::<str>::from(name), func)),
-                // Resolved by kind, not by the literal name "memory": an rWasm module has one memory, so the host has to reach whichever memory the module exports
-                // (multi-memory is rejected by the compiler, so there is at most one).
+                // Resolved by kind, not by the literal name "memory": the host has to reach the
+                // memory under whatever name the module exports it. The compiler refuses a
+                // second memory, so there is at most one.
                 Extern::Memory(exported_memory) => {
                     memory.get_or_insert(exported_memory);
                 }
