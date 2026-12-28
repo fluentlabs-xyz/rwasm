@@ -84,7 +84,7 @@ fn no_way_of_writing_shows_in_the_next_instance() {
     }
 }
 
-/// Data in every place and order; each module comes after each, and each writes everywhere.
+/// Data in every place and order; each module comes after each, and all but one write everywhere.
 #[test]
 fn data_of_every_shape_come_back() {
     let long = "x".repeat(9000);
@@ -119,6 +119,12 @@ fn data_of_every_shape_come_back() {
             "(memory.init $passive (i32.const 4090) (i32.const 1) (i32.const 9))
              (data.drop $passive) {all_over}"
         ),
+    ));
+    // the pieces between two that are written stay as they are
+    let far = "far".repeat(7000);
+    modules.push(module(
+        &format!(r#"(memory 1) (data (i32.const 100) "{far}")"#),
+        "(i32.store (i32.const 200) (i32.const 0)) (i32.store (i32.const 19000) (i32.const 0))",
     ));
     for one in &modules {
         for other in &modules {
@@ -184,7 +190,8 @@ fn a_run_that_fails_or_is_dropped_leaves_nothing() {
             (data (i32.const 4000) "0123456789") (data (i32.const 70000) "abc")"#;
         module(fields, &format!("{write} {code}"))
     };
-    let waits = writes_and("(drop (call $tick)) (i32.store (i32.const 9) (i32.const 1)) unreachable");
+    let waits =
+        writes_and("(drop (call $tick)) (i32.store (i32.const 9) (i32.const 1)) unreachable");
     let endless = writes_and("(loop $l (i32.store (i32.const 9) (i32.const 1)) (br $l))");
     let other = module(r#"(memory 2) (data (i32.const 9) "z")"#, write);
     let paused = || {

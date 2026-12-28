@@ -235,11 +235,14 @@ impl Buffer {
 
     /// Puts the marked pieces back to the first contents, and marks nothing.
     fn restore(&mut self) {
+        // the words of marks from the first that is not zero to the last
+        let mut marked = self.marks.len()..self.marks.len();
         let words = self.words.chunks_mut(MARKED);
-        for (marks, pieces) in self.marks.iter().zip(words) {
+        for (at, (marks, pieces)) in self.marks.iter().zip(words).enumerate() {
             if *marks == 0 {
                 continue;
             }
+            marked = marked.start.min(at)..at + 1;
             for (mark, piece) in marks
                 .to_ne_bytes()
                 .iter()
@@ -254,18 +257,24 @@ impl Buffer {
             let (buffer, marks) = (bytes_of(&mut self.words), bytes_of(&mut self.marks));
             // in their order, since a later segment covers an earlier one
             for DataSegment { offset, bytes } in &first.memory.data {
-                let (mut at, mut left) = (*offset as usize, &bytes[..]);
-                while !left.is_empty() {
-                    let in_piece = left.len().min(MARKED - at % MARKED);
-                    let (these, behind) = left.split_at(in_piece);
+                let (start, end) = (*offset as usize, *offset as usize + bytes.len());
+                let mut at = start;
+                while at < end {
+                    let mut behind = (at / MARKED + 1) * MARKED;
                     if marks[at / MARKED] != 0 {
-                        buffer[at..at + in_piece].copy_from_slice(these);
+                        // marked pieces that follow one another are one copy
+                        while behind < end && marks[behind / MARKED] != 0 {
+                            behind += MARKED;
+                        }
+                        let these = at..behind.min(end);
+                        let source = these.start - start..these.end - start;
+                        buffer[these].copy_from_slice(&bytes[source]);
                     }
-                    (at, left) = (at + in_piece, behind);
+                    at = behind;
                 }
             }
         }
-        self.marks.fill(0);
+        self.marks[marked].fill(0);
     }
 
     /// Ends the memory: the buffer is kept, or goes back to the heap.

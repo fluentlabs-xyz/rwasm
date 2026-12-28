@@ -87,12 +87,7 @@ fn first_contents(random: &mut StdRng) -> Vec<Arc<Memory>> {
 
 impl Twin {
     /// The memory of an instance of the module whose memory is `modules[of]`.
-    fn begun(
-        is_lasting: bool,
-        of: usize,
-        modules: &[Arc<Memory>],
-        account: &mut Account,
-    ) -> Self {
+    fn begun(is_lasting: bool, of: usize, modules: &[Arc<Memory>], account: &mut Account) -> Self {
         let mut twin = Self::new(is_lasting);
         let first = &modules[of];
         let waiting = account.idle.iter().rposition(|it| it.first == Some(of));
