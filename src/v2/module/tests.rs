@@ -261,7 +261,8 @@ fn the_check_bounds_the_memory_and_its_data() {
                 offset,
                 bytes: vec![1; 4],
             }],
-        },
+        }
+        .into(),
         ..parts(0, 0, 0, vec![RETURN_NOTHING])
     };
     assert_eq!(check(module(1, 1, 65532)), Ok(()));

@@ -16,7 +16,7 @@ use crate::{
     ImportLinker, ImportName, TrapCode, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
     N_MAX_TABLE_SIZE,
 };
-use alloc::{borrow::ToOwned, format, vec, vec::Vec};
+use alloc::{borrow::ToOwned, format, sync::Arc, vec, vec::Vec};
 use function::FunctionTranslator;
 use hashbrown::HashMap;
 use wasmparser::{
@@ -118,7 +118,7 @@ pub(crate) fn compile(
             }
             Payload::TableSection(section) => parts.tables = read_tables(section)?,
             Payload::MemorySection(section) => {
-                parts.memory = declarations.read_memory(section, page_limit)?;
+                parts.memory = declarations.read_memory(section, page_limit)?.into();
             }
             Payload::TagSection(section) if section.count() > 0 => {
                 return Err(Error::Unsupported("tags"));
@@ -450,7 +450,7 @@ fn read_data(section: &DataSectionReader, parts: &mut Parts) -> Result<(), Error
                 .get_or_insert(TrapCode::MemoryOutOfBounds);
         }
         if parts.instantiation_trap.is_none() {
-            parts.memory.data.push(DataSegment {
+            Arc::make_mut(&mut parts.memory).data.push(DataSegment {
                 offset,
                 bytes: bytes.to_vec(),
             });

@@ -291,7 +291,8 @@ fn parts(memory: bool, code: Vec<Instruction>) -> Parts {
             initial_pages: memory.into(),
             page_limit: 3,
             data: if memory { data.to_vec() } else { vec![] },
-        },
+        }
+        .into(),
         globals: vec![0x1111, 0x2222, 0x3333],
         tables: vec![
             Table::default(),

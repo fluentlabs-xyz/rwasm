@@ -12,7 +12,7 @@ use crate::{
     },
     ImportLinker, SysFuncIdx, TrapCode, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
 };
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 use check::Code;
 pub use codec::RWASM_VERSION_V2;
 use core::ops::Range;
@@ -216,7 +216,8 @@ pub(crate) struct Parts<F = Body> {
     pub(crate) signatures: Vec<Signature>,
     pub(crate) imports: Vec<Import>,
     pub(crate) functions: Vec<F>,
-    pub(crate) memory: Memory,
+    /// Shared, since a memory that waits for the next instance names by it what it holds.
+    pub(crate) memory: Arc<Memory>,
     pub(crate) globals: Vec<u32>,
     pub(crate) tables: Vec<Table>,
     pub(crate) element_segments: Vec<Segment<u32>>,
@@ -354,6 +355,11 @@ impl Module {
         &self.parts.memory
     }
 
+    /// As [`Self::memory`], for a memory that outlives the instance.
+    pub(crate) fn shared_memory(&self) -> &Arc<Memory> {
+        &self.parts.memory
+    }
+
     /// The bytes that the module holds on the heap, as whoever keeps many of them counts them. They
     /// can be more than those of its encoding, where a table is as short as what fills it.
     pub fn heap_size(&self) -> usize {
@@ -380,6 +386,7 @@ impl Module {
             + of(&parts.signatures)
             + of(&parts.imports)
             + of(&parts.globals)
+            + size_of::<Memory>()
             + of(memory)
             + of(&parts.data_segments)
             + of(&parts.element_segments)

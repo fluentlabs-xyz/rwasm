@@ -9,6 +9,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-rwasm = { workspace = true, features = ["std"] }
+# the interpreter of the program for a block, which keeps memories for later instances
+rwasm = { workspace = true, features = ["proved-interpreter"] }
 rwasm-v1 = { workspace = true, features = ["std"] }
 wasmparser = "0.248.0"

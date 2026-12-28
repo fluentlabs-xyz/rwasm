@@ -1,6 +1,10 @@
 //! The buffer of a memory where none is kept.
+#[cfg(target_endian = "little")]
+use crate::v2::Memory;
 #[cfg(all(feature = "memory-pool", unix))]
 use crate::MemorySlot;
+#[cfg(target_endian = "little")]
+use alloc::sync::Arc;
 use alloc::{collections::TryReserveError, vec, vec::Vec};
 #[cfg(not(all(feature = "memory-pool", unix)))]
 use core::marker::PhantomData;
@@ -68,6 +72,16 @@ impl Buffer {
         self.words.resize(words, 0);
         Ok(())
     }
+
+    /// No buffer waits with the first contents of a memory.
+    #[cfg(target_endian = "little")]
+    pub(super) fn take_waiting(&mut self, _first: &Arc<Memory>) -> bool {
+        false
+    }
+
+    /// Nothing asks for them, since the buffer ends with its memory.
+    #[cfg(target_endian = "little")]
+    pub(super) fn set_first(&mut self, _first: &Arc<Memory>) {}
 
     /// Nothing is marked, since the buffer ends with its memory.
     #[inline(always)]

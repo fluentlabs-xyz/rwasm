@@ -159,28 +159,20 @@ impl<T> Instance<T> {
         config: InstanceConfig<'_>,
     ) -> Result<Self, Error> {
         let module = module.into();
-        let init = module.memory();
+        let first = module.shared_memory();
         let mut fuel = FuelMeter::new(config.fuel_limit);
         if module.metering().charges_bulk() {
-            fuel.charge(pages_cost(init.initial_pages))
+            fuel.charge(pages_cost(first.initial_pages))
                 .map_err(|code| Error::Instantiation { code, consumed: 0 })?;
         }
         if let Some(code) = module.instantiation_trap() {
             let consumed = fuel.consumed();
             return Err(Error::Instantiation { code, consumed });
         }
-        let mut memory = empty_memory(Pages::new_unchecked(init.page_limit), &config);
+        let mut memory = empty_memory(Pages::new_unchecked(first.page_limit), &config);
         // the module check holds the initial pages to the limit
-        if memory
-            .grow(Pages::new_unchecked(init.initial_pages))
-            .is_none()
-        {
-            panic!("no room for a memory of {} pages", init.initial_pages);
-        }
-        for segment in &init.data {
-            memory
-                .write(segment.offset as usize, &segment.bytes)
-                .expect("the module check bounds every segment by the initial memory");
+        if memory.begin(first).is_none() {
+            panic!("no room for a memory of {} pages", first.initial_pages);
         }
         Ok(Self {
             host: Host { data, handler },

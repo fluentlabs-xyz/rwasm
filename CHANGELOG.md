@@ -23,7 +23,8 @@ them and the results to those of 0.7.
 - `Instance::execute` gives `Outcome::Paused` where the host's handler returns
   `TrapCode::InterruptionCalled`, and `Instance::resume` goes on with the results of that call.
 - `proved-interpreter` feature (experimental, off by default): the memory of an instance that ends
-  is kept for the next one, cleared where it was written. For an interpreter that is itself proved.
+  is kept for the next one, put back where it was written: the next instance of the same `Module`, or of
+  a clone of it, finds the module's data there. For an interpreter that is itself proved.
 
 ### Changed
 - `StackOverflow` comes where 1024 calls are open, or where the registers of all open frames exceed

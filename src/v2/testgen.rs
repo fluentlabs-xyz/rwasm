@@ -35,6 +35,16 @@ pub struct Program {
     pub inputs: Vec<Vec<i32>>,
 }
 
+/// The first `len` bytes of a memory that begins as `memory` says.
+#[cfg(test)]
+pub(crate) fn first_bytes(memory: &super::Memory, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    for segment in &memory.data {
+        bytes[segment.offset as usize..][..segment.bytes.len()].copy_from_slice(&segment.bytes);
+    }
+    bytes
+}
+
 /// The unary operators both widths have, without their type prefix; `eqz` gives an i32.
 const UNARY: [&str; 6] = ["eqz", "clz", "ctz", "popcnt", "extend8_s", "extend16_s"];
 

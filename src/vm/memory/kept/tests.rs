@@ -3,7 +3,7 @@ use super::{
     *,
 };
 use crate::{
-    v2::{Instance, InstanceConfig, Module, Outcome, Source},
+    v2::{testgen::first_bytes, Instance, InstanceConfig, Module, Outcome, Source},
     ImportLinker, TrapCode, N_DEFAULT_MAX_CODE_LEN,
 };
 use alloc::vec;
@@ -14,23 +14,98 @@ const PAGE: usize = 65536;
 /// The most pages of a memory here: a little more than a buffer of `LARGE` has.
 const LIMIT: u32 = (LARGE / PAGE) as u32 + 40;
 
-/// The table of events in plain words: the sizes of the idle buffers, the one unused for longest
-/// first, and what all kept ones hold together.
-#[derive(Default)]
-struct Account {
-    idle: Vec<usize>,
-    count: usize,
+/// An idle buffer: its size, and which of the modules' memories it holds as its first contents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Idle {
+    size: usize,
+    first: Option<usize>,
 }
 
-/// A memory, what it must hold, and the size of its buffer with whether that counts.
+/// The table of events in plain words: the idle buffers, the one unused for longest first, and what
+/// all kept ones hold together.
+#[derive(Default)]
+struct Account {
+    idle: Vec<Idle>,
+    count: usize,
+    /// How often a memory met its first contents, and how often those of another had to go.
+    met: usize,
+    gone: usize,
+}
+
+impl Account {
+    fn idle_bytes(&self) -> usize {
+        self.idle.iter().map(|it| it.size).sum()
+    }
+}
+
+/// A memory, what it must hold, and its buffer with whether that counts.
 struct Twin {
     memory: GlobalMemory,
     bytes: Vec<u8>,
     buffer: usize,
+    first: Option<usize>,
     counts: bool,
 }
 
+fn data_bytes(first: &Memory) -> usize {
+    first.data.iter().map(|segment| segment.bytes.len()).sum()
+}
+
+/// The memories of some modules: one without pages, one without data, one with empty segments alone,
+/// one with much data, and random ones, whose segments often overlap and end where a piece does.
+fn first_contents(random: &mut StdRng) -> Vec<Arc<Memory>> {
+    let segment = |offset: usize, bytes| DataSegment {
+        offset: offset as u32,
+        bytes,
+    };
+    let mut all = vec![
+        (0, vec![]),
+        (2, vec![]),
+        (1, vec![segment(PAGE, vec![]), segment(7, vec![])]),
+        (17, vec![segment(5 * PAGE + 1, vec![9; 700_001])]),
+    ];
+    for _ in 0..4 {
+        let pages = random.random_range(1..18);
+        let near = random.random_range(0..pages * PAGE / MARKED) * MARKED;
+        let data = (0..random.random_range(1..6)).map(|_| {
+            let offset = near + random.random_range(0..MARKED);
+            let end = match random.random_range(0..3) {
+                0 => near + MARKED,
+                1 => offset + random.random_range(0..9),
+                _ => offset + random.random_range(0..3 * MARKED),
+            };
+            let len = end.min(pages * PAGE).saturating_sub(offset);
+            segment(offset, vec![random.random_range(1..=255); len])
+        });
+        all.push((pages, data.collect()));
+    }
+    let memory = |(pages, data): (usize, _)| Memory {
+        initial_pages: pages as u32,
+        page_limit: LIMIT,
+        data,
+    };
+    all.into_iter().map(|it| memory(it).into()).collect()
+}
+
 impl Twin {
+    /// The memory of an instance of the module whose memory is `modules[of]`.
+    fn begun(is_lasting: bool, of: usize, modules: &[Arc<Memory>], account: &mut Account) -> Self {
+        let mut twin = Self::new(is_lasting);
+        let first = &modules[of];
+        let waiting = account.idle.iter().rposition(|it| it.first == Some(of));
+        if let Some(at) = waiting.filter(|_| !is_lasting) {
+            twin.buffer = account.idle.remove(at).size;
+            twin.counts = true;
+            account.met += 1;
+        } else {
+            twin.gets_room(first.initial_pages as usize * PAGE, modules, account);
+        }
+        twin.first = Some(of).filter(|_| data_bytes(first) != 0);
+        twin.memory.begin(first).unwrap();
+        twin.bytes = first_bytes(first, first.initial_pages as usize * PAGE);
+        twin
+    }
+
     fn new(is_lasting: bool) -> Self {
         let mut memory = GlobalMemory::new(Pages::new_unchecked(0), Pages::new_unchecked(LIMIT));
         if is_lasting {
@@ -40,11 +115,12 @@ impl Twin {
             memory,
             bytes: vec![],
             buffer: 0,
+            first: None,
             counts: false,
         }
     }
 
-    fn grow(&mut self, pages: usize, account: &mut Account) {
+    fn grow(&mut self, pages: usize, modules: &[Arc<Memory>], account: &mut Account) {
         let len = self.bytes.len() + pages * PAGE;
         let grown = self.memory.grow(Pages::new_unchecked(pages as u32));
         if len > LIMIT as usize * PAGE {
@@ -53,12 +129,20 @@ impl Twin {
         }
         assert_eq!(grown.map(u32::from), Some((self.bytes.len() / PAGE) as u32));
         self.bytes.resize(len, 0);
+        self.gets_room(len, modules, account);
+    }
+
+    /// What `account` says of a memory that comes to have `len` bytes.
+    fn gets_room(&mut self, len: usize, modules: &[Arc<Memory>], account: &mut Account) {
         if self.buffer == 0 && len != 0 && !self.memory.is_lasting {
-            let fitting = account.idle.iter().filter(|size| **size >= len);
-            if let Some(&least) = fitting.min() {
-                let at = account.idle.iter().position(|size| *size == least);
-                account.idle.remove(at.unwrap());
-                (self.buffer, self.counts) = (least, true);
+            let price = |it: &Idle| it.size + it.first.map_or(0, |of| data_bytes(&modules[of]));
+            let fitting = account.idle.iter().filter(|it| it.size >= len);
+            if let Some(least) = fitting.map(price).min() {
+                let is_it = |it: &Idle| it.size >= len && price(it) == least;
+                let at = account.idle.iter().position(is_it);
+                let lent = account.idle.remove(at.unwrap());
+                account.gone += usize::from(lent.first.is_some());
+                (self.buffer, self.counts) = (lent.size, true);
             }
         }
         if len > self.buffer {
@@ -71,7 +155,8 @@ impl Twin {
                 len
             };
             if asked > 4 << 20 {
-                account.count -= account.idle.drain(..).sum::<usize>();
+                account.count -= account.idle_bytes();
+                account.idle.clear();
             }
             (self.buffer, self.counts) = (asked, false);
         }
@@ -146,24 +231,39 @@ impl Twin {
     }
 
     fn end(self, account: &mut Account) {
-        let idle: usize = account.idle.iter().sum();
+        let in_use = account.count - account.idle_bytes();
         let room = 4 << 20;
-        if self.buffer == 0 || !self.counts && account.count - idle + self.buffer > room {
+        if self.buffer == 0 || !self.counts && in_use + self.buffer > room {
             return;
         }
         if !self.counts {
             while account.count + self.buffer > room {
-                account.count -= account.idle.remove(0);
+                account.count -= account.idle.remove(0).size;
             }
             account.count += self.buffer;
         }
-        account.idle.push(self.buffer);
+        account.idle.push(Idle {
+            size: self.buffer,
+            first: self.first,
+        });
     }
 }
 
 fn is_zero<N: Copy + Into<u32>>(numbers: &[N]) -> bool {
     let any = |chunk: &[N]| chunk.iter().fold(0, |any, number| any | (*number).into());
     numbers.chunks(1024).all(|chunk| any(chunk) == 0)
+}
+
+/// Whether every piece without a mark holds what the first contents of the buffer say.
+fn is_as_marked(buffer: &mut Buffer) -> bool {
+    let first = buffer.first.as_ref().map(|first| first.memory.clone());
+    let image = first_bytes(&first.unwrap_or_default(), buffer.size());
+    let marks = bytes_of(&mut buffer.marks);
+    let mut pieces = bytes_of(&mut buffer.words)
+        .chunks(MARKED)
+        .zip(image.chunks(MARKED))
+        .zip(marks);
+    pieces.all(|((piece, image), mark)| *mark != 0 || piece == image)
 }
 
 fn pages(random: &mut StdRng) -> usize {
@@ -178,26 +278,38 @@ fn pages(random: &mut StdRng) -> usize {
     }
 }
 
-/// Random memories against [`Twin`] and [`Account`]. `SEED=<n>` runs one of them alone.
+/// Random memories against [`Twin`] and [`Account`]: those of modules, several open at once, and
+/// those that start with nothing. `SEED=<n>` runs one of them alone.
 #[test]
 fn a_kept_buffer_is_as_good_as_a_new_one() {
     let seed = std::env::var("SEED").map(|seed| seed.parse().unwrap());
     let seeds = seed.map_or(0..40, |seed: u64| seed..seed + 1);
+    let is_whole_run = seeds.end - seeds.start > 1;
+    let (mut met, mut gone) = (0, 0);
     for seed in seeds {
         println!("repeat with SEED={seed}");
         let mut random = StdRng::seed_from_u64(seed);
+        let modules = first_contents(&mut random);
         KEPT.set(Kept::default());
         let mut account = Account::default();
         let mut memories: Vec<Twin> = vec![];
         for _ in 0..400 {
             let at = random.random_range(0..=memories.len().min(6));
             if at >= memories.len() {
-                memories.push(Twin::new(random.random_range(0..8) == 0));
+                let is_lasting = random.random_range(0..8) == 0;
+                memories.push(match random.random_range(0..4) {
+                    0 => Twin::new(is_lasting),
+                    _ => {
+                        let of = random.random_range(0..modules.len());
+                        Twin::begun(is_lasting, of, &modules, &mut account)
+                    }
+                });
+                memories[at].check();
             }
             let twin = &mut memories[at];
             match random.random_range(0..10) {
-                0..3 => twin.grow(pages(&mut random), &mut account),
-                3..8 => (0..4).for_each(|_| twin.write(&mut random)),
+                0..2 => twin.grow(pages(&mut random), &modules, &mut account),
+                2..7 => (0..4).for_each(|_| twin.write(&mut random)),
                 _ => {
                     twin.check();
                     memories.swap_remove(at).end(&mut account);
@@ -206,21 +318,31 @@ fn a_kept_buffer_is_as_good_as_a_new_one() {
             if let Some(twin) = memories.get(at) {
                 twin.check();
             }
-            KEPT.with_borrow(|kept| {
-                let sizes: Vec<_> = kept.idle.iter().map(|it| it.size()).collect();
-                assert_eq!(sizes, account.idle, "sizes of the idle buffers");
-                for buffer in &kept.idle {
-                    assert!(is_zero(&buffer.words), "bytes of an idle buffer");
-                    assert!(buffer.marks.iter().all(|marks| *marks == 0));
+            KEPT.with_borrow_mut(|kept| {
+                let idle = kept.idle.iter().map(|it| Idle {
+                    size: it.size(),
+                    first: it.first.as_ref().map(|first| {
+                        let is_it = |memory| Arc::ptr_eq(memory, &first.memory);
+                        modules.iter().position(is_it).unwrap()
+                    }),
+                });
+                assert_eq!(idle.collect::<Vec<_>>(), account.idle, "idle buffers");
+                for buffer in &mut kept.idle {
+                    assert!(is_as_marked(buffer), "pieces of an idle buffer");
                 }
                 let count = kept.count.load(Ordering::Relaxed);
                 assert_eq!(count, account.count, "count of the kept bytes");
                 assert!(count <= 4 << 20);
                 let lent = memories.iter().filter(|twin| twin.counts);
                 let lent: usize = lent.map(|twin| twin.buffer).sum();
-                assert_eq!(count, lent + sizes.iter().sum::<usize>());
+                assert_eq!(count, lent + account.idle_bytes());
             });
         }
+        met += account.met;
+        gone += account.gone;
+    }
+    if is_whole_run {
+        assert!(met > 200 && gone > 200, "{met} met, {gone} gone");
     }
 }
 
