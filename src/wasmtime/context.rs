@@ -127,6 +127,10 @@ pub(crate) fn syscall_fuel_charge(
 }
 
 /// Whether the parameter that `policy` meters, if it meters one, is an `i32` among `params`.
+///
+/// The compilers of both rWasm forms refuse a module by the same rule, each while it makes the
+/// charge out of the policy. No charge is made here: the host's trampoline takes the policy itself,
+/// also one that comes with a linker the module was not compiled with.
 pub(crate) fn meters_an_i32(policy: &SyscallFuelParams, params: &[ValType]) -> bool {
     let metered = match policy {
         SyscallFuelParams::None | SyscallFuelParams::Const(_) => return true,

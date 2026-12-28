@@ -1,6 +1,6 @@
-//! Modules of hand-made records in both stored forms: that of the release, where a register stands
-//! by its number, and today's, where it stands by its distance in bytes. The writers share nothing
-//! with the encoders of either.
+//! Modules of hand-made records in both stored forms: that of the release `v1-reference`, where a
+//! register stands by its number, and that of the rWasm beside it, where it stands by its distance
+//! in bytes. The writers share nothing with the encoders of either.
 
 /// An opcode and its three fields, registers by their numbers.
 pub type Record = [u16; 4];
@@ -47,8 +47,8 @@ pub fn places(opcode: u16) -> [bool; 3] {
     }
 }
 
-/// The two operations of the release that test for the room of helpers, which today's form does not
-/// have.
+/// The two operations of the release that test for the room of helpers, which the form of distances
+/// does not have.
 pub fn is_of_helpers(opcode: u16) -> bool {
     matches!(opcode, 0x08 | 0x09)
 }
@@ -111,7 +111,7 @@ impl Stage {
         bytes
     }
 
-    /// The module as it is stored today.
+    /// The module as the rWasm beside the release stores it.
     ///
     /// # Panics
     ///
@@ -136,7 +136,7 @@ impl Stage {
         bytes
     }
 
-    /// Today's form up to the code, with functions of the lengths given.
+    /// The form of [`Self::in_v2_form`] up to the code, with functions of the lengths given.
     pub fn before_the_code(&self, lengths: &[u32]) -> Vec<u8> {
         let mut bytes = vec![0xef, 0x52, 2, self.metered.into(), 0];
         self.write_types(&mut bytes);

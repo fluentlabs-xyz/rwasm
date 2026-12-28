@@ -201,8 +201,8 @@ fn the_table_of_the_check_equals_the_operands() {
 }
 
 /// Every place lies on a register and every field without a use is zero, in each instruction and
-/// also in the windows of calls and returns, about which today's check of numbers has nothing to
-/// say.
+/// also in the windows of calls and returns. A form with numbers of registers has no such places, so
+/// a comparison with one says nothing of them.
 #[test]
 fn the_check_takes_no_place_between_two_registers_and_no_unused_field() {
     let host = ReturnCallHost { import: 0, base: 4 };

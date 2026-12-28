@@ -63,7 +63,7 @@ fn verdicts() -> BTreeMap<u16, Verdicts> {
     all.into_inner().unwrap()
 }
 
-/// Exempt are the operations that today's form does not have. That a register lies on no whole one,
+/// Exempt are the operations that the form of distances does not have. That a register lies on no whole one,
 /// or a frame does not fit the window, the release cannot say:
 /// `the_check_takes_no_place_between_two_registers` and the broken modules of rWasm's own tests are
 /// about those.

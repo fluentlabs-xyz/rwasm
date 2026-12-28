@@ -336,6 +336,10 @@ pub fn compile_wasmtime_module_on(
 
 /// Refuses a fuel schedule of an import that no charge can be made by: a constant above `u32`, or a
 /// metered parameter that is no `i32` of the import.
+///
+/// The compiler of [`v2`](crate::v2) has this rule too, but `frame_heights` runs it without the
+/// schedules: with them it would also refuse one whose price can exceed
+/// [`v2::MAX_CHARGE`](crate::v2::MAX_CHARGE), which the stack machine and this strategy charge.
 fn check_syscall_fuel(
     compilation_config: &CompilationConfig,
     module: &wasmtime::Module,
