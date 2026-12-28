@@ -173,8 +173,10 @@ pub(crate) fn compile(
     for import in around {
         parts.functions.push(around_import(&parts, import));
     }
+    let bytes = parts.encode()?;
     Ok(Compiled {
-        module: Module::from_parts(&parts)?,
+        module: Module::decode(&bytes)?,
+        bytes,
         constructor_params,
     })
 }

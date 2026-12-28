@@ -56,6 +56,36 @@ fn every_corpus_module_round_trips() {
     }
 }
 
+/// Constructor params behind a module can be anything, another module above all.
+#[test]
+fn a_module_says_where_it_ends() {
+    let wasm = wat::parse_str(r#"(module (func (export "main")))"#).unwrap();
+    for source in [Source::LeftOut, Source::Included] {
+        let linker = ImportLinker::default();
+        let compiled = Module::compile(&wasm, "main", 1, 9, &linker, None, source).unwrap();
+        let Compiled { module, bytes, .. } = compiled;
+        assert_eq!(bytes, module.encode());
+        let end = bytes.len();
+        for behind in [&[][..], &[0], &bytes] {
+            let whole = [&bytes, behind].concat();
+            let prefix = Module::decode_prefix(&whole).unwrap();
+            assert_eq!(prefix, (module.clone(), end));
+            match Module::decode(&whole) {
+                Ok(decoded) => assert_eq!((decoded, whole.len()), (module.clone(), end)),
+                Err(err) => assert!(
+                    whole.len() > end && matches!(err, Error::Decode(DecodeError::TrailingBytes)),
+                    "{err}"
+                ),
+            }
+        }
+        let cut = Module::decode_prefix(&bytes[..end - 1]);
+        assert!(matches!(
+            cut,
+            Err(Error::Decode(DecodeError::UnexpectedEnd))
+        ));
+    }
+}
+
 const EVERY_CHARGE: FuelConfig = FuelConfig {
     bulk_operations: true,
     params_and_locals: true,

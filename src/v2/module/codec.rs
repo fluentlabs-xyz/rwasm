@@ -234,6 +234,20 @@ impl Module {
     /// type, metering, instantiation or schedule, or bytes other than zero before the code;
     /// [`Error::Check`] for a module that decodes but fails the module check.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (module, len) = Self::decode_prefix(bytes)?;
+        if len != bytes.len() {
+            return Err(DecodeError::TrailingBytes.into());
+        }
+        Ok(module)
+    }
+
+    /// Decodes the module that `bytes` begin with, as [`Self::decode`] does, and gives the number
+    /// of its bytes: a deployment has the params of the constructor behind it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::decode`] but for trailing bytes.
+    pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), Error> {
         let mut reader = Reader { bytes };
         if reader.take::<2>()? != [RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1] {
             return Err(DecodeError::MagicMismatch.into());
@@ -329,9 +343,7 @@ impl Module {
         }
         let words = copy_words(reader.split(instructions as usize * RECORD_BYTES)?);
         let source = reader.bytes()?.to_vec();
-        if !reader.bytes.is_empty() {
-            return Err(DecodeError::TrailingBytes.into());
-        }
+        let len = bytes.len() - reader.bytes.len();
         check_types(metering, &signatures, &imports)?;
         let functions = functions(&heads, &signatures)?;
         let missing = |&entry: &u32| entry as usize >= functions.len();
@@ -356,7 +368,7 @@ impl Module {
             data_segments: data_segments.len(),
         };
         let code = Code::checked(words, &functions, &context)?;
-        Ok(Self {
+        let module = Self {
             parts: Parts {
                 metering,
                 entries,
@@ -372,7 +384,8 @@ impl Module {
                 source,
             },
             code,
-        })
+        };
+        Ok((module, len))
     }
 }
 

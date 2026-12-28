@@ -199,6 +199,9 @@ pub enum Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
     pub module: Module,
+    /// The module as [`Module::encode`] writes it: the compiler has made these bytes to decode it
+    /// from them.
+    pub bytes: Vec<u8>,
     /// The bytes of the custom section `input`, the last one of several, or none: what the
     /// deployment of a contract hands to its constructor. They are no part of the module.
     pub constructor_params: Vec<u8>,
@@ -226,8 +229,8 @@ pub(crate) struct Parts<F = Body> {
 /// A v2 module that has passed the module check.
 ///
 /// The check is what makes the executor's unchecked register access and fetch sound, so a
-/// `Module` can only come out of [`Module::decode`], which runs it: [`Module::compile`] writes the
-/// bytes of a module and has them decoded too. Nothing outside this crate can change one.
+/// `Module` can only come out of [`Module::decode_prefix`], which runs it: [`Module::compile`]
+/// writes the bytes of a module and has them decoded too. Nothing outside this crate can change one.
 /// [`CheckError`] and [`FunctionRule`](crate::v2::FunctionRule) list its rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
@@ -237,6 +240,7 @@ pub struct Module {
 
 impl Module {
     /// Builds a module from its parts if they pass the module check.
+    #[cfg(any(test, feature = "v2-testgen"))]
     pub(crate) fn from_parts(parts: &Parts) -> Result<Self, Error> {
         Self::decode(&parts.encode()?)
     }
