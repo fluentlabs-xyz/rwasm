@@ -1,4 +1,8 @@
 use crate::types::{Pages, TrapCode};
+#[cfg(target_endian = "little")]
+use crate::v2::Memory;
+#[cfg(target_endian = "little")]
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 
@@ -32,7 +36,8 @@ pub(crate) use view::View;
 /// VM's access path does not branch on the backing. The first byte lies where a word may.
 ///
 /// With the feature `proved-interpreter`, and without `memory-pool`, the `Vec` may be longer than
-/// the memory, all zeros behind it, and goes to a later memory when this one ends: see `kept`.
+/// the memory, all zeros behind it, and goes to a later memory when this one ends, which may find
+/// its first contents there: see `kept`.
 ///
 /// There is no way to obtain the whole memory mutably. Every write goes through a window the memory
 /// hands out for an exact range ([`GlobalMemory::tracked_mut`], [`GlobalMemory::store_window`],
@@ -241,6 +246,24 @@ impl GlobalMemory {
         self.len = new_size;
         self.current_pages = desired_pages;
         Some(current_pages)
+    }
+
+    /// Grows a memory without pages to those that an instance starts with, and puts its first
+    /// contents there, unless it gets a buffer that holds them.
+    ///
+    /// Returns `None` where the machine has no room for it.
+    #[cfg(target_endian = "little")]
+    pub(crate) fn begin(&mut self, first: &Arc<Memory>) -> Option<()> {
+        let is_there = !self.is_lasting && self.buffer.take_waiting(first);
+        self.grow(Pages::new_unchecked(first.initial_pages))?;
+        if !is_there {
+            for segment in &first.data {
+                self.write(segment.offset as usize, &segment.bytes)
+                    .expect("the module check bounds every segment by the initial memory");
+            }
+            self.buffer.set_first(first);
+        }
+        Some(())
     }
 
     /// Returns a shared slice to the bytes underlying to the byte buffer.

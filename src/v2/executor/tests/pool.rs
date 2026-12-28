@@ -3,21 +3,6 @@
 use super::*;
 use crate::{MemoryPool, MemoryPoolConfig};
 
-/// Every way in which a run writes, each to a page of its own: `main(way)`.
-const WRITES: [&str; 9] = [
-    "(i32.store8 (i32.const 5000) (i32.const 7))",
-    "(i32.store16 (i32.const 9000) (i32.const 7))",
-    "(i32.store (i32.const 13000) (i32.const 7))",
-    "(i64.store (i32.const 17000) (i64.const 7))",
-    // over the end of a page of the host, whose first bytes are then the last ones written
-    "(i64.store (i32.const 20476) (i64.const 0x700000000))",
-    "(memory.fill (i32.const 25000) (i32.const 7) (i32.const 9))",
-    "(memory.copy (i32.const 29000) (i32.const 8) (i32.const 3))",
-    "(memory.init $data (i32.const 33000) (i32.const 0) (i32.const 3))",
-    // behind a growth
-    "(drop (memory.grow (i32.const 1))) (i32.store (i32.const 65544) (i32.const 7))",
-];
-
 #[test]
 fn an_instance_on_a_used_slot_meets_zeros() {
     for write in WRITES {

@@ -375,7 +375,7 @@ impl Module {
                 signatures,
                 imports,
                 functions,
-                memory,
+                memory: memory.into(),
                 globals,
                 tables,
                 element_segments,

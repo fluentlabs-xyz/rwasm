@@ -1,11 +1,16 @@
 //! The buffers of memories that have ended, kept for those to come.
 //!
-//! Clearing a whole buffer for each instance is a large part of what a short call costs a proof. So a
-//! buffer has a mark for each piece of [`MARKED`] bytes, which every write sets, and where its memory
-//! ends only the marked pieces are cleared.
+//! Clearing a whole buffer for each instance, and copying a module's data into it, is a large part of
+//! what a short call costs a proof. So a buffer has a mark for each piece of [`MARKED`] bytes, which
+//! every write sets, and knows its first contents: those of the memory that it was lent to last. For
+//! the next instance with the same first contents only the marked pieces are put back to them. For
+//! any other memory the pieces that the first contents fill are cleared as well.
 //!
-//! In every buffer, lent or idle, the bytes behind the memory's length are zero, and the marks cover
-//! the whole buffer: the interpreter's loop sets them without a check.
+//! In every buffer, lent or idle, a piece without a mark holds what the first contents say, and zeros
+//! where the buffer has none. The marks cover the whole buffer: the interpreter's loop sets them
+//! without a check. An idle buffer still holds what was written last; [`Buffer::restore`] stands
+//! between it and every memory that takes it, so behind the length of a memory there are zeros.
+use crate::v2::{DataSegment, Memory};
 use alloc::{collections::TryReserveError, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
@@ -30,10 +35,21 @@ const LARGE: usize = 64 << 20;
 pub(super) struct Buffer {
     /// Words, so that the first byte lies where a word may.
     words: Vec<u32>,
-    /// For each piece of the buffer whether it may hold anything but zeros.
+    /// For each piece of the buffer whether it may hold anything but its first contents.
     marks: Vec<u32>,
+    /// What stands where nothing is marked; zeros where there is none.
+    first: Option<First>,
     /// Set where the buffer counts among the kept ones of a thread.
     share: Option<Share>,
+}
+
+/// The first contents of a buffer: the data of a module's memory, and zeros around them.
+struct First {
+    /// Whoever has the same `Arc` has the same data: nothing changes them, and while the buffer holds
+    /// them no others can lie at their address.
+    memory: Arc<Memory>,
+    /// How many bytes its segments have together.
+    bytes: usize,
 }
 
 /// The marks of a buffer for the stores of an interpreter's loop. Nothing else can reach them
@@ -102,6 +118,13 @@ fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
     KEPT.try_with(|kept| f(&mut kept.borrow_mut())).ok()
 }
 
+/// The bytes of these words.
+fn bytes_of(words: &mut [u32]) -> &mut [u8] {
+    let len = size_of_val(words);
+    // SAFETY: a word is as many bytes that are all numbers, and `words` is borrowed for as long.
+    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), len) }
+}
+
 impl Buffer {
     /// A new buffer for a memory that starts with `len` bytes.
     pub(super) fn zeroed(len: usize) -> Self {
@@ -143,7 +166,9 @@ impl Buffer {
     /// Where the heap has no room; the buffer is then what it was.
     pub(super) fn try_grow(&mut self, len: usize, takes_kept: bool) -> Result<(), TryReserveError> {
         if self.words.is_empty() && takes_kept {
-            if let Some(lent) = with_kept(|kept| kept.lend(len)).flatten() {
+            if let Some(mut lent) = with_kept(|kept| kept.lend(len)).flatten() {
+                lent.forget_first();
+                lent.restore();
                 *self = lent;
             }
         }
@@ -170,9 +195,7 @@ impl Buffer {
             return;
         }
         let (first, last) = (offset / MARKED, (offset + len - 1) / MARKED);
-        let count = self.marks.len() * WORD;
-        // SAFETY: a word is as many bytes that are all numbers, and `self` is borrowed for as long.
-        let marks = unsafe { core::slice::from_raw_parts_mut(self.first_mark(), count) };
+        let marks = bytes_of(&mut self.marks);
         if first == last {
             marks[first] = 1;
         } else {
@@ -180,14 +203,44 @@ impl Buffer {
         }
     }
 
-    /// Clears what is marked.
-    fn clear(&mut self) {
+    /// Takes, for a memory that has no buffer yet, one that holds these first contents, if any does.
+    pub(super) fn take_waiting(&mut self, first: &Arc<Memory>) -> bool {
+        let Some(mut lent) = with_kept(|kept| kept.lend_with(first)).flatten() else {
+            return false;
+        };
+        lent.restore();
+        *self = lent;
+        true
+    }
+
+    /// Says that the buffer holds these first contents and nothing else: whatever is marked was
+    /// marked when they were written.
+    pub(super) fn set_first(&mut self, first: &Arc<Memory>) {
+        let bytes = first.data.iter().map(|segment| segment.bytes.len()).sum();
+        if bytes != 0 {
+            let memory = first.clone();
+            self.first = Some(First { memory, bytes });
+            self.marks.fill(0);
+        }
+    }
+
+    /// Leaves zeros as the first contents, and marks what is anything else.
+    fn forget_first(&mut self) {
+        if let Some(first) = self.first.take() {
+            for DataSegment { offset, bytes } in &first.memory.data {
+                self.mark(*offset as usize, bytes.len());
+            }
+        }
+    }
+
+    /// Puts the marked pieces back to the first contents, and marks nothing.
+    fn restore(&mut self) {
         let words = self.words.chunks_mut(MARKED);
-        for (marks, pieces) in self.marks.iter_mut().zip(words) {
+        for (marks, pieces) in self.marks.iter().zip(words) {
             if *marks == 0 {
                 continue;
             }
-            for (mark, piece) in take(marks)
+            for (mark, piece) in marks
                 .to_ne_bytes()
                 .iter()
                 .zip(pieces.chunks_mut(MARKED / WORD))
@@ -197,6 +250,22 @@ impl Buffer {
                 }
             }
         }
+        if let Some(first) = &self.first {
+            let (buffer, marks) = (bytes_of(&mut self.words), bytes_of(&mut self.marks));
+            // in their order, since a later segment covers an earlier one
+            for DataSegment { offset, bytes } in &first.memory.data {
+                let (mut at, mut left) = (*offset as usize, &bytes[..]);
+                while !left.is_empty() {
+                    let in_piece = left.len().min(MARKED - at % MARKED);
+                    let (these, behind) = left.split_at(in_piece);
+                    if marks[at / MARKED] != 0 {
+                        buffer[at..at + in_piece].copy_from_slice(these);
+                    }
+                    (at, left) = (at + in_piece, behind);
+                }
+            }
+        }
+        self.marks.fill(0);
     }
 
     /// Ends the memory: the buffer is kept, or goes back to the heap.
@@ -204,7 +273,6 @@ impl Buffer {
         if !self.words.is_empty() {
             with_kept(|kept| {
                 if kept.admits(&mut self) {
-                    self.clear();
                     kept.idle.push(self);
                 }
             });
@@ -213,12 +281,25 @@ impl Buffer {
 }
 
 impl Kept {
-    /// The smallest idle buffer that holds `len` bytes.
+    /// The idle buffer that holds `len` bytes and that others miss least: a small one, with few first
+    /// contents that would have to be cleared now and copied again later.
     fn lend(&mut self, len: usize) -> Option<Buffer> {
-        let sizes = self.idle.iter().map(|buffer| buffer.size()).enumerate();
-        let (at, _) = sizes
-            .filter(|(_, size)| *size >= len)
-            .min_by_key(|it| it.1)?;
+        let fitting = self.idle.iter().enumerate();
+        let (at, _) = fitting
+            .filter(|(_, buffer)| buffer.size() >= len)
+            .min_by_key(|(_, buffer)| {
+                buffer.size() + buffer.first.as_ref().map_or(0, |first| first.bytes)
+            })?;
+        Some(self.idle.remove(at))
+    }
+
+    /// The idle buffer used last of those with these first contents.
+    fn lend_with(&mut self, memory: &Arc<Memory>) -> Option<Buffer> {
+        let holds = |buffer: &Buffer| {
+            let first = buffer.first.as_ref();
+            first.is_some_and(|first| Arc::ptr_eq(&first.memory, memory))
+        };
+        let at = self.idle.iter().rposition(holds)?;
         Some(self.idle.remove(at))
     }
 
@@ -249,12 +330,16 @@ impl Drop for super::GlobalMemory {
     }
 }
 
-/// Whether the idle buffers of this thread are all zeros. They go back to the heap.
+/// Whether the idle buffers of this thread are all zeros once what is marked, their first contents
+/// included, is cleared. They go back to the heap.
 #[cfg(test)]
 pub(crate) fn drain_zero_buffers() -> bool {
     let idle = with_kept(|kept| take(&mut kept.idle)).unwrap_or_default();
-    idle.iter()
-        .all(|buffer| buffer.words.iter().all(|word| *word == 0))
+    idle.into_iter().all(|mut buffer| {
+        buffer.forget_first();
+        buffer.restore();
+        buffer.words.iter().all(|word| *word == 0)
+    })
 }
 
 #[cfg(test)]

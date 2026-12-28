@@ -5,7 +5,7 @@ use crate::{SysFuncIdx, ValType};
 
 /// The host's data, and the call that it has not answered yet.
 #[derive(Default)]
-struct Waiting {
+pub(super) struct Waiting {
     host: Host,
     call: Option<(SysFuncIdx, Vec<Value>)>,
 }
@@ -47,7 +47,7 @@ impl StoreTr<Host> for Paused<'_> {
     }
 }
 
-fn postpone(
+pub(super) fn postpone(
     caller: &mut HostCaller<'_, Waiting>,
     id: SysFuncIdx,
     params: &[Value],
@@ -90,7 +90,7 @@ fn answer(instance: &mut Instance<Waiting>) -> Result<Vec<UntypedValue>, TrapCod
 
 /// What a run leaves.
 #[derive(Debug, PartialEq)]
-struct Left {
+pub(super) struct Left {
     end: Result<Vec<i32>, TrapCode>,
     memory: Vec<u8>,
     globals: Vec<u32>,
@@ -98,7 +98,7 @@ struct Left {
     calls: Vec<(SysFuncIdx, Vec<Value>)>,
 }
 
-fn left<T>(instance: &Instance<T>, end: Result<Vec<i32>, TrapCode>, host: &Host) -> Left {
+pub(super) fn left<T>(instance: &Instance<T>, end: Result<Vec<i32>, TrapCode>, host: &Host) -> Left {
     Left {
         end,
         memory: instance.memory().to_vec(),
@@ -178,7 +178,7 @@ fn run_at_once(module: &Module, input: &[i32], limit: Option<u64>) -> Option<Lef
     Some(left(&instance, end, instance.data()))
 }
 
-const EVERY_CHARGE: FuelConfig = FuelConfig {
+pub(super) const EVERY_CHARGE: FuelConfig = FuelConfig {
     bulk_operations: true,
     params_and_locals: true,
     host_schedules: true,
