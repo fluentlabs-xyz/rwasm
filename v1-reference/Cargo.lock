@@ -1061,18 +1061,12 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 name = "rwasm"
 version = "0.7.3"
 dependencies = [
- "bincode",
- "bitvec",
- "downcast-rs",
  "hashbrown 0.17.1",
- "libm",
  "num-derive",
  "num-traits",
- "paste",
  "rand",
  "rwasm-fuel-policy",
  "smallvec",
- "tiny-keccak",
  "wasmparser 0.248.0",
  "wasmtime-rwasm",
  "wat",
