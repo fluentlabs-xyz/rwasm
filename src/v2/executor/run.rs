@@ -22,7 +22,9 @@ pub(super) struct Caller {
 
 /// Observes a run; the run loop is compiled once per implementation.
 pub(super) trait Observer {
-    fn instruction(&mut self, function: usize, pc: usize);
+    /// `pc` tells the place in the function's code. It is asked only where someone counts: a place
+    /// that the loop has at hand for every instruction is computed for every one.
+    fn instruction(&mut self, function: usize, pc: impl FnOnce() -> usize);
     fn entry(&mut self, function: usize);
 }
 
@@ -31,15 +33,15 @@ pub(super) struct Uncounted;
 
 impl Observer for Uncounted {
     #[inline(always)]
-    fn instruction(&mut self, _function: usize, _pc: usize) {}
+    fn instruction(&mut self, _function: usize, _pc: impl FnOnce() -> usize) {}
 
     #[inline(always)]
     fn entry(&mut self, _function: usize) {}
 }
 
 impl Observer for Counts {
-    fn instruction(&mut self, function: usize, pc: usize) {
-        self.executed[function][pc] += 1;
+    fn instruction(&mut self, function: usize, pc: impl FnOnce() -> usize) {
+        self.executed[function][pc()] += 1;
     }
 
     fn entry(&mut self, function: usize) {
@@ -424,7 +426,7 @@ macro_rules! define_run {
                 }};
             }
             loop {
-                observer.instruction(function, ip.offset_from(code) as usize);
+                observer.instruction(function, || ip.offset_from(code) as usize);
                 match *ip {
                     Instruction::Const { dst, value } => set!(dst, value),
                     Instruction::Move { dst, src } => set!(dst, get!(src)),
