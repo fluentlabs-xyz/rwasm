@@ -9,11 +9,20 @@ pub(super) enum Field {
     Unused,
     /// A number, or half of one.
     Number,
-    /// A place in the frame, with the bytes from there on that have to lie in the frame.
-    Place(u8),
+    /// A place in the frame, where a value of this size has to lie in the frame.
+    Place(Size),
     /// The place where the window of a call or a return starts. How far it reaches, the rule of the
     /// instruction says.
     Window,
+}
+
+/// The bytes of a value in registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Size {
+    I32 = 4,
+    I64 = 8,
+    I128 = 16,
 }
 
 impl Field {
@@ -36,7 +45,7 @@ impl Field {
     const fn reach(self) -> u8 {
         match self {
             Self::Unused | Self::Number | Self::Window => 0,
-            Self::Place(bytes) => bytes,
+            Self::Place(size) => size as u8,
         }
     }
 }
@@ -115,6 +124,9 @@ pub(super) struct Entry {
     pub(super) fields: [Field; 3],
 }
 
+// the check finds an entry by a shift alone
+const _: () = assert!(size_of::<Entry>() == 16);
+
 impl Entry {
     const UNKNOWN: Self = Self::new([Field::Number; 3], Rule::Unknown);
 
@@ -165,26 +177,26 @@ const OPCODES: usize = 0x14e;
 /// What a field of this type and kind is.
 macro_rules! field {
     (R i32) => {
-        Field::Place(4)
+        Field::Place(Size::I32)
     };
     (R i64) => {
-        Field::Place(8)
+        Field::Place(Size::I64)
     };
     (R i128) => {
-        Field::Place(16)
+        Field::Place(Size::I128)
     };
     (R window) => {
         Field::Window
     };
     // the result of a 64-bit binary operation, by its kind
     (R pure) => {
-        Field::Place(8)
+        Field::Place(Size::I64)
     };
     (R traps) => {
-        Field::Place(8)
+        Field::Place(Size::I64)
     };
     (R compare) => {
-        Field::Place(4)
+        Field::Place(Size::I32)
     };
     ($number:ident number) => {
         Field::Number

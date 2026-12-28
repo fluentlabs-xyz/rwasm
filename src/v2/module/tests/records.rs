@@ -157,12 +157,12 @@ fn the_table_of_the_check_equals_the_operands() {
         assert_ne!(entry.rule, Rule::Unknown);
         let places = entry.fields.iter().zip(fields).zip(entry.reach);
         let values = places.clone().filter_map(|((field, place), reach)| {
-            let Field::Place(bytes) = *field else {
+            let Field::Place(size) = *field else {
                 assert_eq!(reach, 0, "{instruction:?}");
                 return None;
             };
-            assert_eq!(reach, bytes, "{instruction:?}");
-            Some((place / 4, usize::from(bytes) / 4))
+            assert_eq!(reach, size as u8, "{instruction:?}");
+            Some((place / 4, size as usize / 4))
         });
         let operands = instruction.operands();
         let operands = operands.map(|(reg, ty, _)| (reg, ty.words()));
