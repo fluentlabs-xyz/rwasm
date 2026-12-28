@@ -4,36 +4,39 @@ use rwasm::{
     v2::testgen::{corpus, generate, generate_with_host},
     N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_ALLOWED_MEMORY_PAGES,
 };
-use v1_reference::pair::Pair;
+use v1_reference::pair::{Found, Pair};
 
 /// What [`Pair::run`] finds for `wasm` without a price.
-fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> (Vec<String>, usize) {
+fn differences(wasm: &[u8], inputs: &[Vec<i32>], page_limit: u32) -> Found {
     match Pair::compile(wasm, page_limit, None) {
-        Ok(pair) => {
-            let found = pair.run(inputs, None);
-            (found.differences, found.further)
-        }
-        Err(error) => (vec![format!("v2 does not compile it: {error}")], 0),
+        Ok(pair) => pair.run(inputs, None),
+        Err(error) => Found {
+            differences: vec![format!("v2 does not compile it: {error}")],
+            ..Found::default()
+        },
     }
 }
 
-fn programs(case: &corpus::Case) -> (Vec<String>, usize) {
+fn programs(case: &corpus::Case) -> Found {
     let wasm = wat::parse_str(&case.wat).unwrap();
-    let (differences, further) = differences(&wasm, &case.inputs, N_DEFAULT_MAX_MEMORY_PAGES);
-    let name = |difference| format!("{}: {difference}", case.name);
-    (differences.into_iter().map(name).collect(), further)
+    let mut found = differences(&wasm, &case.inputs, N_DEFAULT_MAX_MEMORY_PAGES);
+    for difference in &mut found.differences {
+        *difference = format!("{}: {difference}", case.name);
+    }
+    found
 }
 
 /// The programs whose stack ends are there too: where version 1 has no room left version 2 may have
-/// some, never the other way round.
+/// some, never the other way round. At the last depth it looks at the type of a table's entry first.
 #[test]
 fn the_corpus_runs_as_on_v1() {
     let mut failures = Vec::new();
     let mut further = 0;
     let cases = [corpus::cases(), corpus::host_cases(), corpus::long_cases()];
     for case in cases.iter().flatten() {
-        let (differences, more) = programs(case);
-        failures.extend(differences);
+        let found = programs(case);
+        failures.extend(found.differences);
+        let more = found.further;
         further += more;
         // no program meets the end of the stack that is not about it
         let about = [
@@ -46,6 +49,15 @@ fn the_corpus_runs_as_on_v1() {
         if more > 0 && !about.iter().any(|about| case.name.contains(about)) {
             failures.push(format!("{}: {more} runs go further", case.name));
         }
+        // one run of a program about the order has 1,024 calls open and an entry of another type
+        let count = found.type_first;
+        let is_right = match case.name.starts_with("at the depth bound") {
+            true => count == 1,
+            false => count == 0 || case.name.contains("of another type"),
+        };
+        if !is_right {
+            failures.push(format!("{}: {count} runs end for a type", case.name));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(further > 0, "no run is where the two rules differ");
@@ -57,9 +69,10 @@ fn an_i64_operator_ends_as_on_v1_or_goes_further() {
     let mut failures = Vec::new();
     let mut operators = 0;
     for case in corpus::helper_cases() {
-        let (differences, further) = programs(&case);
-        failures.extend(differences);
-        operators += usize::from(further > 0);
+        let found = programs(&case);
+        failures.extend(found.differences);
+        operators += usize::from(found.further > 0);
+        assert_eq!(found.type_first, 0, "{}", case.name);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(operators > 0);
@@ -86,9 +99,9 @@ fn generated_programs_run_as_on_v1() {
     let mut failures = Vec::new();
     for program in programs {
         let limit = N_DEFAULT_MAX_MEMORY_PAGES;
-        let (differences, further) = differences(&program.wasm, &program.inputs, limit);
-        if !differences.is_empty() || further > 0 {
-            let differences = differences.join("; ");
+        let found = differences(&program.wasm, &program.inputs, limit);
+        if !found.differences.is_empty() || found.further + found.type_first > 0 {
+            let differences = found.differences.join("; ");
             failures.push(format!(
                 "seed {}: {differences}\n{}",
                 program.seed, program.wat
@@ -118,6 +131,11 @@ fn memory_grows_to_the_compilers_limit_as_on_v1() {
             _ => vec![vec![above as i32], vec![1]],
         };
         let found = differences(&wasm, &inputs, limit);
-        assert_eq!(found, (vec![], 0), "(memory {memory}) under {limit}");
+        assert_eq!(
+            found.differences,
+            Vec::<String>::new(),
+            "(memory {memory}) under {limit}"
+        );
+        assert_eq!((found.further, found.type_first), (0, 0));
     }
 }

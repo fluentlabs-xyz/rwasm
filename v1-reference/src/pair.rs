@@ -28,6 +28,10 @@ pub struct Found {
     pub consumed: u64,
     /// The runs that version 1 ended for its stack and version 2 did not.
     pub further: usize,
+    /// The runs that version 1 ended for its stack and version 2, in the same state, for the type of
+    /// a table's entry: with 1,024 calls open version 1 counts an indirect call before it looks at
+    /// the type.
+    pub type_first: usize,
 }
 
 /// What a run left, in words that both versions have.
@@ -124,10 +128,19 @@ impl Pair {
         let entry = self.v2.entries()[0].expect("`main` is there");
         let results = self.v2.functions()[entry as usize].results().into();
         for input in inputs {
-            let expected = v1.run(input, results, &self.wasm);
+            let mut expected = v1.run(input, results, &self.wasm);
             let left = run_v2(&mut v2, input, results, &self.wasm);
             found.consumed = expected.fuel.0;
             let overflow = Err(text(OVERFLOW));
+            let mistyped = Err(text(TrapCode::BadSignature));
+            if expected.end == overflow && left.end == mistyped {
+                expected.end = mistyped;
+                if left == expected {
+                    found.type_first += 1;
+                } else {
+                    expected.end = overflow.clone();
+                }
+            }
             if expected.end == overflow && left.end != overflow {
                 found.further += 1;
                 let fresh = (self.on_v1(limit), self.on_v2(limit));

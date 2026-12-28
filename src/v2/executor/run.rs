@@ -381,11 +381,12 @@ macro_rules! define_run {
             macro_rules! call_indirect {
                 ($sig:expr, $base:expr, $table:expr, $index:expr) => {{
                     let callee = tables.callee(module, $table, get!($index))?;
-                    if calls.len() >= N_MAX_RECURSION_DEPTH {
-                        return Err(TrapCode::StackOverflow);
-                    }
+                    // the entry is looked at whole before the call is counted, as compiled code does
                     if module.signature_of(callee) != $sig {
                         return Err(TrapCode::BadSignature);
+                    }
+                    if calls.len() >= N_MAX_RECURSION_DEPTH {
+                        return Err(TrapCode::StackOverflow);
                     }
                     match callee {
                         Callee::Function(func) => {

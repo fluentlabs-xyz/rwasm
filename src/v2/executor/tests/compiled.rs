@@ -7,7 +7,6 @@ use crate::{
     wasmtime::{compile_wasmtime_module, WasmtimeExecutor, WasmtimeModule},
     CompilationConfig, TypedCaller,
 };
-use core::cell::Cell;
 
 /// More than any of the programs takes.
 const PLENTY: u64 = 1 << 40;
@@ -25,8 +24,6 @@ struct Both {
     compiled: WasmtimeModule,
     /// Whether it has a memory, which both see then.
     has_memory: bool,
-    /// The runs that ended by the other of two traps.
-    other_order: Cell<usize>,
 }
 
 /// What a run left.
@@ -60,7 +57,6 @@ impl Both {
             module: module.unwrap().module.into(),
             compiled: compile_wasmtime_module(config, &wasm).unwrap(),
             has_memory,
-            other_order: Cell::new(0),
         }
     }
 
@@ -99,7 +95,7 @@ impl Both {
             Some(limit),
             None,
         );
-        let mut expected = match compiled {
+        let expected = match compiled {
             Ok(mut compiled) => {
                 let params: Vec<_> = input.iter().map(|&word| Value::I32(word)).collect();
                 let mut out = vec![Value::I32(0); result_words(&self.module)];
@@ -118,14 +114,6 @@ impl Both {
             }
             Err(code) => failed(code),
         };
-        // the one difference in the order of traps: with 1,024 calls open, compiled code looks at
-        // the type of an entry of a table before it counts the call. No run goes on in either
-        let is_order = (&left.end, &expected.end)
-            == (&Err(TrapCode::StackOverflow), &Err(TrapCode::BadSignature));
-        if is_order {
-            self.other_order.set(self.other_order.get() + 1);
-            expected.end = Err(TrapCode::StackOverflow);
-        }
         let differs = left != expected;
         (left, differs.then_some(expected))
     }
@@ -182,13 +170,6 @@ fn hold(cases: &[corpus::Case], steps: usize) -> BTreeSet<String> {
         let both = Both::new(&case.wat);
         for input in &case.inputs {
             let end = both.walk(&case.name, input, steps, &mut differences);
-            let is_about_types =
-                case.name.contains("signature") || case.name.contains("of another type");
-            assert!(
-                is_about_types || both.other_order.get() == 0,
-                "{}",
-                case.name
-            );
             ends.extend(end.err().map(|code| format!("{code:?}")));
         }
     }
@@ -229,7 +210,6 @@ fn generated_programs_end_as_compiled_code_does() {
             for input in &program.inputs[..2] {
                 let _ = both.walk(&format!("seed {seed}"), input, 3, &mut differences);
             }
-            assert_eq!(both.other_order.get(), 0, "seed {seed}");
         }
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));

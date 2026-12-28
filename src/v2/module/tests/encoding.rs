@@ -446,13 +446,13 @@ fn the_version_names_the_output_of_the_compiler() {
     };
     assert_eq!(
         hex(programs),
-        "c71a8a81b3810927cff07875435748e3f54f9f577de1f9644a4055fb83dc7c26"
+        "e876c2312db6d74d5ccf41d1e43b96c56fcac5db098f47ac4c8a724ffcb5715e"
     );
     assert_eq!(
         (RWASM_VERSION_V2, &hex(output)[..]),
         (
             0x02,
-            "4e3892024f4e50d3fe93d6d6fdbd4f5ae099a3462371d68fc252134e899ec2a7"
+            "8a9fd214bd6b1840ad1d89d54ec6d6b61fd0b0327da64becb7e549a5099259e8"
         )
     );
 }

@@ -94,6 +94,17 @@ pub(super) fn cases() -> Vec<Case> {
             &[&[0], &[1021], &[1022], &[1023], &[1024], &[3]],
         ),
         case(
+            "at the depth bound a host entry of another type ends a call_indirect for its type",
+            r#"(table 3 funcref) (elem (i32.const 0) $host_tick $host_fail)
+               (func $down (param i32 i32) (result i32)
+                 local.get 0 i32.eqz
+                 if local.get 1 call_indirect (result i32) return end
+                 local.get 0 i32.const 1 i32.sub local.get 1 call $down)
+               (func (export "main") (param i32 i32) (result i32)
+                 local.get 0 local.get 1 call $down)"#,
+            &[&[1022, 0], &[1022, 1], &[1023, 0], &[1023, 1], &[1023, 2]],
+        ),
+        case(
             "own functions behind the imports, called directly and through the table",
             r#"(type $t (func (param i32) (result i32))) (table 4 funcref)
                (elem (i32.const 1) $double $ticked)

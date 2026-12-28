@@ -142,9 +142,6 @@ host call take nothing of either. Compiled code holds both limits with counters 
 A module with a start function or an import other than a function is none of v2; its frames are those
 that the stack machine's translator gives (`ModuleParser::frame_heights`).
 
-One order differs: with 1024 calls open, a call through a table of an entry with another type ends as
-`StackOverflow` on the register machine and as `BadSignature` in compiled code.
-
 `WASMTIME_MAX_WASM_STACK` sizes the native stack: 8 bytes per register, because Cranelift spills every
 live value into an 8-byte slot, plus an allowance for each frame of the deepest chain. The allowance
 has room for 40 values beside the registers: an expression that a function has on both sides of a call is
@@ -155,7 +152,9 @@ of the native stack first. `src/v2/executor/tests/compiled.rs`, `tests/stack-ove
 **The stack machine** stops an execution at `N_MAX_RECURSION_DEPTH` frames too, or when the frames on
 the call chain no longer fit its value-stack window (`N_MAX_STACK_SIZE` slots plus
 `N_STACK_TRAMPOLINE_HEADROOM`). An `i64` operator that it runs in a snippet and the trampoline of an
-import are frames there and take slots, so it can stop where the other two go on.
+import are frames there and take slots, so it can stop where the other two go on. With 1024 calls open
+it ends a call through a table as `StackOverflow` before it looks at the type of the entry; the other two
+look at the type first and end one of another type as `BadSignature`.
 
 ## 3) Module construction
 

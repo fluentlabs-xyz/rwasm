@@ -178,7 +178,8 @@ macro_rules! define_instruction {
         ///   between implementations: a producer never lets an instruction read them before a
         ///   write, and the module check does not verify that.
         /// - `CallIndirect`: the same for the function in table entry `r(index)`, which must have
-        ///   signature `sig`.
+        ///   signature `sig`: one of another traps with `BadSignature`, also where no call can be
+        ///   opened any more.
         /// - `CallTable`: as `CallIndirect`, through the table that the `Objects` record behind it
         ///   names; `CallIndirect` is through the first.
         /// - `CallHost`: calls the host function the module's import `import` names, with the

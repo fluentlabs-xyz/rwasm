@@ -196,7 +196,7 @@ fn tables() -> Vec<Case> {
             &[&[0], &[1], &[2], &[-3]],
         ),
         case(
-            "at the depth bound a call_indirect overflows before its signature is checked",
+            "at the depth bound an entry of another type ends a call_indirect for its type",
             r#"(module (table 3 funcref) (elem (i32.const 0) $down $leaf)
               (func $leaf (result i32) i32.const 1)
               (func $down (param i32 i32) (result i32)
