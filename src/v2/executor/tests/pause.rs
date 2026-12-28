@@ -295,9 +295,14 @@ fn an_event_that_does_not_fit_the_state_changes_nothing() {
 #[test]
 fn an_instance_is_ready_after_a_trap_behind_a_pause() {
     let module = compile_wat(
+        // a caller of the trapped run that is still open counts once more
         r#"(module (import "host" "tick" (func $tick (result i32)))
+          (global $ended (mut i32) (i32.const 0))
           (func $inner (param i32) (result i32) call $tick local.get 0 i32.div_u)
-          (func (export "main") (param i32) (result i32) local.get 0 call $inner))"#,
+          (func (export "main") (param i32) (result i32)
+            local.get 0 call $inner
+            (global.set $ended (i32.add (global.get $ended) (i32.const 1)))
+            global.get $ended i32.add))"#,
     );
     let mut instance = Instance::with_host(module, Waiting::default(), postpone);
     let mut one = [UntypedValue::default()];
@@ -314,5 +319,5 @@ fn an_instance_is_ready_after_a_trap_behind_a_pause() {
         );
         assert!(!instance.is_paused());
     }
-    assert_eq!(typed(&one), [10]);
+    assert_eq!(typed(&one), [11]);
 }

@@ -272,6 +272,7 @@ impl<T> Instance<T> {
             return Ok(Outcome::Ended);
         };
         self.registers.start(function.registers());
+        self.calls.clear();
         let window = self.registers.window(Position::START, params.len());
         for (register, param) in window.iter_mut().zip(params) {
             *register = param.to_bits();
@@ -282,8 +283,8 @@ impl<T> Instance<T> {
             pc: 0,
             frame: Position::START,
         };
-        // SAFETY: a function of the module begins there, its frame was just made, and no run that
-        // ended leaves a caller behind.
+        // SAFETY: a function of the module begins there, its frame was just made, and no caller of
+        // an earlier run is left.
         let outcome = unsafe { run(self, start, observer) };
         self.finish(outcome, results)
     }
@@ -340,25 +341,18 @@ impl<T> Instance<T> {
         })
     }
 
-    /// Hands over the results of a run that ended. What it needed beside them is given up, unless
-    /// it paused.
+    /// Hands over the results of a run that ended.
     fn finish(
         &mut self,
         outcome: Result<Outcome, TrapCode>,
         results: &mut [UntypedValue],
     ) -> Result<Outcome, Error> {
-        match outcome {
-            Ok(Outcome::Paused) => return Ok(Outcome::Paused),
-            Ok(Outcome::Ended) => {
-                let window = self.registers.window(Position::START, results.len());
-                for (result, &mut register) in results.iter_mut().zip(window) {
-                    *result = UntypedValue::from_bits(register);
-                }
+        if let Ok(Outcome::Ended) = outcome {
+            let window = self.registers.window(Position::START, results.len());
+            for (result, &mut register) in results.iter_mut().zip(window) {
+                *result = UntypedValue::from_bits(register);
             }
-            Err(_) => {}
         }
-        self.registers.clear();
-        self.calls.clear();
         outcome.map_err(Error::Trap)
     }
 

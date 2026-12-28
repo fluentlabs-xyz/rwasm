@@ -49,11 +49,6 @@ impl Registers {
         self.words.resize(registers.into(), 0);
     }
 
-    /// Forgets what a run left.
-    pub(super) fn clear(&mut self) {
-        self.words.clear();
-    }
-
     /// The first register. Growing moves it.
     pub(super) fn as_mut_ptr(&mut self) -> *mut u32 {
         self.words.as_mut_ptr()
