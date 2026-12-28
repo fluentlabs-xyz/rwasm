@@ -152,8 +152,9 @@ fn the_table_of_the_check_equals_the_operands() {
     for (opcode, instruction) in samples {
         known[usize::from(opcode)] = true;
         let entry = Entry::of(opcode.into());
-        let [code, fields @ ..] = instruction.placed().unwrap().record();
-        assert_eq!(code, opcode);
+        let [first, second] = instruction.placed().unwrap().record();
+        assert_eq!(first as u16, opcode);
+        let fields = [first >> 16, second, second >> 16].map(|field| field as u16);
         assert_ne!(entry.rule, Rule::Unknown);
         let places = entry.fields.iter().zip(fields).zip(entry.reach);
         let values = places.clone().filter_map(|((field, place), reach)| {

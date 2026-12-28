@@ -211,11 +211,14 @@ macro_rules! define_instruction {
         }
 
         impl Instruction {
-            /// The four `u16` that the module's code has for this instruction, a field that it does
-            /// not use as zero.
-            pub(crate) fn record(self) -> [u16; 4] {
+            /// The two words that the module's code has for this instruction: the opcode and three
+            /// `u16`, a field that it does not use as zero.
+            pub(crate) fn record(self) -> [u32; 2] {
                 match self {
-                    $( Self::$var { $($field),* } => fields!($code $($ty $field),*), )*
+                    $( Self::$var { $($field),* } => {
+                        let [opcode, a, b, c] = fields!($code $($ty $field),*).map(u32::from);
+                        [opcode | a << 16, b | c << 16]
+                    } )*
                 }
             }
         }

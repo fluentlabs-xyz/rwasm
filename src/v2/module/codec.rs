@@ -169,11 +169,8 @@ pub(super) fn write<F>(parts: &Parts<F>, head: impl Fn(&F) -> Head, words: &[u32
         writer.bytes(items);
     }
     let code = writer.bytes.len().next_multiple_of(CODE_ALIGNMENT);
-    writer.bytes.resize(code, 0);
-    writer.bytes.reserve(size_of_val(words));
-    for &word in words {
-        writer.u32(word);
-    }
+    writer.bytes.resize(code + size_of_val(words), 0);
+    write_words(&mut writer.bytes[code..], words);
     writer.bytes(&parts.source);
     writer.bytes
 }
@@ -190,18 +187,18 @@ impl Parts {
 
     /// The code of all functions as the module has it.
     pub(crate) fn words(&self) -> Result<Vec<u32>, CheckError> {
-        let mut words = Vec::new();
+        let instructions: usize = self.functions.iter().map(|body| body.code.len()).sum();
+        let mut words = Vec::with_capacity(instructions);
         for (function, body) in (0u32..).zip(&self.functions) {
             for (pc, instruction) in body.code.iter().enumerate() {
                 let placed = instruction.placed().map_err(|reg| {
                     let rule = FunctionRule::RegisterOutOfRange { pc, reg };
                     CheckError::Function { function, rule }
                 })?;
-                let [opcode, a, b, c] = placed.record().map(u32::from);
-                words.extend([opcode | a << 16, b | c << 16]);
+                words.push(placed.record());
             }
         }
-        Ok(words)
+        Ok(words.into_flattened())
     }
 
     /// As [`Self::encode`], with the code of the functions in `words`.
@@ -418,6 +415,15 @@ fn copy_words(bytes: &[u8]) -> Vec<u32> {
         words.set_len(count);
     }
     words
+}
+
+/// Writes `words` over `bytes`, which are as many. The compiler makes one copy of the loop, as long
+/// as nothing else happens in it.
+fn write_words(bytes: &mut [u8], words: &[u32]) {
+    let (places, _) = bytes.as_chunks_mut();
+    for (place, word) in places.iter_mut().zip(words) {
+        *place = word.to_le_bytes();
+    }
 }
 
 struct Writer {
