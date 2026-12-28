@@ -113,3 +113,49 @@ fn the_host_chooses_the_entry() {
     );
     assert_eq!(typed(&one), [8]);
 }
+
+/// `main(len)` copies `len` items of a dropped segment that had three. Beyond the three it ends
+/// before it pays for the copy, within them behind that.
+#[test]
+fn a_dropped_segment_has_no_items() {
+    let program = |segment, drop, init| {
+        wat::parse_str(format!(
+            r#"(module (memory 1) (table 3 funcref) {segment}
+              (func $f (export "main") (param i32)
+                {drop} ({init} (i32.const 0) (i32.const 0) (local.get 0))))"#
+        ))
+        .unwrap()
+    };
+    for (segment, drop, init, trap) in [
+        (
+            r#"(data "abc")"#,
+            "data.drop 0",
+            "memory.init 0",
+            TrapCode::MemoryOutOfBounds,
+        ),
+        (
+            "(elem func $f $f $f)",
+            "elem.drop 0",
+            "table.init 0",
+            TrapCode::TableOutOfBounds,
+        ),
+    ] {
+        let charges = FuelConfig {
+            bulk_operations: true,
+            ..FuelConfig::default()
+        };
+        let end = |drop, len| {
+            let module = compile_with(&program(segment, drop, init), Some(charges));
+            let mut instance = Instance::new(module);
+            let end = run_v2(&mut instance, &[len]);
+            (end, instance.fuel_consumed())
+        };
+        assert_eq!(end("", 3).0, Ok(vec![]), "{init}");
+        assert_eq!(end(drop, 0).0, Ok(vec![]), "{init}");
+        let (within, paid) = end(drop, 3);
+        assert_eq!(within, Err(trap), "{init}");
+        let (beyond, before) = end(drop, 4);
+        assert_eq!(beyond, Err(trap), "{init}");
+        assert!(before < paid, "{init}: {before} and {paid}");
+    }
+}
