@@ -21,7 +21,7 @@ bincode = { version = "2.0.1", default-features = false, features = ["alloc", "d
 num-traits = { version = "0.2", default-features = false }
 bitvec = { version = "1.0.1", default-features = false, features = ["alloc"] }
 libm = "0.2.1"
-smallvec = "1.15.0"
+smallvec = "2.0.0"
 num-derive = "0.5.1"
 
 # tracing
