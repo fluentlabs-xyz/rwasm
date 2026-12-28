@@ -48,7 +48,7 @@ impl<'a> FunctionTranslator<'a> {
     pub(super) fn visit_loop(&mut self, types: BlockTypes<'a>) -> Result<(), Error> {
         self.enter_frame(types.params.len())?;
         let head = self.pin();
-        self.charge = None;
+        self.end_charge();
         self.push_frame(FrameKind::Loop { head }, types);
         Ok(())
     }
@@ -108,7 +108,7 @@ impl<'a> FunctionTranslator<'a> {
         self.enter_frame(types.params.len())?;
         let branch = self.conditional_branch(cond, fused, true)?;
         let else_branch = self.emit(branch)?;
-        self.charge = None;
+        self.end_charge();
         self.push_frame(
             FrameKind::If {
                 else_branch: Some(else_branch),
@@ -144,7 +144,7 @@ impl<'a> FunctionTranslator<'a> {
         }
         self.stack.truncate(entries);
         self.push_temps(params)?;
-        self.charge = None;
+        self.end_charge();
         self.reachable = true;
         Ok(())
     }
@@ -155,7 +155,7 @@ impl<'a> FunctionTranslator<'a> {
             return Ok(());
         }
         // v1 starts a charge behind every inner `end`, a loop's too
-        self.charge = None;
+        self.end_charge();
         match frame.kind {
             FrameKind::Function => {
                 if self.reachable {
@@ -262,7 +262,7 @@ impl<'a> FunctionTranslator<'a> {
         if !self.branch_needs_moves(index) {
             let branch = self.conditional_branch(cond, fused, false)?;
             self.emit_branch_to_label(index, branch)?;
-            self.charge = None;
+            self.end_charge();
             return Ok(());
         }
         let branch = self.conditional_branch(cond, fused, true)?;
@@ -270,7 +270,7 @@ impl<'a> FunctionTranslator<'a> {
         self.branch_to(index)?;
         let target = self.pin();
         self.patch(over, target)?;
-        self.charge = None;
+        self.end_charge();
         Ok(())
     }
 

@@ -110,8 +110,8 @@ pub(super) struct FunctionTranslator<'a> {
     frames: Vec<Frame<'a>>,
     mark: Option<Mark>,
     /// The `Fuel` that pays for the code from the last point on where paths part or meet, once an
-    /// operator there has cost anything.
-    charge: Option<usize>,
+    /// operator there has cost anything, and the cost so far. [`Self::end_charge`] writes it.
+    charge: Option<(usize, u32)>,
     reachable: bool,
 }
 
@@ -431,20 +431,25 @@ impl<'a> FunctionTranslator<'a> {
     }
 
     /// Charges `cost` in a metered module. The first cost after a point where paths part or meet
-    /// puts a `Fuel` before the code it pays for, the later ones add to it.
+    /// puts a `Fuel` before the code it pays for, the later ones add to what it will take.
     fn pay(&mut self, cost: u32) -> Result<(), Error> {
         if cost == 0 || self.declarations.fuel.is_none() {
             return Ok(());
         }
-        let Some(charge) = self.charge else {
-            self.charge = Some(self.emit(Instruction::Fuel { cost })?);
-            return Ok(());
-        };
-        if let Instruction::Fuel { cost: total } = &mut self.code[charge] {
+        if let Some((_, total)) = &mut self.charge {
             // the module check refuses a sum this could cut
             *total = total.saturating_add(cost);
+            return Ok(());
         }
+        self.charge = Some((self.emit(Instruction::Fuel { cost })?, cost));
         Ok(())
+    }
+
+    /// Has the next cost start a charge of its own: paths part or meet here.
+    fn end_charge(&mut self) {
+        if let Some((at, cost)) = self.charge.take() {
+            self.code[at] = Instruction::Fuel { cost };
+        }
     }
 
     fn emit_move(&mut self, ty: ValueType, dst: Reg, src: Reg) -> Result<usize, Error> {
