@@ -1,63 +1,41 @@
 # Contributor Guide
 
-## Prerequisites
+## Setup
 
-- Rust toolchains:
-  - stable
-  - nightly `nightly-2025-09-20`
-- wasm target:
-  - `wasm32-unknown-unknown` for both toolchains
-- build dependencies:
-  - `clang`, `libclang-dev`, `pkg-config`
-- git submodules initialized (`e2e/testsuite`)
-
-## One-time setup
+- `rustup` with the toolchain of `rust-toolchain` and the target `wasm32-unknown-unknown`
+- `clang`, `libclang-dev` and `pkg-config`
+- the submodule `e2e/testsuite`, the test suite of WebAssembly
 
 ```bash
 rustup target add wasm32-unknown-unknown
-rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
 git submodule update --init --recursive
 ```
 
-## Canonical local commands
+## Commands
 
-```bash
-make build
-make clippy
-make test
-```
+| Command | What it does |
+| --- | --- |
+| `make build` | checks the crate and builds the examples |
+| `make clippy` | lints the crate and `e2e` |
+| `make test` | runs the tests of the crate and the WebAssembly test suite |
+| `cargo test --release --manifest-path v1-reference/Cargo.toml` | holds the prices and results to those of rWasm 0.7 |
 
-## What each command does
+`cargo test` alone runs the unit and integration tests of the crate. A test of generated programs takes long in a debug build: use `--release`.
 
-- `make build`
-  - ensures wasm targets and submodules
-  - checks/builds root + examples + snippets
-- `make clippy`
-  - runs clippy for root, e2e, snippets
-- `make test`
-  - runs root tests, e2e tests, snippet tests, and release nitro verifier test
+## Where a behaviour is tested
 
-## CI expectations
+| What | Where |
+| --- | --- |
+| the compiler, the module check and each instruction | `src/v2/**/tests` |
+| the interpreter against native code: results, traps, fuel, memory | `src/v2/executor/tests/compiled.rs`, `tests/` |
+| the WebAssembly test suite on both | `e2e/` |
+| generated modules on both | `fuzz/` |
+| the prices and results of rWasm 0.7 | `v1-reference/` |
 
-Default PR checks should pass:
+## A change of
 
-- test workflow
-- clippy workflow
-- (optional) coverage/bench depending on trigger and permissions
+- **an instruction, the module format or the bytes that the compiler writes** takes a new version, see [module-format.md](./module-format.md#versions);
+- **the fuel or a trap** is one of the Wasmtime fork too, and of the chain;
+- **the language or a limit** changes what a chain accepts.
 
-## Change policy
-
-When modifying any of these surfaces, update docs in same PR:
-
-- opcode set / instruction semantics
-- module encoding/layout
-- fuel/trap behavior
-- CI command shape / toolchain requirements
-
-## PR checklist
-
-- [ ] `make build` passes
-- [ ] `make clippy` passes
-- [ ] `make test` passes
-- [ ] docs links valid in `docs/`
-- [ ] release-impact note if format/behavior compatibility changed
+The documents change in the same pull request. `CHANGELOG.md` says what a user of the crate has to do.

@@ -1,7 +1,6 @@
 .PHONY: ensure-wasm-targets
 ensure-wasm-targets:
 	rustup target add wasm32-unknown-unknown
-	rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
 
 .PHONY: ensure-submodules
 ensure-submodules:
@@ -11,26 +10,20 @@ ensure-submodules:
 build: ensure-wasm-targets ensure-submodules
 	# check rwasm for errors
 	cargo check
-	# build all binaries
-	cargo build --manifest-path=./examples/fib/Cargo.toml
+	# build the examples
+	cargo build --release --target wasm32-unknown-unknown --manifest-path=./examples/fib/Cargo.toml
 	cargo build --manifest-path=./examples/wasm/Cargo.toml
-	# build snippets
-	cd snippets && make
 
 .PHONY: test
 test: build
 	# run tests
 	cargo test --color=always --no-fail-fast --manifest-path Cargo.toml
 	cargo test --color=always --no-fail-fast --manifest-path e2e/Cargo.toml
-	cargo +nightly-2025-09-20 test --color=always --no-fail-fast --manifest-path snippets/Cargo.toml
-	# run nitro test (with release flag)
-	cargo test --release --package rwasm --test fluentbase test_nitro_verifier -- --ignored
 
 .PHONY: clippy
 clippy: ensure-wasm-targets
 	cargo clippy --all-targets --all-features
 	cargo clippy --manifest-path=./e2e/Cargo.toml --all-targets --all-features
-	cargo +nightly-2025-09-20 clippy --manifest-path=./snippets/Cargo.toml --lib --all-features
 
 .PHONY: coverage
 coverage: build

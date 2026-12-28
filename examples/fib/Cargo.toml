@@ -7,10 +7,6 @@ edition = "2021"
 path = "main.rs"
 name = "fib"
 
-[lib]
-crate-type = ["rlib", "cdylib"]
-path = "lib.rs"
-
 [profile.release]
 panic = "abort"
 lto = true

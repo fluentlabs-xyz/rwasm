@@ -9,56 +9,42 @@ are in `.claude/skills/bump-version/SKILL.md`.
 
 ## [Unreleased]
 
+rWasm is a register machine now. The stack machine with its module format is gone: **no module of
+an earlier release decodes, and an earlier release refuses the modules of this one.** Every node and
+every program that proves blocks has to run this release before a compiler of the chain writes a
+module of it. The prices of the operators stay as they were, and the workspace `v1-reference` holds
+them and the results to those of 0.7.
+
 ### Added
-- `proved-interpreter` feature (experimental, off by default): the interpreter for a program whose
-  own execution is proved, where each operation of the machine costs. `made_ready` then takes a
-  stored module, refuses one that would leave its code or its stack, and gives it for one run in
-  which the calls of the 64-bit helpers and the common runs of operations are one operation each;
-  none of these has an encoding. A second loop with its state in registers runs it, and the memory
-  of an instance that ends is kept for the next one, cleared where it was written.
-  `StrategyDefinition::create_lasting_executor` makes the instances that outlive others and so
-  take no kept memory. A result, a trap, the fuel and the emitted bytes are those of a build
-  without the feature. With `memory-pool` only the 64-bit operations remain of it.
+- `rwasm::v2`: `Module::compile`, `Module::decode` and `Instance`. A stored module has the version
+  byte 2 and is run where it lies; its layout is at the head of `src/v2/module/codec.rs`.
+  `Module::compile` takes an `Entry` (one name, or several of which each may have a type) and a
+  `FuelConfig`, and gives a `Compiled`: the module, its bytes and the constructor params of its Wasm.
+- `Instance::execute` gives `Outcome::Paused` where the host's handler returns
+  `TrapCode::InterruptionCalled`, and `Instance::resume` goes on with the results of that call.
+- `proved-interpreter` feature (experimental, off by default): the memory of an instance that ends
+  is kept for the next one, cleared where it was written. For an interpreter that is itself proved.
 
 ### Changed
-- The register machine (`v2`) stores the operations that it runs: `Module::decode` checks them
-  and an `Instance` runs them where they lie, with nothing prepared from them. A register stands in
-  the code by its distance in bytes. The layout is that of `src/v2/module/codec.rs`; no module of the
-  former one decodes. Breaking for its users:
-  - `Module::compile` takes an `Entry` (one name, or several of which each may have a type), whether
-    the module carries its `Source`, and gives a `Compiled`: the module, its bytes and what its Wasm
-    carries as constructor params. `Module::decode_prefix` says where a module ends that has other
-    bytes behind it, `Module::heap_size` what a cache of modules counts one for. `Module::from_parts` and the decoder run one check; `Error::EntryType`,
-    `Error::NoEntry` and `FunctionRule` name what they refuse.
-  - `Instance::execute` takes the place of an entry, and gives `Outcome::Paused` where the host's
-    handler returns `TrapCode::InterruptionCalled`; `Instance::resume` goes on with the results of
-    that call. An `Instance` shares its `Module`, and is a `StoreTr`.
-  - The end of the stack is no longer that of the stack machine: a function takes its own registers,
-    of `MAX_STACK_SLOTS` (8205) for all open frames, and neither an `i64` operator nor a host call
-    takes any. A run that ended in `StackOverflow` there can go on.
-- The Wasmtime backend holds those limits instead of the stack machine's, whose own stay as they
-  were. The frames come from the v2 compiler, so `compile_wasmtime_module` refuses a function above
-  `v2::MAX_STACK_SLOTS` registers with `CompilationError::Registers`. `wasmtime_syscall_handler` no
-  longer takes the result types. `WASMTIME_MAX_WASM_STACK` is 512 KiB, up from 224 KiB: the
-  thread that runs compiled code needs that much. The `wasmtime` feature needs a little-endian target.
-- The version byte of a module numbers the compiler's output (`RwasmVersion`), and the compiler now
-  writes 3. Modules with 1 decode and run as before, and `RwasmModuleInner::version` keeps the number
-  when a module is encoded again. 2 is the format of the register machine. **Every node and every
-  program that proves blocks has to run this release before a compiler of the chain does**: an older
-  one refuses 3 as malformed. All module hashes of newly compiled contracts change. A test fails
-  when the output changes under the same number. Code that builds a `RwasmModuleInner` names the
-  version or takes the rest from `Default`. The serde form of a module has the new field too: what
-  was stored with serde before (a prover's witness, not a node's database) does not decode.
+- `StackOverflow` comes where 1024 calls are open, or where the registers of all open frames exceed
+  `v2::MAX_STACK_SLOTS` (8205). An `i64` operator and a host call take no registers, so a run that
+  ended there before can go on.
+- A module with a start function, or an import that is no function, does not compile. A quadratic or
+  linear schedule whose price can exceed `v2::MAX_CHARGE` (2^31) is refused with its import.
+- The Wasmtime backend takes the language, the limits and the schedules of the register machine's
+  compiler, and refuses what that refuses. `WASMTIME_MAX_WASM_STACK` is 512 KiB, up from 224 KiB: the
+  thread that runs compiled code needs that much. The feature needs a little-endian target.
+- `CompilationConfig` is the configuration of Wasmtime alone, and its `default()` is what
+  `default_strategy_compatible()` was. The handler of a `WasmtimeExecutor` takes a
+  `wasmtime::WasmtimeCaller` in the place of `TypedCaller`. Its codegen identity has a new domain.
 
-### Fixed
-- `return_call_indirect` reserved one value-stack slot too few. The compiler dropped the function
-  index from its emulated stack height before shuffling the callee's arguments down over the
-  caller's frame, while the index is still on the runtime stack during that shuffle, so the
-  shuffle's temporary was not counted and `StackCheck` came out one short. The push then landed
-  outside the reserved window, and the rwasm VM trapped `StackOverflow` as soon as it crossed the
-  value stack's current allocation: a recursion through an indirect tail call failed from a depth
-  of 27 on, while the Wasmtime backend ran it. The `StackCheck` immediate of a function whose peak
-  is that shuffle grows by one; no other emitted byte changes. `return_call` was not affected.
+### Removed
+- `RwasmModule`, `Opcode`, `ModuleParser`, `RwasmStore`, `RwasmInstance`, `ExecutionEngine`, `Strategy…`,
+  the value stack and the tracer. In their place: `v2::Module` and `v2::Instance`, or
+  `wasmtime::compile_wasmtime_module` and `wasmtime::WasmtimeExecutor`. The last revision with them
+  has the tag `v1-reference`.
+- `WasmtimeExecutor::resume`: compiled code cannot pause.
+- The features `fpu`, `full-wasm-mode`, `e2e`, `tracing`, `debug-print` and `pooling-allocator`.
 
 ## [0.7.3] - 2026-11-24
 

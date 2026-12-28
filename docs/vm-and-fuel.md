@@ -1,103 +1,41 @@
-# VM, Fuel, and Tracing
+# Fuel, Traps and Host Calls
 
-This page describes runtime execution behavior in `rwasm`.
+## Fuel
 
-## Core runtime objects
+A module charges fuel only when it was compiled with a `FuelConfig`. An instance without a limit runs on until it ends.
 
-- **`RwasmStore<T>`** (`src/vm/store.rs`)
-  - linear memory
-  - globals/tables
-  - host context `T`
-  - import linker + syscall handler
-  - fuel accounting state
-  - optional resumable context
+- The operators of a stretch of code without a branch target or a taken branch pay together, before the first of them has an effect. A trap therefore leaves the same fuel behind on every machine.
+- A charge above the fuel left takes nothing and ends the run with `OutOfFuel`.
+- The price of each operator is in the crate `rwasm-fuel-policy`, which the Wasmtime fork shares.
 
-- **`RwasmExecutor`** (`src/vm/executor.rs`)
-  - drives opcode dispatch loop (`step`)
-  - manages value stack + call stack transitions
-  - performs trap handling and return-value extraction
+`FuelConfig` adds what a module pays beside its operators:
 
-- **`ImportLinker`** (`src/vm/import_linker.rs`)
-  - resolves import names and system function indices
-  - validates/records expected function signatures
+| Field | Pays for |
+| --- | --- |
+| `bulk_operations` | the bytes, entries or pages of `memory.copy`, `memory.fill`, `memory.init`, `memory.grow`, their table counterparts and the initial memory |
+| `params_and_locals` | the params and locals of every call |
+| `host_schedules` | the schedules that the import linker gives its functions |
 
-## Fuel model
+A schedule (`SyscallFuelParams`) is a constant, or linear or quadratic in one param, which it counts from the last one. It is charged on every way to the function: a call, a tail call, a call through a table and an entry. A param beyond the range of the schedule traps with `IntegerOverflow`.
 
-Fuel is consumed through `StoreTr::try_consume_fuel` and can be bounded by `fuel_limit`.
+### On Wasmtime
 
-Behavior summary:
+Wasmtime charges for operators (`CompilationConfig::consume_fuel`) and for the schedules (`builtins_consume_fuel`), and knows neither of the other two. A module compiled for both with `bulk_operations` and `params_and_locals` off burns the same fuel on both, which `tests/fuel_alignment.rs` and the fuzz target `differential` hold.
 
-- `fuel_limit: None` => unbounded execution
-- `fuel_limit: Some(x)` => execution traps with `OutOfFuel` if consumed fuel exceeds limit
-- `remaining_fuel()` returns `None` for unbounded mode, else remaining units
-- `reset_fuel(new_limit)` resets consumed counter to zero and applies new limit
+A bulk operation is then as cheap for 64 MiB as for a byte, on either machine. Untrusted Wasm belongs on an `Instance`, whose module charges by size.
 
-Fuel is part of runtime policy and can be consumed by:
+## Traps
 
-- explicit fuel opcodes (`ConsumeFuel`, `ConsumeFuelStack`)
-- host/syscall operations through runtime wrappers/policies
+A run ends with a value of `TrapCode`: no fuel left, an access outside a memory or a table, a call through an empty entry or of another type, a division, too many open calls, `unreachable`, a float operator, or what the host's handler returned. The memory and the fuel stay as they were at the trap.
 
-### Engine alignment
+`ExecutionHalted` is what a handler returns to end the program in the middle. `Instance::execute` gives it as a trap, `WasmtimeExecutor::execute` as a success whose results are zero.
 
-The rwasm VM and the Wasmtime strategy (`wasmtime-rwasm`) implement one fuel policy; the
-per-operator schedule lives in the shared `rwasm-fuel-policy` crate. Both engines also agree on
-*when* fuel is charged and checked:
+## Host calls
 
-- Metering is eager and region based. Each straight-line region (function entry, loop header,
-  `if` arm, `else` arm, the code after any `end`, the fall-through after `br_if`) is charged in
-  full before its first instruction runs. rwasm does this with one `ConsumeFuel` per region;
-  Wasmtime emits the same charge in native code. A trap therefore leaves the same counter behind
-  on both engines.
-- A charge that exceeds the remaining fuel is never applied: execution traps with `OutOfFuel` and
-  the remaining fuel stays what it was before the region.
-- `fuel_limit: None` is unbounded on both engines and `remaining_fuel()` returns `None`.
-- `LinearFuelParams::param_index` and `QuadraticFuelParams::local_depth` address the imported
-  function's parameters by position counted from the last parameter, independent of the stack
-  slots those parameters occupy.
+- `ImportLinker` gives each function of the host its name, number, type and schedule.
+- The handler gets a `HostCaller`, which is a `StoreTr`: it reads and writes the memory, takes fuel and reaches the host's data.
+- A handler that returns `InterruptionCalled` pauses the run at the call. The host can read and write the memory meanwhile, and `Instance::resume` goes on. Wasmtime cannot pause.
 
-Only `consume_fuel_for_bulk_ops` and `consume_fuel_for_params_and_locals` remain rwasm-only; use
-`CompilationConfig::default_strategy_compatible` for modules that may run on either engine. The
-strategy-agnostic constructors (`StrategyDefinition::new`, `StrategyDefinition::new_as_wasmtime`,
-`for_each_strategy`) reject a config that enables either flag with
-`CompilationError::StrategyIncompatibleConfig`; only `StrategyDefinition::new_as_rwasm` and
-`RwasmModule::compile` accept it, because the rwasm VM is the one engine that implements the
-injections. `tests/fuel_alignment.rs` pins these invariants differentially.
+## Memory pool
 
-## Traps and errors
-
-Typical trap categories include:
-
-- out-of-fuel
-- memory/table bounds violations
-- invalid indirect calls/signature mismatch
-- explicit `Trap` opcode
-- host syscall failures mapped into trap codes
-
-Runtime clears/normalizes state for non-interruption trap paths before returning error.
-
-## Resumable execution
-
-`RwasmStore` can carry resumable context (`ReusableContext`) for interruption-style flows.
-This enables host-driven pause/resume patterns where supported by caller logic.
-
-## Tracing (`tracing` feature)
-
-When enabled, tracer captures instruction/memory/table events and metadata.
-
-Primary types live in `src/vm/tracer/**`:
-
-- `Tracer`
-- `TracerInstrState`
-- memory access records/events
-
-Use tracing for:
-
-- execution debugging
-- differential analysis
-- instrumentation pipelines
-
-## Operational recommendations
-
-- Pin feature set (`wasmtime`, `fpu`, `tracing`) per environment.
-- Treat host syscall determinism as part of consensus safety.
-- For reproducible tests/CI, ensure wasm targets + submodules are initialized before run.
+With the feature `memory-pool` an instance can lease its memory from a `MemoryPool` and gives it back cleared. What a guest sees does not change. [The research report](./research/flu-1501-mmap-cow-memory-pool.md) has the design and the measurements.

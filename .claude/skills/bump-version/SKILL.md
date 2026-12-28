@@ -13,10 +13,10 @@ open the PR, and tag the merge commit so `publish.yml` publishes to crates.io.
 The version is `0.MINOR.PATCH`. It describes **rwasm bytecode compatibility**, not the Rust API.
 
 - **Major stays `0`.** It is not bumped to `1` for now, whatever changes.
-- **Minor** goes up only when **an older VM may refuse a new module**: a new opcode, a removed or
-  re-numbered opcode, a changed opcode encoding or immediate, a change to the module wire format, a
-  new `RwasmVersion` (every change of the bytes that the compiler emits for the same wasm takes one:
-  `another_output_takes_another_version` in `tests/codegen_determinism.rs` holds them), or a proposal enabled in `CompilationConfig::wasm_features` that lowers to new instructions.
+- **Minor** goes up only when **an older VM may refuse a new module**: a new, removed or re-numbered
+  instruction, a changed field of one, a change to the binary form, another version byte (every change
+  of the bytes that the compiler emits for the same wasm takes one:
+  `the_version_names_the_output_of_the_compiler` in `src/v2/module/tests/encoding.rs` holds them), or a proposal enabled in `v2::wasm_features` that lowers to new instructions.
   After a minor bump a module compiled by the new compiler may not decode or run on an older VM.
   Examples: 0.5.0 (`I32And64`/`I32Or64`/`I32Xor64`, `I32Sub64`, `I64Const32S/U`), 0.7.0
   (`I64Add128`, `I64Sub128`, `I64MulWideS`, `I64MulWideU`).
@@ -26,7 +26,7 @@ The version is `0.MINOR.PATCH`. It describes **rwasm bytecode compatibility**, n
 - A Rust API change on its own does not drive the version. Record it under **Changed** in the
   changelog and name what downstreams (fluentbase, the wasmtime fork) must adapt.
 
-How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/module/mod.rs src/compiler/config.rs`. Any new `Opcode` or `RwasmVersion` variant, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
+How to tell which one you have: `git diff vPREV..origin/devel -- src/v2/instruction src/v2/instruction.rs src/v2/module/codec.rs src/v2/compiler.rs docs/module-format.md`. Any new `Instruction` or version byte, any changed code number, or a new `WasmFeatures` flag in the enabled union means **minor**; otherwise **patch**.
 
 ## Procedure
 
@@ -38,10 +38,10 @@ How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcod
    ```bash
    PREV=$(git describe --tags --abbrev=0 origin/devel)
    git log --format='%s' $PREV..origin/devel
-   git diff --stat $PREV..origin/devel -- src/types/opcode.rs docs/opcodes.md docs/module-format.md src/module/mod.rs src/compiler/config.rs
+   git diff --stat $PREV..origin/devel -- src/v2/instruction src/v2/instruction.rs src/v2/module/codec.rs src/v2/compiler.rs docs/module-format.md
    ```
 3. Set `version = "X.Y.Z"` in `Cargo.toml` (the only place the version lives; `e2e/`, `fuzz/`
-   and `snippets/` use path dependencies) and refresh the lockfile, which the publish job needs
+   and `v1-reference/` use path dependencies) and refresh the lockfile, which the publish job needs
    consistent because it runs `cargo publish --locked`:
    ```bash
    cargo check
@@ -52,8 +52,7 @@ How to tell which one you have: `git diff vPREV..origin/devel -- src/types/opcod
    opcodes are new (minor), whether emitted bytes change for the same wasm (identity), and what
    downstream code must adapt. Skip dependabot noise unless it changes behaviour.
 5. If a proposal's status changed, update the table in `README.md` (`## WebAssembly proposal
-   support`); if opcodes were added, make sure `docs/opcodes.md` already lists them (that belongs
-   to the feature PR, not the bump).
+   support`).
 6. Commit, signed, as `chore: bump version to vX.Y.Z`; keep the changelog and README changes in
    their own `docs:` commits. Open a PR to `devel` with the same title, wait for CI (`make test`
    and the release-profile suite run there), and merge.

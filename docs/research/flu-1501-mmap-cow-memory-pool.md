@@ -1,5 +1,7 @@
 # mmap-backed memory pools for rwasm instance reuse (FLU-1501)
 
+> A record of 2026-10-01. The stack machine that it measured is gone since: `RwasmStore`, `RwasmInstance`, `ExecutionEngine`, `src/strategy`, `tests/memory_pool.rs` and the benchmarks are those of rWasm 0.7.3. The pool itself, its reset and the tracked writes are as described, and `v2::InstanceConfig::memory_pool` takes one.
+
 Research report and implementation, 2026-09-30, revised 2026-10-01 after the hardening pass
 (section 13). The implementation is the `memory-pool` cargo feature: `src/vm/memory_pool.rs`, the
 pooled backing and the tracked-write API in `src/vm/memory.rs`, the lease plumbing in

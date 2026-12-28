@@ -44,23 +44,18 @@ jobs:
       - name: Run tests
         run: |
           rustup target add wasm32-unknown-unknown
-          rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
           make test
 
-      # The interpreter's bounds checks, the compiler's limits and the emitted bytecode all have
-      # `#[cfg(debug_assertions)]`-dependent behaviour; the release profile is the one that ships,
-      # so it is tested too (this suite is also what pins the release-mode traps that the debug
-      # build would otherwise catch with an assertion).
+      # The release profile is the one that ships: what an assertion of the debug build stops, it
+      # runs on with.
       - name: Run tests (release)
         run: cargo test --release --no-fail-fast --manifest-path Cargo.toml
 
-      # `memory-pool` is off by default, so the suites above never lease a slot. Run the whole
-      # suite once more with the feature on (every VM write then goes through the dirty-tracking
-      # build), which includes the fresh-versus-recycled equivalence tests.
+      # Off by default, so the suites above never lease a slot. With the feature every write to a
+      # memory is recorded for the reset of its slot.
       - name: Run tests (memory pool)
         run: cargo test --release --no-fail-fast --features memory-pool --manifest-path Cargo.toml
 
-      # `proved-interpreter` without `memory-pool`, which leaves its loop, its fused operations and its kept
-      # memories out.
+      # Without `memory-pool`, which takes the place of the memories that this one keeps.
       - name: Run tests (proved interpreter)
         run: cargo test --release --no-fail-fast --features proved-interpreter --manifest-path Cargo.toml

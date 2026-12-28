@@ -1,70 +1,32 @@
 # Security Considerations
 
-This document summarizes the current security posture and threat boundaries of `rwasm`.
+What `rwasm` holds against hostile input, and what it leaves to its host. This is a description and no proof: read it beside the code, the tests and the [audits](../audits).
 
-## Validation-first execution
+## Untrusted Wasm
 
-`rwasm` execution starts from validated module input and structured translation paths.
-Validation prevents malformed module structures from being accepted into runtime execution.
+Compile it. `Module::compile` and `compile_wasmtime_module` answer every input with a module or an error. A compiled module runs within its registers, its memory and its tables, and whatever it does wrong is a trap.
 
-In practice, this means malformed or invalid wasm should fail validation/translation rather than reach arbitrary execution paths.
+Give untrusted Wasm a limit of fuel and compile it with `FuelConfig::bulk_operations`: without that a guest buys a copy of 64 MiB for the price of one byte. Wasmtime cannot charge by size, see [vm-and-fuel.md](./vm-and-fuel.md#on-wasmtime).
 
-## Runtime safety properties
+## Stored modules
 
-The runtime model is designed to fail safely through explicit traps and bounds checks.
+`Module::decode` checks a module before it can run: every register, target, call and index lies inside what it belongs to. Bytes that pass cannot make the interpreter read or write outside its own memory.
 
-Examples:
+The check does not say who wrote the module. In code that no compiler of rWasm wrote:
 
-- invalid control-flow transitions trap
-- stack misuse conditions are checked and trapped (no silent stack underflow/overflow corruption)
-- memory/table operations are bounds-checked and trap on invalid access
-- fuel-limited execution can terminate deterministically with out-of-fuel
+- charges of fuel can be missing;
+- an instruction can read a register before anything was written to it. What it finds there may differ from one machine to another.
 
-So malicious inputs are expected to produce controlled failures (validation errors/traps), not undefined behavior execution.
+So a host that takes modules from others compiles the Wasm itself, or compares the bytes with those of its own compiler. A module has one encoding, so its hash names it.
 
-## Panic-free entry points
+Native code is another matter. `deserialize_wasmtime_module` is `unsafe`: bytes that somebody could change are arbitrary code in the host's process.
 
-A node embedding `rwasm` should not need a `catch_unwind` net around the guest-facing API. The
-following entry points report every failure on guest-controlled input as a `Result`:
+## Panics
 
-- compilation: `RwasmModule::compile`, `ModuleParser::parse`, `StrategyDefinition::new`,
-  `new_as_rwasm`, `new_as_wasmtime`, `compile_wasmtime_module`, `compile_wasmtime_module_on`,
-  `compile_wasmtime_module_cached`
-- decoding of serialized rWasm: `RwasmModule::new_checked`, `RwasmModule::new_checked_exact`
-- instantiation: `StrategyDefinition::create_executor`, `ImportLinker::instantiate`,
-  `WasmtimeExecutor::new`, `WasmtimeExecutor::try_new`
-- execution: `ExecutionEngine::execute`, `ExecutionEngine::resume` (an error, not a panic, when
-  there is no interrupted execution to resume), `StrategyExecutor::execute`,
-  `StrategyExecutor::resume`, and the `StoreTr` memory and fuel accessors
+Nothing in a module and nothing that a guest does panics. What panics is a mistake of the host, and each function says so in its documentation: `ImportLinker::insert_function` for a name or a number that is taken, `Instance::with_host` for a module that traps when it is instantiated, and any `Instance` for which the machine has no memory.
 
-The remaining panics are deliberate fail-fast checks on host-supplied configuration, documented on
-each function: `RwasmModule::new` and `RwasmModule::serialize` (a trusted rWasm artifact that does
-not decode or encode), `ImportLinker::insert_*` (duplicate import names or syscall indices in the
-host's own linker), `GlobalMemory::new` and `ValueStack::new` (inconsistent host-chosen limits).
-None of them is reachable from a module or from guest execution.
+## The host
 
-## Host boundary
+A run is as deterministic as the functions of the host. They check their own params, bound their own work and take fuel for it.
 
-Security of total execution depends on both VM semantics and host integrations:
-
-- deterministic VM behavior alone is insufficient if host syscalls/imports are nondeterministic or unsafe
-- host handlers must enforce their own input validation, resource limits, and side-effect controls
-
-## Denial-of-service considerations
-
-Potential DoS vectors remain relevant at integration layer:
-
-- large inputs/modules
-- expensive host calls
-- unbounded execution without fuel limits
-
-Mitigations:
-
-- enforce module/section size limits
-- use fuel limits for untrusted workloads
-- add runtime and host-side timeouts/quotas
-
-## Scope note
-
-This document is not a formal security proof or audit statement.
-It describes intended behavior based on current validation/runtime design and should be read alongside code, tests, and external audits.
+A host bounds the size of the Wasm that it compiles. The compiler bounds its own output, the types and the registers.

@@ -43,7 +43,6 @@ jobs:
       - name: Install wasm32 target
         run: |
           rustup target add wasm32-unknown-unknown
-          rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
 
       - name: Run cargo check
         run: cargo check

@@ -62,7 +62,7 @@ fn accept(_: &mut dyn StoreTr<Host>, _: &[Value], _: &mut [Value]) -> Result<(),
     Ok(())
 }
 
-/// Control flow, calls, memory, globals, tables, `select`, the `i64` snippets and every syscall
+/// Control flow, calls, memory, globals, tables, `select`, `i64` arithmetic and every syscall
 /// charging mode, on a path that runs to completion.
 #[test]
 fn fuel_matches_on_completing_path() {

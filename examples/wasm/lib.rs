@@ -1,4 +1,7 @@
-use rwasm::{CompilationConfig, RwasmModule};
+use rwasm::{
+    v2::{Module, Source},
+    ImportLinker, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
+};
 
 #[no_mangle]
 pub fn main() {
@@ -12,6 +15,15 @@ pub fn main() {
 )"#,
     )
     .unwrap();
-    let (result, _) = RwasmModule::compile(CompilationConfig::default(), &wasm_binary).unwrap();
-    core::hint::black_box(result);
+    let compiled = Module::compile(
+        &wasm_binary,
+        "as-select-first",
+        N_DEFAULT_MAX_MEMORY_PAGES,
+        N_DEFAULT_MAX_CODE_LEN,
+        &ImportLinker::default(),
+        None,
+        Source::LeftOut,
+    )
+    .unwrap();
+    core::hint::black_box(compiled);
 }

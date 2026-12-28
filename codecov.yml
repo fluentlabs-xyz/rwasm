@@ -1,5 +1,5 @@
 ignore:
-  - "benchmarks"
   - "e2e"
-  - "snippets"
-  - "wasm"
+  - "examples"
+  - "fuzz"
+  - "v1-reference"

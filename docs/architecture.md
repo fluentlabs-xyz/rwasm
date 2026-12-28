@@ -1,63 +1,36 @@
 # Architecture
 
-`rwasm` is a deterministic reduced execution model for WebAssembly workloads.
-
-At a high level:
+`rwasm` compiles integer WebAssembly into the code of a register machine and runs that code. The same Wasm can also run as native code through Wasmtime, held to the same limits and the same fuel.
 
 ```text
 Wasm binary
-  -> parser + validator
-  -> rWASM compiler/translator
-  -> compact rWASM module
-  -> execution strategy (native rWASM VM or Wasmtime compatibility)
+  -> v2::Module::compile        parse, validate, translate, meter
+  -> v2::Module                 register code that has passed the module check
+  -> v2::Instance               the interpreter
+
+Wasm binary
+  -> wasmtime::compile_wasmtime_module    the same compiler first, then Cranelift
+  -> wasmtime::WasmtimeExecutor           native code
 ```
 
-## Major subsystems
+## Subsystems
 
-- **Compiler** (`src/compiler/**`)
-    - parses/validates wasm
-    - rewrites to rWASM-oriented instruction stream
-    - builds module metadata (func/table/data/global sections)
-
-- **Module model** (`src/module/**`)
-    - serialized representation consumed by the runtime
-    - contains compiled funcs, signatures, globals, data/element segments, etc.
-
-- **Instruction set** (`src/types/opcode.rs`)
-    - defines opcode enum and instruction categories
-    - includes optional FPU opcodes behind `fpu` feature
-
-- **Runtime VM** (`src/vm/**`)
-    - stack machine execution engine
-    - memory/table/global handling
-    - trap model + host import linkage
-    - optional tracing support
-
-- **Execution strategy abstraction** (`src/strategy/**`)
-    - `Rwasm` strategy (native engine)
-    - optional `Wasmtime` strategy for compatibility/comparison
+- **Compiler** (`src/v2/compiler/**`): validates the Wasm against a fixed set of features, translates each function into register instructions, puts in the charges for fuel and evaluates the constant expressions of globals and segments.
+- **Module** (`src/v2/module/**`): the binary form (`codec.rs`) and the check of a module (`check.rs`), on which the unchecked accesses of the interpreter rest.
+- **Instructions** (`src/v2/instruction.rs`, `src/v2/instruction/**`): the list of the instructions with their opcodes and their meaning.
+- **Interpreter** (`src/v2/executor/**`): registers, calls, tables, host calls and the pause at one of them.
+- **Memory** (`src/vm/memory.rs`, `src/vm/memory_pool.rs`): the linear memory and the pool of slots for it.
+- **Host interface**: `ImportLinker` (`src/vm/import_linker.rs`) lists the functions of the host, `StoreTr` (`src/store.rs`) is what the host sees of an instance: its memory, its fuel and its own data.
+- **Wasmtime backend** (`src/wasmtime/**`): the engine's configuration, the compilation with the frames of the register machine, and the executor.
+- **Test generators** (`src/v2/testgen/**`, feature `v2-testgen`): programs and modules for the tests of other implementations of the machine.
 
 ## Design goals
 
-- deterministic execution semantics
-- compact executable representation
-- predictable fuel accounting hooks
-- host embedding via explicit syscall/import boundaries
-- ZK-friendly layout and execution choices for proving-aware pipelines
+- A run gives the same result, trap, fuel and memory on every machine.
+- A stored module is run where it lies, with nothing prepared from it.
+- An instruction is small and has fixed fields, so that a proof system can model it.
+- The host is reached through declared functions alone.
 
-## Feature gates (important)
+## Cargo features
 
-Current cargo features (`Cargo.toml`):
-
-- `default = ["std", "wasmtime"]`
-- `std`: std support for crate/runtime dependencies
-- `wasmtime`: enables wasmtime-backed strategy/execution
-- `fpu`: enables floating-point opcode/runtime surface in rWASM VM
-- `serde`: serde support for selected types
-- `tracing`: tracing-related model support (depends on `serde`)
-- `debug-print`: debug print surface
-- `cache-compiled-artifacts`: enables artifact cache helpers (depends on `wasmtime`)
-- `pooling-allocator`: optional allocator mode hooks
-- `e2e`: e2e feature flag surface
-
-Treat feature combinations as part of the runtime surface: always test the exact feature set you ship.
+The table is in the [README](../README.md#cargo-features). Test the set of features that you ship.

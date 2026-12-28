@@ -18,9 +18,7 @@ Normal work should be based on the latest `origin/devel` unless a manager or iss
 
 Expected local setup:
 
-- Rust stable toolchain
-- Rust nightly toolchain `nightly-2025-09-20`
-- `wasm32-unknown-unknown` target installed for both stable and `nightly-2025-09-20`
+- the Rust toolchain of `rust-toolchain`, with the target `wasm32-unknown-unknown`
 - `clang`, `libclang-dev`, and `pkg-config`
 - Initialized git submodules
 
@@ -28,7 +26,6 @@ Useful setup commands:
 
 ```bash
 rustup target add wasm32-unknown-unknown
-rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
 git submodule update --init --recursive
 ```
 
@@ -46,10 +43,10 @@ For small documentation-only changes, `git diff --check` is a reasonable local v
 
 ## Repository Layout
 
-- `src/` contains the compiler, module model, opcode types, VM, strategy layer, and Wasmtime integration.
-- `e2e/` contains end-to-end harnesses and testsuite integration.
-- `snippets/` contains snippet fixtures and tests that use the pinned nightly toolchain.
-- `v1-reference/` holds the register machine (`src/v2`) against the pinned stack machine; a workspace of its own, run with `cargo test --manifest-path v1-reference/Cargo.toml`.
+- `src/` contains the compiler, the module, the interpreter, the memory and the Wasmtime backend.
+- `tests/` holds the interpreter and Wasmtime side by side.
+- `e2e/` runs the WebAssembly test suite on both.
+- `fuzz/` contains the fuzz targets.
+- `v1-reference/` holds the machine to the prices and results of rWasm 0.7, the tag `v1-reference`; a workspace of its own, run with `cargo test --manifest-path v1-reference/Cargo.toml`.
 - `examples/` contains sample modules and programs.
-- `benches/` contains Criterion benchmarks.
-- `.github/workflows/` contains CI, clippy, coverage, benchmark, and publish workflows.
+- `.github/workflows/` contains CI, clippy, coverage, fuzz, and publish workflows.

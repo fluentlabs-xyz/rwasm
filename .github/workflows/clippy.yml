@@ -35,9 +35,6 @@ jobs:
           - name: e2e
             toolchain: stable
             command: cargo clippy --manifest-path=./e2e/Cargo.toml --all-targets --all-features -- -D warnings
-          - name: snippets
-            toolchain: nightly-2025-09-20
-            command: cargo +nightly-2025-09-20 clippy --manifest-path=./snippets/Cargo.toml --lib --all-features -- -D warnings
 
     steps:
       - uses: actions/checkout@v7
@@ -61,10 +58,6 @@ jobs:
 
       - name: Ensure wasm32 target for repository toolchain
         run: rustup target add wasm32-unknown-unknown
-
-      - name: Ensure wasm32 target for nightly snippets
-        if: ${{ matrix.name == 'snippets' }}
-        run: rustup +nightly-2025-09-20 target add wasm32-unknown-unknown
 
       - name: Run clippy
         run: ${{ matrix.command }}
