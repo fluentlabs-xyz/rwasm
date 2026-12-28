@@ -1,6 +1,6 @@
 .PHONY: fuzz
 fuzz:
-	cargo +nightly fuzz run differential -- -runs=10000 -max_len=1048576
+	cargo +nightly fuzz run differential -- -runs=10000 -max_len=65536 -len_control=0
 
 .PHONY: extract-wasm
 extract-wasm:

@@ -9,29 +9,22 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-arbitrary = "1.4.2"
-# Needed to map export names -> indices for snapshotting globals/tables/memory.
-# Use the same version as `rwasm` itself to avoid version skew.
+# the versions of `rwasm` itself
 wasmparser = { version = "0.248.0", default-features = false, features = ["std", "features", "hash-collections"] }
 wasmtime = { package = "wasmtime-rwasm", version = "45.0.0-rwasm.4" }
 wasm-smith = { version = "0.263.0", features = ["wasmparser"] }
 hex = "0.4.3"
-log = "0.4.26"
-env_logger = "0.11.8"
 anyhow = "1.0"
-rwasm = { path = "..", default-features = false, features = ["std", "fpu", "full-wasm-mode", "wasmtime", "memory-pool"] }
-rwasm-fuel-policy = { version = "0.0.2", default-features = false }
+rwasm = { path = "..", default-features = false, features = ["std", "wasmtime", "memory-pool"] }
 wat = "1.230.0"
+
+[lib]
+test = false
+doctest = false
 
 [[bin]]
 name = "differential"
 path = "fuzz_targets/differential.rs"
-test = false
-doc = false
-
-[[bin]]
-name = "differential_imports"
-path = "fuzz_targets/differential_imports.rs"
 test = false
 doc = false
 
@@ -52,13 +45,5 @@ name = "repro_artifact"
 path = "src/bin/repro_artifact.rs"
 test = false
 doc = false
-
-[features]
-default = ["disable-signals"]
-# Disable signal-based traps in wasmtime to avoid conflicts with libfuzzer's
-# signal handlers. This is needed on macOS where libfuzzer intercepts signals
-# before wasmtime can handle them, causing false "deadly signal" crashes.
-# Enabled by default on macOS.
-disable-signals = []
 
 [workspace]

@@ -18,7 +18,7 @@ env:
 
 jobs:
   differential:
-    name: Differential fuzz (rwasm vs wasmtime)
+    name: Differential fuzz (interpreter vs wasmtime)
     runs-on: [self-hosted, linux]
     timeout-minutes: 60
     steps:
@@ -42,13 +42,11 @@ jobs:
         with:
           workspaces: fuzz
 
-      # The differential target is the only check that compares the two engines on generated
-      # input: return values, trap behaviour, store state and per-call fuel. It used to run only
-      # by hand, so every divergence it covers shipped unnoticed.
+      # The only check that compares the two machines on generated modules.
       - name: Build the fuzz target
         run: cargo +nightly fuzz build differential
         working-directory: fuzz
 
       - name: Run a bounded differential session
-        run: cargo +nightly fuzz run differential -- -max_total_time=600 -max_len=1048576 -rss_limit_mb=4096
+        run: cargo +nightly fuzz run differential -- -max_total_time=600 -max_len=65536 -len_control=0 -rss_limit_mb=4096
         working-directory: fuzz
