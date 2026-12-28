@@ -1,5 +1,5 @@
-//! How much work the compilers are in a program of a 32-bit machine, in Wasm operations, and how large
-//! the modules are that they write: `compilers <contract.wasm>…`.
+//! How much work the compilers are in a program of a 32-bit machine, in Wasm operations, and how
+//! large the modules are that they write: `compilers <contract.wasm>…`.
 
 use v1_reference::target32::Guest;
 
