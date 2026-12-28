@@ -52,7 +52,7 @@ pub const WASMTIME_MAX_WASM_STACK: usize =
 /// each compiled module carries the engine it was built with, and the module cache keys on the
 /// config identity. The syscall fuel schedule is deliberately *not* handed to the engine: Cranelift
 /// can only charge it at direct `call`/`return_call` sites, which leaves `call_indirect`,
-/// `return_call_indirect`, an exported import and a `start` import unmetered. It travels with the
+/// `return_call_indirect` and an exported import unmetered. It travels with the
 /// [`crate::wasmtime::WasmtimeModule`] instead and is charged by the host trampolines, which every
 /// path into an import goes through.
 pub fn wasmtime_engine(compilation_config: &CompilationConfig) -> Engine {
@@ -74,12 +74,9 @@ pub fn wasmtime_engine(compilation_config: &CompilationConfig) -> Engine {
     cfg.cranelift_opt_level(OptLevel::Speed);
     cfg.parallel_compilation(true);
 
-    // Mirror `CompilationConfig::wasm_features()`: the Wasmtime engine is enabled by default for
-    // proposals the rwasm translator does not implement (SIMD, multi-memory, threads, ...), which
-    // used to let a module the rwasm compiler rejects run on this backend. `StrategyDefinition`
-    // also compiles with the rwasm compiler first; pinning the features here keeps the low-level
-    // `compile_wasmtime_module` entry point — and therefore every caller of it — on the same
-    // language.
+    // Mirror `v2::wasm_features()`: the engine is enabled by default for proposals that rWasm does
+    // not have (SIMD, multi-memory, threads, ...). `compile_wasmtime_module` refuses them before the
+    // engine sees them, and a module that Wasmtime compiles without it is held to the same language.
     cfg.wasm_multi_value(true);
     cfg.wasm_bulk_memory(true);
     cfg.wasm_reference_types(true);
@@ -95,7 +92,6 @@ pub fn wasmtime_engine(compilation_config: &CompilationConfig) -> Engine {
     cfg.wasm_wide_arithmetic(true);
     cfg.wasm_custom_page_sizes(false);
 
-    // Fuel accounting is handled externally via RuntimeContext.
     cfg.consume_fuel(compilation_config.consume_fuel);
 
     // use caching for artifacts

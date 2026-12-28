@@ -134,8 +134,8 @@ pub(super) fn classify<'a, 'd>(
 ) -> Result<Op<'a, 'd>, Error> {
     use Operator as O;
     use ValueType::{I32, I64};
-    // An access that no size the memory can have holds is v1's unconditional trap: the code after
-    // it is dead, which shows in what it charges.
+    // An access that no size the memory can have holds is an unconditional trap: the code after it
+    // is dead, which shows in what it charges.
     let never = |bytes: usize, memarg: &MemArg| {
         memarg.offset.saturating_add(bytes as u64) > declarations.memory_bytes
     };
@@ -332,7 +332,7 @@ pub(super) fn classify<'a, 'd>(
         O::I64MulWideU => Op::Wide(WideOp::MulU),
         O::I64Add128 => Op::Wide(WideOp::Add),
         O::I64Sub128 => Op::Wide(WideOp::Sub),
-        // what v1 emits through `impl_fpu_opcode`: a trap in a build without its `fpu` feature
+        // rWasm computes with no float
         O::F32Load { .. }
         | O::F32Store { .. }
         | O::F64Load { .. }

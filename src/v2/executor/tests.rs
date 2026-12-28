@@ -51,7 +51,7 @@ fn untyped(words: &[i32]) -> Vec<UntypedValue> {
 }
 
 fn typed(words: &[UntypedValue]) -> Vec<i32> {
-    words.iter().map(|word| word.as_i32()).collect()
+    words.iter().map(|word| i32::from(*word)).collect()
 }
 
 /// Runs the first entry, which must end.

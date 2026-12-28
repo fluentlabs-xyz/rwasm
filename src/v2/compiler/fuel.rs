@@ -1,11 +1,11 @@
-//! What a metered module charges, in v1's amounts.
+//! What a metered module charges.
 
 use crate::v2::{module::words, HostSchedule, Signature, WasmType};
 use rwasm_fuel_policy::{FuelCosts, SyscallFuelParams};
 use wasmparser::Operator;
 
 /// The fuel of `operator`. It goes by the Wasm operator: one that emits nothing or a trap costs
-/// what it does in v1.
+/// what it would.
 #[inline(always)]
 pub(super) fn operator_cost(operator: &Operator) -> u32 {
     use Operator as O;

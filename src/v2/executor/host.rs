@@ -1,12 +1,11 @@
 use crate::{
     v2::{fuel::FuelMeter, Signature, WasmType},
-    CallerTr, ExternRef, FuncRef, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
+    ExternRef, FuncRef, GlobalMemory, StoreTr, SysFuncIdx, TrapCode, Value,
 };
 use alloc::vec::Vec;
 use smallvec::SmallVec;
 
-/// Serves the host calls of an [`Instance`](crate::v2::Instance): the shape of v1's
-/// [`SyscallHandler`](crate::SyscallHandler), over a [`HostCaller`].
+/// Serves the host calls of an [`Instance`](crate::v2::Instance).
 ///
 /// It gets the host's function id, the params, and one zero of its type per result, which it
 /// overwrites. An error ends the run with that code, but for [`TrapCode::InterruptionCalled`]: that
@@ -56,8 +55,6 @@ impl<T> StoreTr<T> for HostCaller<'_, T> {
         *self.fuel = FuelMeter::new(Some(new_fuel_limit));
     }
 }
-
-impl<T> CallerTr<T> for HostCaller<'_, T> {}
 
 /// The host of an instance: its data and the handler of its functions.
 pub(super) struct Host<T> {

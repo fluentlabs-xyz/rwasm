@@ -1,6 +1,6 @@
-use super::{error::TestError, TestContext, TestDescriptor};
+use super::{error::TestError, profile::LeftOut, TestContext, TestDescriptor};
 use anyhow::Result;
-use rwasm::{ExternRef, FuncRef, Value, F32, F64};
+use rwasm::{ExternRef, FuncRef, TrapCode, Value, F32, F64};
 use wast::{
     core::{AbstractHeapType, HeapType, NanPattern, WastRetCore},
     lexer::Lexer,
@@ -9,8 +9,9 @@ use wast::{
     QuoteWat, Wast, WastDirective, WastExecute, WastInvoke, WastRet, Wat,
 };
 
-/// Runs the Wasm test spec identified by the given name.
-pub fn run_wasm_spec_test(name: &str) {
+/// Runs the Wasm test spec identified by the given name, which leaves out no more and no less than
+/// `left_out`.
+pub fn run_wasm_spec_test(name: &str, left_out: LeftOut) {
     let test = TestDescriptor::new(name);
     let mut context = TestContext::new(&test);
 
@@ -42,6 +43,7 @@ pub fn run_wasm_spec_test(name: &str) {
     });
 
     println!("profiles: {:#?}", context.profile());
+    assert_eq!(*context.profile().left_out(), left_out, "{name}");
 }
 
 fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> {
@@ -101,7 +103,11 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
             WastDirective::Invoke(wast_invoke) => {
                 let span = wast_invoke.span;
                 test_context.profile().bump_invoke();
-                execute_wast_invoke(test_context, span, wast_invoke).unwrap_or_else(|error| {
+                let invoked = execute_wast_invoke(test_context, span, wast_invoke);
+                if is_left_out(test_context, &invoked) {
+                    continue 'outer;
+                }
+                invoked.unwrap_or_else(|error| {
                     panic!(
                         "{}: failed to invoke `.wast` directive: {}",
                         test_context.spanned(span),
@@ -115,7 +121,11 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
                 message,
             } => {
                 test_context.profile().bump_assert_trap();
-                match execute_wast_execute(test_context, span, exec) {
+                let executed = execute_wast_execute(test_context, span, exec);
+                if is_left_out(test_context, &executed) {
+                    continue 'outer;
+                }
+                match executed {
                     Ok(results) => panic!(
                         "{}: expected to trap with message '{}' but succeeded with: {:?}",
                         test_context.spanned(span),
@@ -131,14 +141,17 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
                 results: expected,
             } => {
                 test_context.profile().bump_assert_return();
-                let results =
-                    execute_wast_execute(test_context, span, exec).unwrap_or_else(|error| {
-                        panic!(
-                            "{}: encountered unexpected failure to execute `AssertReturn`: {}",
-                            test_context.spanned(span),
-                            error
-                        )
-                    });
+                let executed = execute_wast_execute(test_context, span, exec);
+                if is_left_out(test_context, &executed) {
+                    continue 'outer;
+                }
+                let results = executed.unwrap_or_else(|error| {
+                    panic!(
+                        "{}: encountered unexpected failure to execute `AssertReturn`: {}",
+                        test_context.spanned(span),
+                        error
+                    )
+                });
                 assert_results(test_context, span, &results, &expected);
             }
             WastDirective::AssertExhaustion {
@@ -147,7 +160,11 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
                 message,
             } => {
                 test_context.profile().bump_assert_exhaustion();
-                match execute_wast_invoke(test_context, span, call) {
+                let invoked = execute_wast_invoke(test_context, span, call);
+                if is_left_out(test_context, &invoked) {
+                    continue 'outer;
+                }
+                match invoked {
                     Ok(results) => {
                         panic!(
                             "{}: expected to fail due to resource exhaustion '{}' but succeeded with: {:?}",
@@ -191,6 +208,14 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
     Ok(())
 }
 
+/// Whether the directive says nothing about rWasm: it is about a module that rWasm refuses, or it
+/// computes with floats. The latter are counted; the module is where it is refused.
+fn is_left_out(context: &mut TestContext, ended: &Result<Vec<Value>, TestError>) -> bool {
+    let is_float = matches!(ended, Err(TestError::Trap(TrapCode::IllegalOpcode)));
+    context.profile().left_out().floats += usize::from(is_float);
+    is_float || matches!(ended, Err(TestError::Refused))
+}
+
 /// Asserts that the `error` is a trap with the expected `message`.
 ///
 /// # Panics
@@ -199,7 +224,7 @@ fn execute_directives(wast: Wast, test_context: &mut TestContext) -> Result<()> 
 /// - If the trap message of the `error` is not as expected.
 fn assert_trap(test_context: &TestContext, span: Span, error: TestError, message: &str) {
     match error {
-        TestError::Rwasm(error) => {
+        TestError::Trap(error) => {
             assert!(
                 error.to_string().contains(message),
                 "{}: the directive trapped as expected but with an unexpected message\n\
@@ -241,9 +266,6 @@ fn assert_results(context: &TestContext, span: Span, results: &[Value], expected
             }
             (Value::I64(result), WastRetCore::I64(expected)) => {
                 assert_eq!(result, expected, "in {}", context.spanned(span))
-            }
-            (Value::I64(result), WastRetCore::I32(expected)) => {
-                assert_eq!(*result, *expected as i64, "in {}", context.spanned(span))
             }
             (Value::F32(result), WastRetCore::F32(expected)) => match expected {
                 NanPattern::CanonicalNan | NanPattern::ArithmeticNan => assert!(result.is_nan()),
@@ -307,19 +329,17 @@ fn extract_module(quote_wat: QuoteWat) -> Option<wast::core::Module> {
         QuoteWat::Wat(Wat::Component(_))
         | QuoteWat::QuoteModule(_, _)
         | QuoteWat::QuoteComponent(_, _) => {
-            // We currently do not allow parsing `.wat` Wasm modules in `v1`
-            // therefore checks based on malformed `.wat` modules are uninteresting
-            // to us at the moment.
-            // This might become interesting once `v1` starts support parsing `.wat`
-            // Wasm modules.
+            // rWasm takes the binary form alone
             None
         }
     }
 }
 
 fn module_compilation_succeeds(context: &mut TestContext, span: Span, module: wast::core::Module) {
+    let name = module.id.map(|id| id.name());
     match context.compile_and_instantiate(module) {
         Ok(_) => {}
+        Err(TestError::Refused) => context.leave_out(name),
         Err(error) => panic!(
             "{}: failed to instantiate module but should have succeeded: {:?}",
             context.spanned(span),
@@ -351,12 +371,17 @@ fn execute_wast_execute(
     match execute {
         WastExecute::Invoke(invoke) => execute_wast_invoke(context, span, invoke),
         WastExecute::Wat(Wat::Module(module)) => {
-            context.compile_and_instantiate(module).map(|_| Vec::new())
+            let instantiated = context.compile_and_instantiate(module);
+            let is_refused = matches!(instantiated, Err(TestError::Refused));
+            context.profile().left_out().modules += usize::from(is_refused);
+            instantiated.map(|_| Vec::new())
         }
         WastExecute::Wat(Wat::Component(_)) => Ok(vec![]),
-        WastExecute::Get { module, global, .. } => context
-            .get_global(module, global)
-            .map(|result| vec![result]),
+        WastExecute::Get { .. } => {
+            // the host reaches the functions of a module and its memory
+            context.profile().left_out().globals += 1;
+            Err(TestError::Refused)
+        }
     }
 }
 

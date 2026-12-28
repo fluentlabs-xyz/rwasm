@@ -1,139 +1,23 @@
-//! The limits of the stack: whatever fits them must run on the v2 machine and as code that Wasmtime
-//! compiles alike.
+//! Where the stack of the open calls ends: its two limits are those of compiled code, whatever
+//! takes the last of it.
 
-use rwasm::{CompilationConfig, ExecutionEngine, ImportLinker, RwasmModule, RwasmStore, Value};
-
-#[test]
-fn test_stack_overflow_number_of_params() -> anyhow::Result<()> {
-    let wat = r#"
-(module
-  (type (;0;) (func (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i32)))
-  (func (;0;) (export "main") (type 0) (param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i32)
-    global.get 0
-    i32.eqz
-    if  ;; label = @1
-      unreachable
-    end
-    global.get 0
-    i32.const 1
-    i32.sub
-    global.set 0)
-  (global (;0;) (mut i32) (i32.const 1000))
-  (export "" (func 0)))
-    "#;
-    let wasm_binary = wat::parse_str(wat)?;
-    let config = CompilationConfig::default()
-        .with_entrypoint_name("main".into())
-        .with_allow_malformed_entrypoint_func_type(true);
-    let (rwasm_module, _) = RwasmModule::compile(config, &wasm_binary)?;
-    println!("{}", rwasm_module);
-    let mut store = RwasmStore::<()>::default();
-    let instance =
-        ImportLinker::default().instantiate(&mut store, ExecutionEngine::new(), rwasm_module)?;
-    let mut params = vec![Value::I64(0); 18];
-    params.push(Value::I32(0));
-    let mut result = [];
-    instance.execute(&mut store, &params, &mut result)?;
-    Ok(())
-}
-
-#[test]
-fn test_stack_overflow_32_params() -> anyhow::Result<()> {
-    let wat = r#"
-(module
-  (type (;0;) (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-  (func (;0;) (export "main") (type 0) (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)
-    global.get 0
-    i32.eqz
-    if  ;; label = @1
-      unreachable
-    end
-    global.get 0
-    i32.const 1
-    i32.sub
-    global.set 0)
-  (global (;0;) (mut i32) (i32.const 1000))
-  (export "" (func 0)))
-    "#;
-    let wasm_binary = wat::parse_str(wat)?;
-    let config = CompilationConfig::default()
-        .with_entrypoint_name("main".into())
-        .with_allow_malformed_entrypoint_func_type(true);
-    let (rwasm_module, _) = RwasmModule::compile(config, &wasm_binary)?;
-    println!("{}", rwasm_module);
-    let mut store = RwasmStore::<()>::default();
-    let instance =
-        ImportLinker::default().instantiate(&mut store, ExecutionEngine::new(), rwasm_module)?;
-    let params = vec![Value::I32(0); 32];
-    let mut result = [];
-    instance.execute(&mut store, &params, &mut result)?;
-    Ok(())
-}
-
-#[test]
-fn test_stack_overflow_33_params() -> anyhow::Result<()> {
-    let wat = r#"
-(module
-  (type (;0;) (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-  (func (;0;) (export "main") (type 0) (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)
-    global.get 0
-    i32.eqz
-    if  ;; label = @1
-      unreachable
-    end
-    global.get 0
-    i32.const 1
-    i32.sub
-    global.set 0)
-  (global (;0;) (mut i32) (i32.const 1000))
-  (export "" (func 0)))
-    "#;
-    let wasm_binary = wat::parse_str(wat)?;
-    let config = CompilationConfig::default()
-        .with_entrypoint_name("main".into())
-        .with_allow_malformed_entrypoint_func_type(true);
-    let (rwasm_module, _) = RwasmModule::compile(config, &wasm_binary)?;
-    println!("{}", rwasm_module);
-    let mut store = RwasmStore::<()>::default();
-    let instance =
-        ImportLinker::default().instantiate(&mut store, ExecutionEngine::new(), rwasm_module)?;
-    let params = vec![Value::I32(0); 33];
-    let mut result = [];
-    instance.execute(&mut store, &params, &mut result)?;
-    Ok(())
-}
-
-#[cfg(feature = "wasmtime")]
 mod common;
 
-/// The v2 machine and the code that Wasmtime compiles hold the limits of the stack each in its own
-/// way, and must end every run alike.
-#[cfg(feature = "wasmtime")]
-mod strategy {
-    use crate::common::registers::{Both, FUEL};
-    use rwasm::{ImportLinker, TrapCode, Value};
+use common::{no_host, Both, FUEL};
+use rwasm::{ImportLinker, TrapCode, Value};
 
-    /// Runs `main` on both: `(machine, outcome)` in the order v2, Wasmtime.
-    pub fn both(
-        wasm: &[u8],
-        params: &[Value],
-        result: Value,
-    ) -> Vec<(&'static str, Result<Value, TrapCode>)> {
-        let no_import = |_: &[Value], _: &mut [Value]| Err(TrapCode::UnknownExternalFunction);
-        Both::new(wasm, ImportLinker::default(), no_import)
-            .expect("the module compiles")
-            .run(params, &[result], FUEL)
-            .map(|(name, ended)| (name, ended.end.map(|mut results| results.remove(0))))
-            .into()
-    }
+/// How `main` ends.
+fn both(wasm: &[u8], params: &[Value], result: Value) -> Result<Value, TrapCode> {
+    let both = Both::new(wasm, ImportLinker::default()).expect("the module compiles");
+    let ended = both.run(no_host, params, &[result], Some(FUEL));
+    ended.end.map(|mut results| results.remove(0))
 }
 
-#[cfg(feature = "wasmtime")]
 mod i64_operators {
     //! An `i64` operator is one operation and takes nothing of the stack: the largest frame can end
     //! with one.
 
-    use super::strategy::both;
+    use super::both;
     use rwasm::{v2::MAX_STACK_SLOTS, Value};
 
     /// `main` computes `op` of 91 in memory and 7, with `locals` i32 locals below the two i64
@@ -160,25 +44,20 @@ mod i64_operators {
             ("i64.rem_s", 0),
         ];
         for (op, expected) in ops {
-            let outcomes = both(&module(op, MAX_STACK_SLOTS - 4), &[], Value::I64(-1));
-            let expected = Ok(Value::I64(expected));
-            assert!(
-                outcomes.iter().all(|(_, outcome)| *outcome == expected),
-                "{op}: {outcomes:?}"
-            );
+            let ended = both(&module(op, MAX_STACK_SLOTS - 4), &[], Value::I64(-1));
+            assert_eq!(ended, Ok(Value::I64(expected)), "{op}");
         }
     }
 }
 
-#[cfg(feature = "wasmtime")]
 mod value_stack_window {
     //! Params, locals and operands share the registers, and a call of the host at the last of them
     //! reuses those of its params.
 
-    use crate::common::registers::{Both, FUEL};
+    use crate::common::{no_host, Both, HostFunction, FUEL};
     use rwasm::{
         v2::{self, MAX_STACK_SLOTS},
-        CompilationError, ImportLinker, ImportName, SyscallFuelParams, TrapCode, Value,
+        ImportLinker, ImportName, SyscallFuelParams, Value,
     };
     use wasmparser::ValType;
 
@@ -199,27 +78,20 @@ mod value_stack_window {
                     "(local i32)".repeat(locals)
                 ))
                 .unwrap();
-                let no_import =
-                    |_: &[Value], _: &mut [Value]| Err(TrapCode::UnknownExternalFunction);
-                match Both::new(&wasm, ImportLinker::default(), no_import) {
+                match Both::new(&wasm, ImportLinker::default()) {
                     Ok(both) => {
                         assert!(registers <= MAX_STACK_SLOTS);
                         let params = vec![zero.clone(); PARAMS];
-                        for (name, ended) in both.run(&params, &[Value::I32(-1)], FUEL) {
-                            assert_eq!(ended.end, Ok(vec![Value::I32(42)]), "{name}");
-                        }
+                        let ended = both.run(no_host, &params, &[Value::I32(-1)], Some(FUEL));
+                        assert_eq!(ended.end, Ok(vec![Value::I32(42)]), "{ty}");
                     }
                     Err(refused) => {
-                        assert!(registers > MAX_STACK_SLOTS, "{refused:?}");
-                        let too_many = |error: &v2::Error| {
-                            matches!(error, v2::Error::TooManyRegisters { function: 0, registers }
-                                if *registers == MAX_STACK_SLOTS + 1)
-                        };
-                        assert!(too_many(&refused.registers), "{refused:?}");
-                        let CompilationError::Registers(error) = &refused.wasmtime else {
-                            panic!("{refused:?}");
-                        };
-                        assert!(too_many(error), "{refused:?}");
+                        assert_eq!(registers, MAX_STACK_SLOTS + 1, "{refused}");
+                        assert!(
+                            matches!(refused, v2::Error::TooManyRegisters { function: 0, registers }
+                                if registers == MAX_STACK_SLOTS + 1),
+                            "{refused}"
+                        );
                     }
                 }
             }
@@ -245,30 +117,25 @@ mod value_stack_window {
             &[ValType::I64, ValType::I32],
             &[ValType::I64],
         );
-        let host = |params: &[Value], results: &mut [Value]| {
-            assert_eq!(params, [Value::I64(0x123456789abcdef0), Value::I32(7)]);
+        let host: HostFunction = |_, params, results| {
             results[0] = params[0].clone();
             Ok(())
         };
-        let both = Both::new(&wasm, linker, host).unwrap();
-        for (name, ended) in both.run(&[], &[Value::I64(0)], FUEL) {
-            assert_eq!(
-                ended.end,
-                Ok(vec![Value::I64(0x123456789abcdef0)]),
-                "{name}"
-            );
-        }
+        let both = Both::new(&wasm, linker).unwrap();
+        let ended = both.run(host, &[], &[Value::I64(0)], Some(FUEL));
+        let long = Value::I64(0x123456789abcdef0);
+        assert_eq!(ended.calls, [(1, vec![long.clone(), Value::I32(7)])]);
+        assert_eq!(ended.end, Ok(vec![long]));
     }
 }
 
-#[cfg(feature = "wasmtime")]
 mod stack_limits {
     //! A run ends where `N_MAX_RECURSION_DEPTH` calls are open, one of the host included, or where
     //! the frames on the call chain no longer fit `MAX_STACK_SLOTS` registers. An `i64` operator
     //! takes nothing of either, a host call no registers.
 
-    use super::strategy::both;
-    use crate::common::registers::{Both, FUEL};
+    use super::both;
+    use crate::common::{Both, HostFunction, FUEL};
     use rwasm::{
         v2::MAX_STACK_SLOTS, ImportLinker, ImportName, TrapCode, Value, N_MAX_RECURSION_DEPTH,
     };
@@ -383,28 +250,12 @@ mod stack_limits {
         ] {
             // `main` itself is the first frame, so a depth of limit - 1 fills the chain exactly
             let deepest = N_MAX_RECURSION_DEPTH as i32 - 1;
-            let control = both(&wasm, &[Value::I32(deepest)], Value::I32(0));
-            assert!(
-                control
-                    .iter()
-                    .all(|(_, outcome)| *outcome == Ok(Value::I32(deepest))),
-                "{kind} control, depth {deepest}: {control:?}"
-            );
-            let mut divergences = Vec::new();
+            let ended = both(&wasm, &[Value::I32(deepest)], Value::I32(0));
+            assert_eq!(ended, Ok(Value::I32(deepest)), "{kind}");
             for depth in [deepest + 1, 2000, 4000] {
-                let outcomes = both(&wasm, &[Value::I32(depth)], Value::I32(0));
-                if outcomes
-                    .iter()
-                    .any(|(_, outcome)| *outcome != Err(TrapCode::StackOverflow))
-                {
-                    divergences.push(format!("{kind} depth {depth}: {outcomes:?}"));
-                }
+                let ended = both(&wasm, &[Value::I32(depth)], Value::I32(0));
+                assert_eq!(ended, Err(TrapCode::StackOverflow), "{kind} {depth}");
             }
-            assert!(
-                divergences.is_empty(),
-                "a recursion past N_MAX_RECURSION_DEPTH must trap StackOverflow on both:\n{}",
-                divergences.join("\n")
-            );
         }
     }
 
@@ -412,20 +263,12 @@ mod stack_limits {
     #[test]
     fn tail_calls_do_not_count_towards_the_recursion_limit() {
         let depth = 100 * N_MAX_RECURSION_DEPTH as i32;
-        let outcomes = both(&tail_recursion(), &[Value::I32(depth)], Value::I32(-1));
-        assert!(
-            outcomes
-                .iter()
-                .all(|(_, outcome)| *outcome == Ok(Value::I32(0))),
-            "a tail-recursive chain must run on both: {outcomes:?}"
-        );
+        let ended = both(&tail_recursion(), &[Value::I32(depth)], Value::I32(-1));
+        assert_eq!(ended, Ok(Value::I32(0)));
     }
 
-    /// A tail call after a plain call in the same frame still replaces that frame. On Wasmtime
-    /// the plain call publishes the callee's depth and base to the store and nothing restores
-    /// them, so the tail call has to publish the caller's own counters again; before
-    /// `wasmtime-rwasm` 45.0.0-rwasm.4 it did not, and every iteration of such a loop counted
-    /// as one more frame until the depth limit trapped.
+    /// A tail call after a plain call in the same frame still replaces that frame: the counters that
+    /// the call left are not those of the caller.
     #[test]
     fn tail_calls_after_a_call_do_not_count_towards_the_recursion_limit() {
         let depth = 100 * N_MAX_RECURSION_DEPTH as i32;
@@ -433,13 +276,8 @@ mod stack_limits {
             ("return_call", call_then_tail_recursion()),
             ("return_call_indirect", call_then_tail_indirect_recursion()),
         ] {
-            let outcomes = both(&wasm, &[Value::I32(depth)], Value::I32(-1));
-            assert!(
-                outcomes
-                    .iter()
-                    .all(|(_, outcome)| *outcome == Ok(Value::I32(0))),
-                "{kind} after a call must run on both: {outcomes:?}"
-            );
+            let ended = both(&wasm, &[Value::I32(depth)], Value::I32(-1));
+            assert_eq!(ended, Ok(Value::I32(0)), "{kind}");
         }
     }
 
@@ -455,11 +293,8 @@ mod stack_limits {
                 (deepest, Ok(Value::I32(expected))),
                 (deepest + 1, Err(TrapCode::StackOverflow)),
             ] {
-                let outcomes = both(&wasm, &[Value::I32(depth)], Value::I32(-1));
-                assert!(
-                    outcomes.iter().all(|(_, outcome)| *outcome == expected),
-                    "{op} at depth {depth}: {outcomes:?}"
-                );
+                let ended = both(&wasm, &[Value::I32(depth)], Value::I32(-1));
+                assert_eq!(ended, expected, "{op} at depth {depth}");
             }
         }
     }
@@ -486,11 +321,8 @@ mod stack_limits {
             (inner + 1, Err(TrapCode::StackOverflow)),
             (5000, Err(TrapCode::StackOverflow)),
         ] {
-            let outcomes = both(&nested(OUTER, inner), &[], Value::I32(0));
-            assert!(
-                outcomes.iter().all(|(_, outcome)| *outcome == expected),
-                "{inner} locals, expected {expected:?}: {outcomes:?}"
-            );
+            let ended = both(&nested(OUTER, inner), &[], Value::I32(0));
+            assert_eq!(ended, expected, "{inner} locals");
         }
     }
 
@@ -522,7 +354,7 @@ mod stack_limits {
             &[ValType::I32],
             &[ValType::I32],
         );
-        let increment = |params: &[Value], results: &mut [Value]| {
+        let increment: HostFunction = |_, params, results| {
             results[0] = Value::I32(params[0].i32().unwrap() + 1);
             Ok(())
         };
@@ -532,12 +364,8 @@ mod stack_limits {
             (inner, Ok(vec![Value::I32(6)])),
             (inner + 1, Err(TrapCode::StackOverflow)),
         ] {
-            let both = Both::new(&module(OUTER, inner), linker.clone(), increment).unwrap();
-            let run = |fuel| {
-                let [(_, v2), (_, wasmtime)] = both.run(&[], &[Value::I32(-1)], fuel);
-                assert_eq!(v2, wasmtime, "{inner} locals with {fuel}");
-                v2
-            };
+            let both = Both::new(&module(OUTER, inner), linker.clone()).unwrap();
+            let run = |fuel| both.run(increment, &[], &[Value::I32(-1)], Some(fuel));
             let ended = run(FUEL);
             assert_eq!(ended.end, expected, "{inner} locals");
             // the last charge is that of the call, or of the function that does not fit
@@ -550,80 +378,4 @@ mod stack_limits {
             );
         }
     }
-}
-
-/// Blocks in dead code used to push their results onto the emulated stack with nothing ever
-/// popping them, so every dead block raised the function's `StackCheck` reservation: a deep
-/// recursion then overflowed the rwasm value stack while the Wasmtime backend ran it, and enough
-/// dead blocks made a valid module fail with `StackHeightExceeded`.
-#[test]
-fn dead_code_does_not_grow_the_stack_reservation() {
-    use rwasm::{for_each_strategy, Opcode};
-
-    /// `$f(n)` recurses `n` deep; `dead_blocks` blocks follow its `return`.
-    fn after_return(dead_blocks: usize) -> Vec<u8> {
-        let dead = "(block (result i32) unreachable) ".repeat(dead_blocks);
-        wat::parse_str(format!(
-            r#"(module
-                (func $f (export "main") (param i32) (result i32)
-                  (if (result i32) (local.get 0)
-                    (then (i32.add (call $f (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))
-                    (else (i32.const 0)))
-                  return
-                  {dead}
-                  unreachable))"#
-        ))
-        .unwrap()
-    }
-    /// The blocks are reachable per validation, but nothing leaves the first one.
-    fn after_dead_block(dead_blocks: usize) -> Vec<u8> {
-        let dead = "(block (result i32) unreachable) ".repeat(dead_blocks);
-        wat::parse_str(format!(
-            r#"(module (func (export "main") (result i32) {dead} unreachable))"#
-        ))
-        .unwrap()
-    }
-    let config =
-        CompilationConfig::default_strategy_compatible().with_entrypoint_name("main".into());
-    let stack_checks = |wasm: &[u8]| {
-        let (module, _) = RwasmModule::compile(config.clone(), wasm).unwrap();
-        module
-            .code_section
-            .iter()
-            .filter_map(|opcode| match opcode {
-                Opcode::StackCheck(slots) => Some(*slots),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    // the reservation is the real peak whatever the amount of dead code
-    assert_eq!(
-        stack_checks(&after_return(4000)),
-        stack_checks(&after_return(0))
-    );
-    assert_eq!(
-        stack_checks(&after_dead_block(4000)),
-        stack_checks(&after_dead_block(1))
-    );
-    assert!(RwasmModule::compile(config.clone(), &after_return(40_000)).is_ok());
-    // a recursion of 500 frames completes on both strategies
-    let outcomes = for_each_strategy(
-        |strategy| {
-            let mut executor = strategy.create_executor(
-                Default::default(),
-                (),
-                rwasm::always_failing_syscall_handler,
-                None,
-                None,
-            )?;
-            let mut result = [Value::I32(0)];
-            Ok(executor
-                .execute("main", &[Value::I32(500)], &mut result)
-                .map(|()| result[0].clone()))
-        },
-        config,
-        &after_return(4000),
-    )
-    .unwrap();
-    assert_eq!(outcomes, [Ok(Value::I32(500)), Ok(Value::I32(500))]);
 }

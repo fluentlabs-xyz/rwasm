@@ -25,9 +25,27 @@ pub struct TestProfile {
     assert_unlinkable: usize,
     /// The amount of executed [`WasmDirective::AssertException`].
     assert_exception: usize,
+    /// What a run leaves out.
+    left_out: LeftOut,
+}
+
+/// The directives that say nothing about rWasm, as it leaves out what they are about.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The modules that have to be taken and are not.
+    pub modules: usize,
+    /// The calls that end in the trap of a float operator.
+    pub floats: usize,
+    /// The globals that a module exports and that are read there.
+    pub globals: usize,
 }
 
 impl TestProfile {
+    /// What the run left out so far.
+    pub fn left_out(&mut self) -> &mut LeftOut {
+        &mut self.left_out
+    }
+
     /// Bumps the amount of directives.
     pub fn bump_directives(&mut self) {
         self.directives += 1;

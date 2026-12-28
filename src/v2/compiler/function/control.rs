@@ -154,7 +154,7 @@ impl<'a> FunctionTranslator<'a> {
         if !frame.entered {
             return Ok(());
         }
-        // v1 starts a charge behind every inner `end`, a loop's too
+        // a new charge starts behind every inner `end`, a loop's too
         self.end_charge();
         match frame.kind {
             FrameKind::Function => {

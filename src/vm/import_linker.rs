@@ -1,7 +1,4 @@
-use crate::{
-    intrinsic::Intrinsic, vm::instance::RwasmInstance, ExecutionEngine, ImportName, RwasmModule,
-    RwasmStore, TrapCode,
-};
+use crate::ImportName;
 use alloc::vec::Vec;
 use core::hash::BuildHasher;
 use hashbrown::{hash_table, DefaultHashBuilder, HashTable};
@@ -10,7 +7,7 @@ use wasmparser::{FuncType, ValType};
 
 // The index tables keep each key's hash beside it: an insert hashes its name once, and growing a
 // table re-buckets stored hashes instead of hashing every name again. Under rWasm each 64-bit step
-// of the hash is a multi-instruction snippet. Equal hashes never stand for equal keys: a guest's
+// of the hash is several instructions. Equal hashes never stand for equal keys: a guest's
 // hash seeds are known, so a name with the hash of another can be computed.
 #[derive(Debug, Default, Clone)]
 pub struct ImportLinker {
@@ -40,7 +37,6 @@ pub struct ImportLinkerEntity {
     pub syscall_fuel_param: SyscallFuelParams,
     pub params: &'static [ValType],
     pub result: &'static [ValType],
-    pub intrinsic: Option<Intrinsic>,
 }
 
 impl<const N: usize> From<[(ImportName, ImportLinkerEntity); N]> for ImportLinker {
@@ -97,15 +93,6 @@ impl<'a> Iterator for ImportLinkerIter<'a> {
 }
 
 impl ImportLinker {
-    pub fn instantiate<T>(
-        &self,
-        store: &mut RwasmStore<T>,
-        engine: ExecutionEngine,
-        module: RwasmModule,
-    ) -> Result<RwasmInstance, TrapCode> {
-        RwasmInstance::new(store, engine, module)
-    }
-
     /// Registers an imported function.
     ///
     /// # Panics
@@ -126,32 +113,6 @@ impl ImportLinker {
                 syscall_fuel_param,
                 params,
                 result,
-                intrinsic: None,
-            },
-        );
-    }
-
-    /// Registers an import that the compiler replaces with an intrinsic.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a duplicate `import_name` or `sys_func_idx`; see [`ImportLinker::insert_entity`].
-    pub fn insert_intrinsic(
-        &mut self,
-        import_name: ImportName,
-        sys_func_idx: u32,
-        intrinsic: Intrinsic,
-        params: &'static [ValType],
-        result: &'static [ValType],
-    ) {
-        self.insert_entity(
-            import_name,
-            ImportLinkerEntity {
-                sys_func_idx,
-                syscall_fuel_param: Default::default(),
-                params,
-                result,
-                intrinsic: Some(intrinsic),
             },
         );
     }
@@ -308,7 +269,6 @@ mod tests {
                     },
                     params: PARAMS[k % 4],
                     result: PARAMS[(k + 1) % 4],
-                    intrinsic: None,
                 };
                 (ImportName::new("fluentbase_v1preview", field), entity)
             })

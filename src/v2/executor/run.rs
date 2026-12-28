@@ -491,7 +491,7 @@ macro_rules! define_run {
                     }
                     Instruction::MemoryGrow { dst, delta } => {
                         let delta = get!(delta);
-                        // v1 does not charge where its own guard, a signed one, already fails
+                        // no charge where the new size, as a signed number, is above the limit
                         let size = view.pages().wrapping_add(delta);
                         if charges_bulk && size as i32 <= module.memory().page_limit as i32 {
                             fuel.charge(pages_cost(delta))?;

@@ -70,8 +70,8 @@ impl GlobalMemory {
     /// # Panics
     ///
     /// Panics if `initial_pages` exceeds `max_allowed_memory_pages` or the page count does not
-    /// fit the target's address space. Both arguments are chosen by the host (the store always
-    /// starts at zero pages), never by a module, so this is a configuration error caught at
+    /// fit the target's address space. Both arguments are chosen by the host, never by a
+    /// module, so this is a configuration error caught at
     /// startup rather than a reachable runtime failure.
     pub fn new(initial_pages: Pages, max_allowed_memory_pages: Pages) -> Self {
         let initial_len = initial_pages
@@ -93,16 +93,8 @@ impl GlobalMemory {
         }
     }
 
-    /// A zero-page memory with the limit of this one, for an instance that lives as long.
-    pub(crate) fn successor(&self) -> Self {
-        let mut next = Self::new(Pages::new_unchecked(0), self.max_allowed_memory_pages);
-        next.is_lasting = self.is_lasting;
-        next
-    }
-
-    /// Says that the memory, and those of the instances that follow on its store, stay for long
-    /// after their run. They leave the kept buffers to the memories that come and go. Without
-    /// kept buffers it says nothing.
+    /// Says that the memory stays for long after its run. It leaves the kept buffers to the
+    /// memories that come and go. Without kept buffers it says nothing.
     pub(crate) fn set_lasting(&mut self) {
         self.is_lasting = true;
     }
@@ -116,8 +108,8 @@ impl GlobalMemory {
     ///
     /// The memory grows inside the slot without zeroing anything: a slot is all zeros when it is
     /// leased. The slot has to hold `max_allowed_memory_pages`, which a lease from
-    /// [`crate::MemoryPool::lease_for`] does and which is how the store leases; a `memory.grow`
-    /// past the capacity of a smaller slot fails like an allocation failure.
+    /// [`crate::MemoryPool::lease_for`] does; a `memory.grow` past the capacity of a smaller slot
+    /// fails like an allocation failure.
     #[cfg(all(feature = "memory-pool", unix))]
     pub fn pooled(lease: crate::MemoryLease, max_allowed_memory_pages: Pages) -> Self {
         Self {

@@ -42,12 +42,12 @@ use super::{
 };
 use crate::{
     v2::{CheckError, DecodeError, Error, FunctionRule, HostSchedule, Metering, WasmType},
-    TrapCode, RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1,
+    TrapCode, RWASM_MAGIC_BYTES,
 };
 use alloc::vec::Vec;
 
-/// The version byte of a v2 module. The decoder of the stack machine's modules refuses it, and no
-/// [`RwasmVersion`](crate::RwasmVersion) takes it.
+/// The version byte of a module. Versions 1 and 3 are those of the stack form, which rWasm had before
+/// and which nothing here reads.
 pub const RWASM_VERSION_V2: u8 = 0x02;
 
 /// The version bytes of the stack form.
@@ -95,7 +95,7 @@ pub(super) fn write<F>(parts: &Parts<F>, head: impl Fn(&F) -> Head, words: &[u32
     let mut writer = Writer { bytes: Vec::new() };
     writer
         .bytes
-        .extend_from_slice(&[RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1, RWASM_VERSION_V2]);
+        .extend_from_slice(&[RWASM_MAGIC_BYTES[0], RWASM_MAGIC_BYTES[1], RWASM_VERSION_V2]);
     writer.bytes.push(match parts.metering {
         Metering::Off => METERING_OFF,
         Metering::Operators => METERING_OPERATORS,
@@ -249,7 +249,7 @@ impl Module {
     /// Those of [`Self::decode`] but for trailing bytes.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), Error> {
         let mut reader = Reader { bytes };
-        if reader.take::<2>()? != [RWASM_MAGIC_BYTE_0, RWASM_MAGIC_BYTE_1] {
+        if reader.take::<2>()? != RWASM_MAGIC_BYTES {
             return Err(DecodeError::MagicMismatch.into());
         }
         let [version] = reader.take::<1>()?;

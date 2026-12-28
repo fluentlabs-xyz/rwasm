@@ -797,6 +797,7 @@ impl<R: Copy + Into<Reg>> Instruction<R> {
     }
 
     /// Whether an `Offset` record holding this load's or store's offset follows it.
+    #[cfg(test)]
     pub(crate) fn is_long(&self) -> bool {
         matches!(
             self.family(),
@@ -811,6 +812,7 @@ impl<R: Copy + Into<Reg>> Instruction<R> {
     }
 
     /// Whether an `Objects` record that names what this instruction works on follows it.
+    #[cfg(test)]
     pub(crate) fn has_objects(&self) -> bool {
         matches!(
             self,

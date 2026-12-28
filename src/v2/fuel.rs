@@ -1,7 +1,7 @@
 //! Fuel: what a metered module charges, and the meter an instance charges it to.
 //!
-//! The amounts and the points where they are charged are v1's, so a program consumes the same
-//! fuel on both and runs out of it at the same limits.
+//! The amounts and the points where they are charged are fixed: every machine of a chain ends a
+//! program at the same limit.
 
 use crate::{TrapCode, N_BYTES_PER_MEMORY_PAGE};
 use rwasm_fuel_policy::{
@@ -13,17 +13,15 @@ use rwasm_fuel_policy::{
 /// it.
 pub const MAX_CHARGE: u32 = 1 << 31;
 
-/// What a metered module charges for beside its Wasm operators, as the flags of v1's
-/// [`CompilationConfig`](crate::CompilationConfig) say it.
+/// What a metered module charges for beside its Wasm operators.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FuelConfig {
-    /// `consume_fuel_for_bulk_ops`: the bytes of `memory.copy`, `memory.fill` and `memory.init`, the
-    /// entries of the like and of `table.grow`, the pages of `memory.grow` and those a memory
-    /// starts with.
+    /// The bytes of `memory.copy`, `memory.fill` and `memory.init`, the entries of the like and of
+    /// `table.grow`, the pages of `memory.grow` and those a memory starts with.
     pub bulk_operations: bool,
-    /// `consume_fuel_for_params_and_locals`: the params and locals of every call.
+    /// The params and locals of every call.
     pub params_and_locals: bool,
-    /// `builtins_consume_fuel`: the schedules the import linker gives its functions.
+    /// The schedules the import linker gives its functions.
     pub host_schedules: bool,
 }
 
@@ -153,19 +151,19 @@ pub(crate) fn entries_cost(len: u32) -> u32 {
 }
 
 /// What `memory.copy`, `memory.fill` or `memory.init` of `len` bytes costs where bulk operations pay: one per
-/// started 64 bytes. It wraps, as v1's does, only for a length no memory holds.
+/// started 64 bytes. It wraps, but only for a length no memory holds.
 pub(crate) fn bulk_cost(len: u32) -> u32 {
     len.wrapping_add(MEMORY_BYTES_PER_FUEL - 1) >> MEMORY_BYTES_PER_FUEL_LOG2
 }
 
 /// What `memory.grow` by `pages` costs where bulk operations pay: one per 64 bytes, of a number
-/// of bytes that wraps, as v1's does, only for pages no memory holds.
+/// of bytes that wraps, but only for pages no memory holds.
 pub(crate) fn pages_cost(pages: u32) -> u32 {
     pages.wrapping_mul(N_BYTES_PER_MEMORY_PAGE) >> MEMORY_BYTES_PER_FUEL_LOG2
 }
 
 /// The fuel of an instance. Without a limit, or under one of `u64::MAX`, consumption saturates
-/// and no charge fails, as in v1's store.
+/// and no charge fails.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FuelMeter {
     limit: Option<u64>,

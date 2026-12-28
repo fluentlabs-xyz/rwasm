@@ -3,7 +3,7 @@
 //! The Wasm operand stack is tracked at compile time. Heights count registers, `L` being those
 //! of the params and declared locals: the value at height `h` lives in `r(L + h)`, an i64 in
 //! `r(L + h)` and `r(L + h + 1)`. A `local.get` or a constant is not copied anywhere until
-//! something needs it in a register, so most of v1's pushes vanish.
+//! something needs it in a register.
 
 mod control;
 mod state;

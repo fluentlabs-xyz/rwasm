@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::{
-    wasmtime::{compile_wasmtime_module, WasmtimeExecutor, WasmtimeModule},
-    CompilationConfig, TypedCaller,
+    wasmtime::{compile_wasmtime_module, WasmtimeCaller, WasmtimeExecutor, WasmtimeModule},
+    CompilationConfig,
 };
 
 /// More than any of the programs takes.
@@ -49,7 +49,7 @@ impl Both {
         let (pages, code) = (N_DEFAULT_MAX_MEMORY_PAGES, N_DEFAULT_MAX_CODE_LEN);
         let source = Source::LeftOut;
         let module = Module::compile(&wasm, "main", pages, code, &linker, Some(FUEL), source);
-        let config = CompilationConfig::default_strategy_compatible()
+        let config = CompilationConfig::default()
             .with_consume_fuel(true)
             .with_builtins_consume_fuel(true)
             .with_import_linker(linker.into());
@@ -85,11 +85,14 @@ impl Both {
             Err(Error::Instantiation { code, .. }) => failed(code),
             Err(error) => panic!("{error}"),
         };
+        // what the next instance on this thread gets as a new memory
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        assert!(crate::drain_zero_buffers(), "{input:?} with {limit}");
         let compiled = WasmtimeExecutor::new(
             self.compiled.clone(),
             host::import_linker().into(),
             Host::default(),
-            |caller: &mut TypedCaller<'_, Host>, id, params: &[Value], results: &mut [Value]| {
+            |caller: &mut WasmtimeCaller<'_, Host>, id, params: &[Value], results: &mut [Value]| {
                 host::handler(caller, id, params, results)
             },
             Some(limit),

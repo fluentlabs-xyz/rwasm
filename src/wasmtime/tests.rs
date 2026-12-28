@@ -1,14 +1,24 @@
 use crate::{
     wasmtime::{
         compile_wasmtime_module, compile_wasmtime_module_on, deserialize_wasmtime_module,
-        WasmtimeExecutor, WasmtimeModule,
+        WasmtimeCaller, WasmtimeExecutor, WasmtimeModule,
     },
-    CompilationConfig, CompilationError, ImportLinker, ImportName, StoreTr, TrapCode, TypedCaller,
+    CompilationConfig, CompilationError, ImportLinker, ImportName, StoreTr, SysFuncIdx, TrapCode,
     Value, N_BYTES_PER_MEMORY_PAGE,
 };
 use rwasm_fuel_policy::{LinearFuelParams, QuadraticFuelParams, SyscallFuelParams};
 use std::sync::Arc;
 use wasmtime::Module;
+
+/// The host of a module without imports.
+fn no_host(
+    _: &mut WasmtimeCaller<'_, ()>,
+    _: SysFuncIdx,
+    _: &[Value],
+    _: &mut [Value],
+) -> Result<(), TrapCode> {
+    Err(TrapCode::UnknownExternalFunction)
+}
 
 const DIVISOR: u64 = 10;
 const WORD_COST: u64 = 0;
@@ -268,7 +278,7 @@ fn get_test_module_without_memory() -> (WasmtimeModule, Arc<ImportLinker>) {
 }
 
 fn read_memory_syscall(
-    caller: &mut TypedCaller<'_, Vec<u8>>,
+    caller: &mut WasmtimeCaller<'_, Vec<u8>>,
     _sys_func_idx: u32,
     params: &[Value],
     _result: &mut [Value],
@@ -579,7 +589,7 @@ fn get_test_numeric_marshalling_module() -> (WasmtimeModule, Arc<ImportLinker>) 
 
 /// Folds every parameter into one `i64` so the test can check each value arrived intact.
 fn mix_syscall(
-    _caller: &mut TypedCaller<'_, ()>,
+    _caller: &mut WasmtimeCaller<'_, ()>,
     sys_func_idx: u32,
     params: &[Value],
     result: &mut [Value],
@@ -929,14 +939,12 @@ fn test_wasmtime_raw_imports_return_float_results() {
     );
 }
 
-/// `compile_wasmtime_module` applies no entrypoint policy, so an export with a reference in its
-/// signature reaches the executor. The reference marshalling used to exist in the `e2e` build
-/// only, and the call hit `unreachable!` in every other build; it now reports the null reference
-/// the rwasm VM reports for the same export, and passes a reference parameter through by
-/// nullness (`funcref`) or by index (`externref`).
+/// No export is asked for as an entry when a module is compiled, so one with a reference in its
+/// signature reaches the executor. It gives a null reference as such, and passes a reference
+/// parameter through by nullness (`funcref`) or by index (`externref`).
 #[test]
 fn reference_typed_export_reports_a_null_reference() {
-    use crate::{always_failing_syscall_handler, ExternRef, FuncRef};
+    use crate::{ExternRef, FuncRef};
     let wasm = wat::parse_str(
         r#"(module
             (func (export "main") (result funcref) ref.null func)
@@ -951,7 +959,7 @@ fn reference_typed_export_reports_a_null_reference() {
         module,
         Arc::new(ImportLinker::default()),
         (),
-        always_failing_syscall_handler,
+        no_host,
         None,
         None,
     )
@@ -1002,43 +1010,10 @@ fn reference_typed_export_reports_a_null_reference() {
     assert_eq!(result, [Value::I32(-1)]);
 }
 
-/// The default value has no layout for a global type the rwasm compiler never admits. A module
-/// compiled outside the rwasm front end, on an engine with SIMD, can import a `v128` global;
-/// linking reports it instead of instantiating the module with a made-up value.
-#[test]
-fn imported_global_of_an_unsupported_type_is_a_linking_error() {
-    use crate::always_failing_syscall_handler;
-    let mut config = wasmtime::Config::new();
-    config.wasm_simd(true);
-    let engine = wasmtime::Engine::new(&config).unwrap();
-    let wasm =
-        wat::parse_str(r#"(module (import "env" "v" (global v128)) (func (export "main")))"#)
-            .unwrap();
-    let module = WasmtimeModule::new(
-        Module::new(&engine, &wasm).unwrap(),
-        &CompilationConfig::default().with_default_imported_global_value(7),
-    );
-    let err = WasmtimeExecutor::try_new(
-        module,
-        Arc::new(ImportLinker::default()),
-        (),
-        always_failing_syscall_handler,
-        None,
-        None,
-    )
-    .err()
-    .expect("linking must fail");
-    assert!(
-        err.to_string().contains("unsupported type `v128`"),
-        "unexpected error: {err}"
-    );
-}
-
 /// The store limiter follows the compile-time page cap of the module it runs, and a replacement
 /// instantiated through `instantiate` brings its own cap.
 #[test]
 fn memory_grow_follows_the_compile_time_page_cap_of_the_live_module() {
-    use crate::always_failing_syscall_handler;
     let wasm = wat::parse_str(
         r#"(module (memory (export "memory") 1)
             (func (export "main") (param i32) (result i32) (memory.grow (local.get 0))))"#,
@@ -1062,7 +1037,7 @@ fn memory_grow_follows_the_compile_time_page_cap_of_the_live_module() {
         compile(2),
         Arc::new(ImportLinker::default()),
         (),
-        always_failing_syscall_handler,
+        no_host,
         None,
         None,
     )
@@ -1086,7 +1061,7 @@ fn memory_grow_follows_the_compile_time_page_cap_of_the_live_module() {
         compile(4),
         Arc::new(ImportLinker::default()),
         (),
-        always_failing_syscall_handler,
+        no_host,
         None,
         Some(3),
     )
@@ -1095,12 +1070,10 @@ fn memory_grow_follows_the_compile_time_page_cap_of_the_live_module() {
     assert_eq!(grow(&mut executor, 2), 1);
 }
 
-/// A module whose instantiation fails must be reported as the trap the rwasm strategy raises for
-/// it, never as a panic: the input reaching `WasmtimeExecutor::new` is not pre-validated against
+/// A module whose instantiation fails must be reported as a trap, never as a panic: the input reaching `WasmtimeExecutor::new` is not pre-validated against
 /// the import linker or the store limits.
 mod instantiation_failures {
     use super::*;
-    use crate::always_failing_syscall_handler;
 
     fn compile(wat: &str, config: CompilationConfig) -> WasmtimeModule {
         compile_wasmtime_module(config, wat::parse_str(wat).unwrap()).unwrap()
@@ -1114,27 +1087,15 @@ mod instantiation_failures {
             module,
             Arc::new(ImportLinker::default()),
             (),
-            always_failing_syscall_handler,
+            no_host,
             None,
             max_allowed_memory_pages,
         )
         .map(|_| ())
     }
 
-    #[test]
-    fn trapping_start_function_is_its_trap() {
-        let module = compile(
-            r#"(module (func $start unreachable) (start $start) (func (export "main")))"#,
-            CompilationConfig::default().with_allow_start_section(true),
-        );
-        assert_eq!(
-            instantiate(module, None),
-            Err(TrapCode::UnreachableCodeReached)
-        );
-    }
-
-    /// The module is compiled against a linker that knows the import (the rwasm front end
-    /// rejects an unresolved import at compile time) and instantiated with one that does not.
+    /// The module is compiled against a linker that knows the import, without which it is refused,
+    /// and instantiated with one that does not.
     #[test]
     fn unresolved_import_is_unknown_external_function() {
         let mut import_linker = ImportLinker::default();
@@ -1169,70 +1130,6 @@ mod instantiation_failures {
         assert_eq!(instantiate(module, Some(2)), Ok(()));
     }
 
-    /// A refused grow inside the start function returns `-1` to the guest; a failure the function
-    /// raises afterwards for its own reason must not be relabelled as the denial.
-    #[test]
-    fn handled_grow_denial_does_not_relabel_a_later_trap() {
-        let module = compile(
-            r#"(module
-                (memory 1)
-                (func $start
-                    (drop (memory.grow (i32.const 16)))
-                    unreachable)
-                (start $start)
-                (func (export "main")))"#,
-            CompilationConfig::default().with_allow_start_section(true),
-        );
-        assert_eq!(
-            instantiate(module, Some(1)),
-            Err(TrapCode::UnreachableCodeReached)
-        );
-    }
-
-    #[test]
-    fn handled_grow_denial_does_not_relabel_a_host_error() {
-        let wasm = wat::parse_str(
-            r#"(module
-                (import "host" "fail" (func $fail))
-                (memory 1)
-                (func $start
-                    (drop (memory.grow (i32.const 16)))
-                    call $fail)
-                (start $start)
-                (func (export "main")))"#,
-        )
-        .unwrap();
-        let mut import_linker = ImportLinker::default();
-        import_linker.insert_function(
-            ImportName::new("host", "fail"),
-            0x01,
-            SyscallFuelParams::default(),
-            &[],
-            &[],
-        );
-        let import_linker = Arc::new(import_linker);
-        let module = compile_wasmtime_module(
-            CompilationConfig::default()
-                .with_allow_start_section(true)
-                .with_import_linker(import_linker.clone()),
-            wasm,
-        )
-        .unwrap();
-        let err = WasmtimeExecutor::new(
-            module,
-            import_linker,
-            (),
-            |_caller, _sys_func_idx, _params, _result| -> Result<(), TrapCode> {
-                Err(TrapCode::OutOfFuel)
-            },
-            None,
-            Some(1),
-        )
-        .err()
-        .expect("the start function fails");
-        assert_eq!(err, TrapCode::OutOfFuel);
-    }
-
     #[test]
     fn try_new_keeps_the_trap_code_as_error_context() {
         let module = compile(
@@ -1243,7 +1140,7 @@ mod instantiation_failures {
             module,
             Arc::new(ImportLinker::default()),
             (),
-            always_failing_syscall_handler,
+            no_host,
             None,
             Some(1),
         )
@@ -1269,7 +1166,7 @@ mod instantiation_failures {
             ),
             Arc::new(ImportLinker::default()),
             (),
-            always_failing_syscall_handler,
+            no_host,
             None,
             Some(3),
         )
@@ -1302,12 +1199,11 @@ mod instantiation_failures {
     }
 }
 
-/// The Wasmtime store applies rwasm's table cap, so a module that reaches instantiation with an
-/// oversized table (bypassing `compile_wasmtime_module`, e.g. through deserialization) fails with
-/// the trap the rwasm prologue would raise.
+/// The store applies rWasm's table cap, so a module that reaches instantiation with an oversized
+/// table (bypassing `compile_wasmtime_module`, e.g. through deserialization) fails with a trap.
 #[test]
 fn test_initial_table_above_the_cap_is_table_out_of_bounds() {
-    use crate::{always_failing_syscall_handler, N_MAX_TABLE_SIZE};
+    use crate::N_MAX_TABLE_SIZE;
     let engine = compile_wasmtime_module(
         CompilationConfig::default(),
         wat::parse_str("(module)").unwrap(),
@@ -1327,7 +1223,7 @@ fn test_initial_table_above_the_cap_is_table_out_of_bounds() {
         module.into(),
         Arc::new(ImportLinker::default()),
         (),
-        always_failing_syscall_handler,
+        no_host,
         None,
         None,
     )
@@ -1362,9 +1258,8 @@ fn test_module_cache_distinguishes_configs_under_one_key() {
 }
 
 /// Syscall fuel is charged by the host trampoline, so every way of reaching an import pays it:
-/// `call_indirect` and `return_call_indirect` through a table entry, an import exported as the
-/// entrypoint and an import used as `start`. The engine used to charge it at Cranelift `call`
-/// sites only, which left all of these free (audit round 5, R5-1).
+/// `call_indirect` and `return_call_indirect` through a table entry and an import exported as the
+/// entrypoint. Cranelift could charge it at `call` sites only, which would leave all of these free.
 #[test]
 fn test_syscall_fuel_is_charged_on_every_dispatch_path() {
     const BASE: u64 = 1000;
@@ -1380,7 +1275,7 @@ fn test_syscall_fuel_is_charged_on_every_dispatch_path() {
         Arc::new(import_linker)
     }
     fn accept(
-        _: &mut TypedCaller<'_, ()>,
+        _: &mut WasmtimeCaller<'_, ()>,
         _: u32,
         _: &[Value],
         _: &mut [Value],
@@ -1388,27 +1283,23 @@ fn test_syscall_fuel_is_charged_on_every_dispatch_path() {
         Ok(())
     }
     let cases = [
-        ("call", "(func (export \"main\") call $flat)", false),
+        ("call", "(func (export \"main\") call $flat)"),
         (
             "call_indirect",
             "(func (export \"main\") (call_indirect (type $t) (i32.const 0)))",
-            false,
         ),
         (
             "return_call_indirect",
             "(func (export \"main\") (return_call_indirect (type $t) (i32.const 0)))",
-            false,
         ),
         (
             "ref.func + table.set",
             "(func (export \"main\") (table.set 0 (i32.const 1) (ref.func $flat)) \
              (call_indirect (type $t) (i32.const 1)))",
-            false,
         ),
-        ("export-of-import", "(export \"main\" (func $flat))", false),
-        ("start", "(start $flat) (func (export \"main\"))", true),
+        ("export-of-import", "(export \"main\" (func $flat))"),
     ];
-    for (label, body, allow_start) in cases {
+    for (label, body) in cases {
         let wasm = wat::parse_str(format!(
             r#"(module
               (type $t (func))
@@ -1421,7 +1312,6 @@ fn test_syscall_fuel_is_charged_on_every_dispatch_path() {
         let config = CompilationConfig::default()
             .with_consume_fuel(true)
             .with_builtins_consume_fuel(true)
-            .with_allow_start_section(allow_start)
             .with_import_linker(linker());
         let module = compile_wasmtime_module(config, &wasm).unwrap();
         let mut executor =
@@ -1440,7 +1330,7 @@ fn test_syscall_fuel_is_charged_on_every_dispatch_path() {
 #[test]
 fn test_syscall_fuel_schedule_follows_the_instantiated_module() {
     fn accept(
-        _: &mut TypedCaller<'_, ()>,
+        _: &mut WasmtimeCaller<'_, ()>,
         _: u32,
         _: &[Value],
         _: &mut [Value],
@@ -1519,53 +1409,10 @@ fn test_syscall_fuel_schedule_follows_the_instantiated_module() {
 
     executor.instantiate(&metered).unwrap();
     assert_eq!(consumed_by(&mut executor), with_schedule, "metered again");
-
-    // The replacement's schedule must be active before its imported start function runs.
-    let start_wasm = wat::parse_str(
-        r#"(module (import "env" "flat" (func $flat))
-          (start $flat) (func (export "main") call $flat))"#,
-    )
-    .unwrap();
-    for (previous, enabled, expected) in [(&unmetered, true, 1000), (&metered, false, 0)] {
-        executor.instantiate(previous).unwrap();
-        let replacement = compile_wasmtime_module_on(
-            metered.engine(),
-            CompilationConfig::default()
-                .with_consume_fuel(true)
-                .with_builtins_consume_fuel(enabled)
-                .with_import_linker(import_linker.clone()),
-            &start_wasm,
-        )
-        .unwrap();
-        executor.reset_fuel(100_000);
-        executor.instantiate(&replacement).unwrap();
-        assert_eq!(100_000 - executor.remaining_fuel().unwrap(), expected);
-    }
-
-    // A failed start must restore the prior instance's schedule without refunding its charge.
-    executor.instantiate(&unmetered).unwrap();
-    let trapping_start = compile_wasmtime_module_on(
-        metered.engine(),
-        CompilationConfig::default()
-            .with_consume_fuel(true)
-            .with_builtins_consume_fuel(true)
-            .with_import_linker(import_linker),
-        wat::parse_str(
-            r#"(module (import "env" "flat" (func $flat))
-              (func $start call $flat unreachable) (start $start) (func (export "main")))"#,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    executor.reset_fuel(100_000);
-    assert!(executor.instantiate(&trapping_start).is_err());
-    assert!(100_000 - executor.remaining_fuel().unwrap() >= 1000);
-    assert_eq!(consumed_by(&mut executor), without_schedule);
 }
 
 /// A schedule whose metered parameter does not name an `i32` parameter of the import is refused
-/// at compile time, as the rwasm compiler refuses the same linker entry, and again when the
-/// executor is built for a module that reached it under such a schedule (a deserialized module,
+/// at compile time, and again when the executor is built for a module that reached it under such a schedule (a deserialized module,
 /// or a module paired with the schedule after compilation).
 #[test]
 fn test_misaddressed_syscall_fuel_parameter_is_rejected_at_instantiation() {
@@ -1597,29 +1444,25 @@ fn test_misaddressed_syscall_fuel_parameter_is_rejected_at_instantiation() {
           (func (export "main") (i32.const 0) (call $lin)))"#,
     )
     .unwrap();
-    assert!(matches!(
-        compile_wasmtime_module(config(&misaddressed), &wasm),
-        Err(CompilationError::InvalidSyscallFuelParam)
-    ));
     let above_u32 = linker(SyscallFuelParams::Const(1 << 32));
-    assert!(matches!(
-        compile_wasmtime_module(config(&above_u32), &wasm),
-        Err(CompilationError::SyscallFuelOutOfBounds)
-    ));
+    for linker in [&misaddressed, &above_u32] {
+        match compile_wasmtime_module(config(linker), &wasm) {
+            Err(CompilationError::Rwasm(error)) => {
+                assert!(
+                    matches!(*error, crate::v2::Error::ImportSchedule(_)),
+                    "{error:?}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
     let compiled = compile_wasmtime_module(config(&linker(SyscallFuelParams::Const(1))), &wasm)
         .unwrap()
         .into_module();
     let module = WasmtimeModule::new(compiled, &config(&misaddressed));
-    let err = WasmtimeExecutor::new(
-        module,
-        misaddressed,
-        (),
-        crate::always_failing_syscall_handler,
-        Some(100_000),
-        None,
-    )
-    .err()
-    .expect("the executor must not be built");
+    let err = WasmtimeExecutor::new(module, misaddressed, (), no_host, Some(100_000), None)
+        .err()
+        .expect("the executor must not be built");
     assert_eq!(err, TrapCode::BadSignature);
 }
 
@@ -1629,7 +1472,6 @@ fn test_misaddressed_syscall_fuel_parameter_is_rejected_at_instantiation() {
 mod native_frame_size {
     use super::*;
     use crate::{
-        always_failing_syscall_handler,
         v2::{Entry, Instance, Module, Outcome, Source, MAX_STACK_SLOTS},
         UntypedValue, N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES, N_MAX_RECURSION_DEPTH,
     };
@@ -1660,13 +1502,13 @@ mod native_frame_size {
 
     /// Compiles `wasm` for the Wasmtime backend and runs `main` there.
     fn run(wasm: &[u8]) -> Result<Value, TrapCode> {
-        let config = CompilationConfig::default().with_entrypoint_name("main".into());
+        let config = CompilationConfig::default();
         let module = compile_wasmtime_module(config, wasm).unwrap();
         let mut executor = WasmtimeExecutor::new(
             module,
             Arc::new(ImportLinker::default()),
             (),
-            always_failing_syscall_handler,
+            no_host,
             None,
             None,
         )?;
@@ -1724,7 +1566,7 @@ mod native_frame_size {
         let mut instance = Instance::new(module);
         let mut result = [UntypedValue::default()];
         let end = match instance.execute(0, &[], &mut result) {
-            Ok(Outcome::Ended) => Ok(Value::I32(result[0].as_i32())),
+            Ok(Outcome::Ended) => Ok(Value::I32(result[0].into())),
             Err(crate::v2::Error::Trap(code)) => Err(code),
             other => panic!("{other:?}"),
         };
@@ -1882,7 +1724,7 @@ fn oversized_frame_is_rejected_on_the_wasmtime_path() {
     let most = crate::v2::MAX_STACK_SLOTS;
     compile(most).unwrap();
     let outcome = compile(most + 1);
-    let Err(CompilationError::Registers(error)) = &outcome else {
+    let Err(CompilationError::Rwasm(error)) = &outcome else {
         panic!("{outcome:?}");
     };
     assert!(
@@ -1891,228 +1733,49 @@ fn oversized_frame_is_rejected_on_the_wasmtime_path() {
     );
 }
 
-mod imported_globals {
-    //! The globals a module imports with `default_imported_global_value` are module state: they
-    //! link through a copy of the executor's linker, so they neither replace a host function of
-    //! the same name for the modules instantiated afterwards nor survive into a replacement whose
-    //! config defines no default.
-
-    use super::*;
-    use crate::{always_failing_syscall_handler, ValType};
-
-    fn host_linker() -> Arc<ImportLinker> {
-        let mut import_linker = ImportLinker::default();
-        import_linker.insert_function(
-            ImportName::new("env", "f"),
-            1,
-            SyscallFuelParams::default(),
-            &[],
-            &[ValType::I32],
-        );
-        Arc::new(import_linker)
-    }
-
-    fn answer_42(
-        _caller: &mut TypedCaller<'_, ()>,
-        _sys_func_idx: u32,
-        _params: &[Value],
-        result: &mut [Value],
-    ) -> Result<(), TrapCode> {
-        result[0] = Value::I32(42);
-        Ok(())
-    }
-
-    fn main_result(executor: &mut WasmtimeExecutor<()>) -> Result<i32, TrapCode> {
-        let mut result = [Value::I32(0)];
-        executor.execute("main", &[], &mut result)?;
-        Ok(result[0].i32().unwrap())
-    }
-
-    /// A global import carrying the name of a host function links, the global winning for that
-    /// module as on the rwasm strategy, and a module instantiated afterwards still reaches the
-    /// host function under that name.
-    #[test]
-    fn a_global_named_like_a_host_function_does_not_replace_it() {
-        let import_linker = host_linker();
-        let with_global = compile_wasmtime_module(
-            CompilationConfig::default()
-                .with_import_linker(import_linker.clone())
-                .with_default_imported_global_value(7),
-            wat::parse_str(
-                r#"(module (import "env" "f" (global i32))
-                    (func (export "main") (result i32) global.get 0))"#,
-            )
-            .unwrap(),
+/// A linker definition of another type than the import is `UnknownExternalFunction`, as the
+/// linker's own resolution reported it: the module was compiled against a host function
+/// `env.f: () -> i32` and is instantiated with a linker whose `env.f` takes an `i32`.
+#[test]
+fn a_definition_of_another_type_is_unknown_external_function() {
+    use crate::ValType;
+    let linker = |params, results| {
+        let mut linker = ImportLinker::default();
+        let name = ImportName::new("env", "f");
+        linker.insert_function(name, 1, SyscallFuelParams::default(), params, results);
+        Arc::new(linker)
+    };
+    let module = compile_wasmtime_module(
+        CompilationConfig::default().with_import_linker(linker(&[], &[ValType::I32])),
+        wat::parse_str(
+            r#"(module (import "env" "f" (func (result i32)))
+                (func (export "main") (result i32) call 0))"#,
         )
-        .unwrap();
-        let mut executor = WasmtimeExecutor::new(
-            with_global,
-            import_linker.clone(),
-            (),
-            answer_42,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(main_result(&mut executor), Ok(7));
+        .unwrap(),
+    )
+    .unwrap();
+    let err = WasmtimeExecutor::new(
+        module,
+        linker(&[ValType::I32], &[]),
+        (),
+        no_host,
+        None,
+        None,
+    )
+    .err()
+    .expect("the import must not resolve");
+    assert_eq!(err, TrapCode::UnknownExternalFunction);
+}
 
-        let calls_function = compile_wasmtime_module_on(
-            executor.store.engine(),
-            CompilationConfig::default().with_import_linker(import_linker),
-            wat::parse_str(
-                r#"(module (import "env" "f" (func (result i32)))
-                    (func (export "main") (result i32) call 0))"#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        executor.instantiate(&calls_function).unwrap();
-        assert_eq!(main_result(&mut executor), Ok(42));
-    }
-
-    /// A linker definition of another type than the import is `UnknownExternalFunction`, as the
-    /// linker's own resolution reported it: the module was compiled against a host function
-    /// `env.f: () -> i32` and is instantiated with a linker whose `env.f` takes an `i32`.
-    #[test]
-    fn a_definition_of_another_type_is_unknown_external_function() {
-        let module = compile_wasmtime_module(
-            CompilationConfig::default().with_import_linker(host_linker()),
-            wat::parse_str(
-                r#"(module (import "env" "f" (func (result i32)))
-                    (func (export "main") (result i32) call 0))"#,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let mut other_linker = ImportLinker::default();
-        other_linker.insert_function(
-            ImportName::new("env", "f"),
-            1,
-            SyscallFuelParams::default(),
-            &[ValType::I32],
-            &[],
-        );
-        let err = WasmtimeExecutor::new(
-            module,
-            Arc::new(other_linker),
-            (),
-            always_failing_syscall_handler,
-            None,
-            None,
-        )
-        .err()
-        .expect("the import must not resolve");
-        assert_eq!(err, TrapCode::UnknownExternalFunction);
-    }
-
-    /// Imports that get no global of their own resolve against the executor's linker whatever
-    /// their kind: a global has to match in type and mutability, a memory is left to Wasmtime's
-    /// check. Modules of the rwasm language never import these (the compiler rejects them), so a
-    /// bare module on a plain engine exercises the path.
-    #[test]
-    fn linker_globals_and_memories_resolve_by_kind() {
-        use wasmtime::{Global, GlobalType, Memory, MemoryType, Mutability, Val};
-        let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
-        let module = |wat: &str| {
-            WasmtimeModule::from(Module::new(&engine, wat::parse_str(wat).unwrap()).unwrap())
-        };
-        let mut executor = WasmtimeExecutor::new(
-            module(r#"(module (func (export "main")))"#),
-            Arc::new(ImportLinker::default()),
-            (),
-            always_failing_syscall_handler,
-            None,
-            None,
-        )
-        .unwrap();
-        let global = Global::new(
-            &mut executor.store,
-            GlobalType::new(wasmtime::ValType::I32, Mutability::Const),
-            Val::I32(5),
-        )
-        .unwrap();
-        executor
-            .linker
-            .define(&mut executor.store, "env", "g", global)
-            .unwrap();
-        let memory = Memory::new(&mut executor.store, MemoryType::new(1, None)).unwrap();
-        executor
-            .linker
-            .define(&mut executor.store, "env", "m", memory)
-            .unwrap();
-
-        executor
-            .instantiate(&module(
-                r#"(module (import "env" "g" (global i32)) (import "env" "m" (memory 1))
-                    (func (export "main") (result i32) global.get 0))"#,
-            ))
-            .unwrap();
-        assert_eq!(main_result(&mut executor), Ok(5));
-
-        // a global of another type or mutability does not resolve, nor does a function import
-        // under the name of a global
-        for wat in [
-            r#"(module (import "env" "g" (global i64)) (func (export "main")))"#,
-            r#"(module (import "env" "g" (global (mut i32))) (func (export "main")))"#,
-            r#"(module (import "env" "g" (func)) (func (export "main")))"#,
-        ] {
-            let err = executor
-                .instantiate(&module(wat))
-                .expect_err("the global must not resolve");
-            assert_eq!(
-                err.downcast_ref::<TrapCode>(),
-                Some(&TrapCode::UnknownExternalFunction),
-                "{wat}"
-            );
-        }
-        // the previous instance is still the live one
-        assert_eq!(main_result(&mut executor), Ok(5));
-    }
-
-    /// A replacement compiled without a default for imported globals does not inherit the global
-    /// the previous module defined under the same name: its import stays unresolved.
-    #[test]
-    fn a_replacement_without_a_default_does_not_inherit_a_global() {
-        let wasm = wat::parse_str(
-            r#"(module (import "env" "g" (global i32))
-                (func (export "main") (result i32) global.get 0))"#,
-        )
-        .unwrap();
-        let with_default = compile_wasmtime_module(
-            CompilationConfig::default().with_default_imported_global_value(7),
-            &wasm,
-        )
-        .unwrap();
-        let mut executor = WasmtimeExecutor::new(
-            with_default,
-            Arc::new(ImportLinker::default()),
-            (),
-            always_failing_syscall_handler,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(main_result(&mut executor), Ok(7));
-
-        // the same code under a config without a default, on the executor's engine
-        let without_default = WasmtimeModule::new(
-            compile_wasmtime_module_on(
-                executor.store.engine(),
-                CompilationConfig::default().with_default_imported_global_value(7),
-                &wasm,
-            )
-            .unwrap()
-            .into_module(),
-            &CompilationConfig::default(),
-        );
-        let err = executor
-            .instantiate(&without_default)
-            .expect_err("the global import must stay unresolved");
-        assert_eq!(
-            err.downcast_ref::<TrapCode>(),
-            Some(&TrapCode::UnknownExternalFunction)
-        );
-        // the previous instance is still the live one
-        assert_eq!(main_result(&mut executor), Ok(7));
+/// The engine has a limited number of slots for instances, and address space for as many.
+#[test]
+fn an_ended_executor_leaves_its_place() {
+    let wasm = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "main")))"#);
+    let module = compile_wasmtime_module(CompilationConfig::default(), wasm.unwrap()).unwrap();
+    let linker = Arc::new(ImportLinker::default());
+    for _ in 0..40_000 {
+        let executor =
+            WasmtimeExecutor::new(module.clone(), linker.clone(), (), no_host, None, None);
+        executor.unwrap().execute("main", &[], &mut []).unwrap();
     }
 }

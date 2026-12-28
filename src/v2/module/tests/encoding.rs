@@ -264,20 +264,6 @@ fn decoding_runs_the_module_check() {
     assert_eq!(rule, FunctionRule::RegisterOutOfRange { pc: 0, reg: 9 });
 }
 
-#[test]
-fn v1_refuses_a_v2_binary() {
-    let result = RwasmModule::new_checked(&small().encode());
-    assert!(
-        matches!(
-            result,
-            Err(bincode::error::DecodeError::Other(
-                "rwasm: not supported version"
-            ))
-        ),
-        "{result:?}"
-    );
-}
-
 /// The largest code lengths: neither their sum nor it times eight may wrap, also on a 32-bit
 /// machine.
 #[test]

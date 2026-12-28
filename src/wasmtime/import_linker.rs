@@ -24,7 +24,7 @@ fn is_numeric_type(ty: &ValType) -> bool {
 ///
 /// Each imported function becomes a Wasmtime host function that:
 /// - maps Wasmtime values to rWasm values,
-/// - invokes `invoke_runtime_handler`,
+/// - invokes the store's handler,
 /// - maps rWasm results back to Wasmtime values,
 /// - converts certain trap codes into controlled termination (`ExecutionHalted`).
 ///

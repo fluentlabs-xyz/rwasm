@@ -1,204 +1,183 @@
 use crate::{
     error::TestError,
-    import_linker::{
-        create_import_linker, testing_context_syscall_handler, TestingContext, FUNC_GET_STATE,
-    },
+    import_linker::{create_import_linker, print},
 };
 use rwasm::{
+    v2::{self, Entry, EntryType, FuelConfig, Instance, Module, Outcome, Source, WasmType},
     wasmtime::{compile_wasmtime_module, WasmtimeExecutor},
-    CompilationConfig, ExecutionEngine, FuncIdx, FuncType, ModuleParser, Opcode, RwasmInstance,
-    RwasmModule, RwasmStore, StateRouterConfig, StoreTr, TrapCode, Value,
+    CompilationConfig, ExternRef, FuncRef, StoreTr, SysFuncIdx, TrapCode, UntypedValue, Value,
+    N_DEFAULT_MAX_CODE_LEN, N_DEFAULT_MAX_MEMORY_PAGES,
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+/// The host calls so far.
+type Calls = Vec<(SysFuncIdx, Vec<Value>)>;
+
+const FUEL: u64 = 1 << 40;
+
+/// A module instantiated on the machine of v2 and on Wasmtime: every call goes to both, and has to
+/// leave the same on them.
 #[derive(Clone)]
-pub(crate) struct TestingInstanceGroup {
-    rwasm: Rc<RefCell<TestingInstanceRwasm>>,
-    wasmtime: Rc<RefCell<TestingInstanceWasmtime>>,
-    /// Extern function types
-    extern_types: HashMap<String, FuncType>,
-}
+pub(crate) struct TestingInstanceGroup(Rc<RefCell<Both>>);
 
-struct TestingInstanceRwasm {
-    store: RwasmStore<TestingContext>,
-    instance: RwasmInstance,
-    /// Extern function state values
-    extern_state: HashMap<String, u32>,
-}
-
-impl TestingInstanceRwasm {
-    fn new(
-        config: CompilationConfig,
-        wasm_binary: &[u8],
-        exports: Vec<(Box<str>, FuncIdx, FuncType)>,
-    ) -> Result<TestingInstanceRwasm, TestError> {
-        let mut extern_state = HashMap::new();
-        for (k, func_idx, _func_type) in exports.into_iter() {
-            extern_state.insert(k.to_string(), 10_000 + func_idx);
-        }
-
-        let (module, _) = RwasmModule::compile(config, wasm_binary)
-            .map_err(|err| TestError::Rwasm(err.into()))?;
-        {
-            let buffer = module.serialize();
-            let (parsed_module, bytes_read) = RwasmModule::new(&buffer);
-            assert_eq!(module, parsed_module);
-            assert_eq!(buffer[bytes_read..].len(), 0);
-        }
-        println!("rwasm module: {}", module);
-
-        let import_linker = create_import_linker();
-        let engine = ExecutionEngine::new();
-        let mut store = RwasmStore::new(
-            import_linker.clone(),
-            TestingContext::default(),
-            testing_context_syscall_handler,
-            Some(u64::MAX),
-            None,
-        );
-        let instance = import_linker.instantiate(&mut store, engine, module)?;
-        Ok(TestingInstanceRwasm {
-            store,
-            instance,
-            extern_state,
-        })
-    }
-
-    fn execute(
-        &mut self,
-        func_name: &str,
-        params: &[Value],
-        result: &mut [Value],
-    ) -> anyhow::Result<Option<u64>, TrapCode> {
-        // Update the state based on the function name (state router)
-        let Some(state) = self.extern_state.get(func_name).copied() else {
-            unreachable!("missing state for exported function: {}", func_name);
-        };
-        self.store.data_mut().state = state;
-        // Invoke the function
-        let fuel_before = self.store.remaining_fuel();
-        self.instance.execute(&mut self.store, params, result)?;
-        let fuel_after = self.store.remaining_fuel();
-        Ok(fuel_after.map(|fuel_after| fuel_before.unwrap() - fuel_after))
-    }
-}
-
-struct TestingInstanceWasmtime {
-    store: WasmtimeExecutor<TestingContext>,
-}
-
-impl TestingInstanceWasmtime {
-    fn new(
-        config: CompilationConfig,
-        wasm_binary: &[u8],
-    ) -> Result<TestingInstanceWasmtime, TestError> {
-        let import_linker = create_import_linker();
-        let module = compile_wasmtime_module(config, wasm_binary).unwrap();
-        let store = WasmtimeExecutor::<TestingContext>::new(
-            module.clone(),
-            import_linker.clone(),
-            TestingContext::default(),
-            testing_context_syscall_handler,
-            Some(u64::MAX),
-            None,
-        )?;
-        Ok(TestingInstanceWasmtime { store })
-    }
-
-    fn execute(
-        &mut self,
-        func_name: &str,
-        params: &[Value],
-        result: &mut [Value],
-    ) -> anyhow::Result<Option<u64>, TrapCode> {
-        let fuel_before = self.store.remaining_fuel();
-        self.store.execute(func_name, params, result)?;
-        let fuel_after = self.store.remaining_fuel();
-        Ok(fuel_after.map(|fuel_after| fuel_before.unwrap() - fuel_after))
-    }
+struct Both {
+    v2: Instance<Calls>,
+    compiled: WasmtimeExecutor<Calls>,
+    /// The functions that it exports, each at its place among the entries of the module.
+    functions: HashMap<String, (usize, Vec<WasmType>)>,
 }
 
 impl TestingInstanceGroup {
-    pub(crate) fn new(wasm_binary: &[u8]) -> Result<Self, TestError> {
-        let import_linker = create_import_linker();
-
+    pub(crate) fn new(wasm: &[u8]) -> Result<Self, TestError> {
+        let linker = create_import_linker();
         let config = CompilationConfig::default()
-            .with_import_linker(import_linker)
-            .with_allow_malformed_entrypoint_func_type(true)
+            .with_consume_fuel(true)
             .with_builtins_consume_fuel(true)
-            .with_default_imported_global_value(666.into())
-            .with_allow_func_ref_function_types(true)
-            .with_consume_fuel(true)
-            .with_allow_start_section(true);
-
-        // Extract all exports first to calculate rwasm config
-        let mut states = Vec::<(Box<str>, u32)>::new();
-        let mut extern_types = HashMap::new();
-        let exports = ModuleParser::parse_function_exports(config.clone(), wasm_binary)?;
-        for (k, func_idx, func_type) in exports.iter() {
-            states.push((k.clone(), 10_000 + func_idx));
-            extern_types.insert(k.to_string(), func_type.clone());
-        }
-        let config = config
-            .with_state_router(StateRouterConfig {
-                states: states.into(),
-                opcode: Some(Opcode::Call(FUNC_GET_STATE)),
-            })
-            .with_consume_fuel(true)
-            .with_consume_fuel_for_params_and_locals(false)
-            // wasmtime has different fuel consumption for bulk ops
-            .with_consume_fuel_for_bulk_ops(false);
-
-        let rwasm = TestingInstanceRwasm::new(config.clone(), wasm_binary, exports)?;
-        let wasmtime = TestingInstanceWasmtime::new(config, wasm_binary)?;
-
-        Ok(Self {
-            rwasm: Rc::new(RefCell::new(rwasm)),
-            wasmtime: Rc::new(RefCell::new(wasmtime)),
-            extern_types,
-        })
-    }
-
-    pub(crate) fn execute(
-        &self,
-        func_name: &str,
-        params: &[Value],
-    ) -> Result<Vec<Value>, TestError> {
-        let Some(func_type) = self.extern_types.get(func_name) else {
-            unreachable!("missing func type for function: {}", func_name)
+            .with_import_linker(linker.clone());
+        let fuel = FuelConfig {
+            host_schedules: true,
+            ..FuelConfig::default()
         };
-        // Execute rwasm
-        let mut rwasm_result = vec![];
-        for val_type in func_type.results() {
-            rwasm_result.push(Value::default(*val_type));
-        }
-        let mut instance = self.rwasm.borrow_mut();
-        let res1 = instance.execute(func_name, params, &mut rwasm_result);
-        drop(instance);
-        // Execute wasmtime
-        let mut wasmtime_result = rwasm_result.clone();
-        let mut instance = self.wasmtime.borrow_mut();
-        let res2 = instance.execute(func_name, params, &mut wasmtime_result);
-        drop(instance);
-        // Make sure that both executions agree on success or trap and consume
-        // the same fuel.
-        assert_eq!(res1, res2);
-        // If the result is trap code, then return it
-        res1?;
-        res2?;
-        // Compare output results
-        assert_eq!(rwasm_result.len(), wasmtime_result.len());
-        for (left, right) in rwasm_result.iter().zip(wasmtime_result.iter()) {
-            match (left, right) {
-                // A special cases for NaN comparison (NaN != NaN)
-                (Value::F64(left), Value::F64(right))
-                    if left.to_float().is_nan() && right.to_float().is_nan() => {}
-                (Value::F32(left), Value::F32(right))
-                    if left.to_float().is_nan() && right.to_float().is_nan() => {}
-                // A case for other comparisons
-                _ => assert_eq!(left, right),
+        let compiled = compile_wasmtime_module(config, wasm)?;
+        let functions: Vec<_> = compiled
+            .module()
+            .exports()
+            .filter_map(|export| {
+                let ty = export.ty().func()?.clone();
+                let params: Vec<_> = ty.params().map(|ty| wasm_type(&format!("{ty}"))).collect();
+                let results: Vec<_> = ty.results().map(|ty| wasm_type(&format!("{ty}"))).collect();
+                Some((export.name().to_owned(), params, results))
+            })
+            .collect();
+        let types: Vec<[EntryType; 1]> = functions
+            .iter()
+            .map(|(_, params, results)| [(&params[..], &results[..])])
+            .collect();
+        let entries: Vec<(&str, &[EntryType])> = functions
+            .iter()
+            .zip(&types)
+            .map(|((name, ..), ty)| (&name[..], &ty[..]))
+            .collect();
+        let module = Module::compile(
+            wasm,
+            Entry::Typed(&entries),
+            N_DEFAULT_MAX_MEMORY_PAGES,
+            N_DEFAULT_MAX_CODE_LEN,
+            &linker,
+            Some(fuel),
+            Source::LeftOut,
+        );
+        let module = module.expect("the other compiler takes it");
+        let v2 = Instance::with_fuel_limit(
+            Module::decode(&module.bytes).expect("it decodes"),
+            Calls::new(),
+            |caller, id, params, _| print(caller.data_mut(), id, params),
+            Some(FUEL),
+        );
+        let compiled = WasmtimeExecutor::new(
+            compiled,
+            linker,
+            Calls::new(),
+            |caller, id, params, _| print(caller.data_mut(), id, params),
+            Some(FUEL),
+            None,
+        );
+        let (v2, compiled) = match (v2, compiled) {
+            (Ok(v2), Ok(compiled)) => (v2, compiled),
+            (Err(v2::Error::Instantiation { code, .. }), Err(other)) => {
+                assert_eq!(code, other);
+                return Err(code.into());
             }
-        }
-        Ok(rwasm_result)
+            (v2, compiled) => panic!("v2 {:?}, Wasmtime {:?}", v2.err(), compiled.err()),
+        };
+        let functions = functions
+            .into_iter()
+            .enumerate()
+            .map(|(entry, (name, _, results))| (name, (entry, results)))
+            .collect();
+        Ok(Self(Rc::new(RefCell::new(Both {
+            v2,
+            compiled,
+            functions,
+        }))))
     }
+
+    pub(crate) fn execute(&self, name: &str, params: &[Value]) -> Result<Vec<Value>, TestError> {
+        Ok(self.0.borrow_mut().execute(name, params)?)
+    }
+}
+
+impl Both {
+    fn execute(&mut self, name: &str, params: &[Value]) -> Result<Vec<Value>, TrapCode> {
+        let (entry, types) = &self.functions[name];
+        let words_in: Vec<_> = params.iter().flat_map(words).collect();
+        // as many words as any of the types has, each a zero
+        let mut results = typed(&vec![UntypedValue::default(); 2 * types.len()], types);
+        let mut words_out: Vec<_> = results.iter().flat_map(words).collect();
+        let v2 = match self.v2.execute(*entry, &words_in, &mut words_out) {
+            Ok(Outcome::Ended) => Ok(typed(&words_out, types)),
+            Err(v2::Error::Trap(code)) => Err(code),
+            other => panic!("{name}: {other:?}"),
+        };
+        let compiled = self.compiled.execute(name, params, &mut results);
+        let compiled = compiled.map(|()| results);
+        // floats by their bits
+        let bits = |end: &Result<Vec<Value>, _>| {
+            let words = |values: &Vec<Value>| values.iter().flat_map(words).collect::<Vec<_>>();
+            end.as_ref().map(words).map_err(|code: &TrapCode| *code)
+        };
+        assert_eq!(bits(&v2), bits(&compiled), "{name} of {params:?}");
+        assert_eq!(
+            self.v2.fuel_remaining(),
+            self.compiled.remaining_fuel(),
+            "{name} of {params:?}: fuel"
+        );
+        assert_eq!(self.v2.data(), self.compiled.data(), "{name}: host calls");
+        // without an export there is none
+        let memory = self.compiled.snapshot_memory().unwrap_or_default();
+        assert!(
+            memory.is_empty() || memory == self.v2.memory(),
+            "{name} of {params:?}: memory"
+        );
+        v2
+    }
+}
+
+fn wasm_type(name: &str) -> WasmType {
+    match name {
+        "i32" => WasmType::I32,
+        "i64" => WasmType::I64,
+        "f32" => WasmType::F32,
+        "f64" => WasmType::F64,
+        "funcref" | "(ref null func)" => WasmType::FuncRef,
+        "externref" | "(ref null extern)" => WasmType::ExternRef,
+        other => panic!("rWasm has no type {other}"),
+    }
+}
+
+/// A value as the words of v2, the low one first.
+fn words(value: &Value) -> Vec<UntypedValue> {
+    let two = |bits: u64| vec![(bits as u32).into(), ((bits >> 32) as u32).into()];
+    match value {
+        Value::I32(value) => vec![(*value).into()],
+        Value::I64(value) => two(*value as u64),
+        Value::F32(value) => vec![value.to_bits().into()],
+        Value::F64(value) => two(value.to_bits()),
+        Value::FuncRef(value) => vec![value.resolve_index().into()],
+        Value::ExternRef(value) => vec![value.resolve_index().into()],
+    }
+}
+
+fn typed(words: &[UntypedValue], types: &[WasmType]) -> Vec<Value> {
+    let mut words = words.iter().map(|word| word.to_bits());
+    let mut word = || words.next().expect("each result has its words");
+    let values = types.iter().map(|ty| match ty {
+        WasmType::I32 => Value::I32(word() as i32),
+        WasmType::F32 => Value::F32(word().into()),
+        WasmType::I64 => Value::I64((u64::from(word()) | u64::from(word()) << 32) as i64),
+        WasmType::F64 => Value::F64((u64::from(word()) | u64::from(word()) << 32).into()),
+        WasmType::FuncRef => Value::FuncRef(FuncRef::new(word())),
+        WasmType::ExternRef => Value::ExternRef(ExternRef::new(word())),
+    });
+    values.collect()
 }

@@ -1,7 +1,7 @@
 //! An mmap-backed pool of linear-memory slots (FLU-1501).
 //!
 //! A [`MemorySlot`] is one anonymous, private, read-write mapping of the whole address range a
-//! store may ever grow its memory to (`slot_pages` Wasm pages). The mapping is reserved once and
+//! memory may ever grow to (`slot_pages` Wasm pages). The mapping is reserved once and
 //! never zeroed by hand: the kernel hands out demand-zero pages on first touch, so an instance
 //! that declares 1 MiB of shadow stack and touches 8 KiB of it commits two host pages, not 256.
 //!
@@ -118,7 +118,7 @@ pub struct ResetStats {
 #[derive(Debug, Clone)]
 pub struct MemoryPoolConfig {
     /// Capacity of every slot, in Wasm pages. The pool serves a memory only if a slot holds its
-    /// whole page cap: a store that allows more pages than this keeps its `Vec` memory (see
+    /// whole page cap: one that may have more pages than this is a `Vec` memory (see
     /// [`MemoryPool::lease_for`]), because a slot it could outgrow would fail a `memory.grow`
     /// that the `Vec` memory and the Wasmtime backend both serve. More than 65536 pages, the
     /// largest Wasm memory, is a slot that never maps (see [`MemorySlot::reserve`]).
@@ -185,10 +185,10 @@ pub struct MemoryPoolStats {
     /// Leases handed out.
     pub leases: AtomicU64,
     /// Leases declined because a slot cannot hold the requested page cap
-    /// ([`MemoryPool::lease_for`]); the store ran those instances on a `Vec` memory.
+    /// ([`MemoryPool::lease_for`]); those instances ran on a `Vec` memory.
     pub leases_declined: AtomicU64,
     /// Leases that failed because a new slot could not be mapped, or was refused as larger than
-    /// any Wasm memory; the store ran those instances on a `Vec` memory as well.
+    /// any Wasm memory; those instances ran on a `Vec` memory as well.
     pub map_failures: AtomicU64,
     /// Slots mapped because the free list was empty.
     pub slots_reserved: AtomicU64,
@@ -716,7 +716,7 @@ struct PoolInner {
     last_reset: Mutex<Option<ResetStats>>,
 }
 
-/// A pool of reset [`MemorySlot`]s shared by the stores of a host.
+/// A pool of reset [`MemorySlot`]s shared by the instances of a host.
 ///
 /// Cloning shares the pool. Leasing pops a free slot or reserves a new one; the pool never
 /// limits the number of slots in flight, that is the host's job (Fluentbase bounds the memory

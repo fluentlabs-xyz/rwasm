@@ -1,3 +1,4 @@
+mod constant;
 mod fuel;
 mod function;
 mod operator;
@@ -5,7 +6,6 @@ mod operator;
 mod tests;
 
 use crate::{
-    compiler::compiled_expr::CompiledExpr,
     v2::{
         module::{
             reference, Body, Compiled, DataSegment, Entry, EntryType, Import, Memory, Parts,
@@ -13,8 +13,8 @@ use crate::{
         },
         Error, FuelConfig, HostSchedule, Instruction, Metering, Module, ValueType, WasmType,
     },
-    CompilationConfig, FuncRef, ImportLinker, ImportName, TrapCode, N_BYTES_PER_MEMORY_PAGE,
-    N_MAX_ALLOWED_MEMORY_PAGES, N_MAX_TABLE_SIZE,
+    ImportLinker, ImportName, TrapCode, N_BYTES_PER_MEMORY_PAGE, N_MAX_ALLOWED_MEMORY_PAGES,
+    N_MAX_TABLE_SIZE,
 };
 use alloc::{borrow::ToOwned, format, vec, vec::Vec};
 use function::FunctionTranslator;
@@ -23,11 +23,35 @@ use wasmparser::{
     ConstExpr, DataKind, DataSectionReader, ElementItems, ElementKind, ElementSectionReader,
     ExternalKind, FuncToValidate, FuncType, FuncValidatorAllocations, GlobalSectionReader,
     ImportSectionReader, MemorySectionReader, Parser, Payload, TableInit, TableSectionReader,
-    TypeRef, TypeSectionReader, ValType, ValidPayload, Validator,
+    TypeRef, TypeSectionReader, ValType, ValidPayload, Validator, WasmFeatures,
 };
 
 /// The most types that a module declares, equal ones counted each.
 pub const MAX_TYPES: u32 = 4096;
+
+/// The language of rWasm: the Wasm features that a module can use.
+///
+/// The set is an explicit union of flags, never derived from `WasmFeatures::default()`, so that a
+/// `wasmparser` which adds a proposal or turns one on by default leaves it off here. A proposal
+/// comes with its operators in the compiler and in the configuration of the Wasmtime engine.
+pub fn wasm_features() -> WasmFeatures {
+    // `REFERENCE_TYPES` carries the overlong `call_indirect` table-index encoding
+    // (`CALL_INDIRECT_OVERLONG`) and `BULK_MEMORY` the `memory.copy`/`memory.fill` subset
+    // (`BULK_MEMORY_OPT`), as in wasmparser's own sets.
+    WasmFeatures::MUTABLE_GLOBAL
+        | WasmFeatures::SATURATING_FLOAT_TO_INT
+        | WasmFeatures::SIGN_EXTENSION
+        | WasmFeatures::MULTI_VALUE
+        | WasmFeatures::BULK_MEMORY
+        | WasmFeatures::REFERENCE_TYPES
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::WIDE_ARITHMETIC
+        // Not proposals: a module can move floats, and `GC_TYPES` is the validator's gate for
+        // `externref` (GC instructions and types stay behind `GC`, which is off).
+        | WasmFeatures::FLOATS
+        | WasmFeatures::GC_TYPES
+}
 
 /// The custom section with what a deployment hands to the constructor of the contract.
 const CONSTRUCTOR_PARAMS_SECTION: &str = "input";
@@ -36,7 +60,7 @@ const CONSTRUCTOR_PARAMS_SECTION: &str = "input";
 /// of them.
 const MAX_JOINED: usize = 1 << 16;
 
-/// Validates `wasm` with v1's feature set, rejects anything outside the v2 subset, and
+/// Validates `wasm` with [`wasm_features`], rejects anything outside the v2 subset, and
 /// translates every function into at most `code_limit` instructions in all; `import_linker`
 /// resolves the imported ones, and one that is exported for the `entry` gets a function around it.
 /// With `fuel` the module charges for what it runs.
@@ -49,7 +73,7 @@ pub(crate) fn compile(
     fuel: Option<FuelConfig>,
     source: Source,
 ) -> Result<Compiled, Error> {
-    let features = CompilationConfig::default().wasm_features();
+    let features = wasm_features();
     let mut validator = Validator::new_with_features(features);
     let mut parser = Parser::new(0);
     parser.set_features(features);
@@ -217,8 +241,8 @@ fn slots(entry: Entry<'_>) -> Vec<Slot<'_>> {
     }
 }
 
-/// A function that is no more than a call of the import: what v1 has for each of them, so nothing
-/// is charged here.
+/// A function that is no more than a call of the import. The call is the host's, so nothing is
+/// charged here.
 fn around_import(parts: &Parts, import: u32) -> Body {
     let signature = parts.imports[import as usize].signature;
     Body {
@@ -292,9 +316,6 @@ impl Declarations {
             };
             if !entity.matches_func_type(&self.types[ty as usize]) {
                 return Err(Error::ImportTypeMismatch(name));
-            }
-            if entity.intrinsic.is_some() {
-                return Err(Error::Unsupported("imports the linker marks intrinsic"));
             }
             let signature = self.signature_of_type(ty);
             let types = &self.signatures[signature as usize];
@@ -404,13 +425,8 @@ fn register_type(ty: ValType) -> Result<ValueType, Error> {
 
 /// The bits of a constant expression; an i32 is sign-extended.
 ///
-/// Validation lets only an imported global into one, and the subset has none, so no expression
-/// needs a value from outside itself.
 fn evaluate(expr: ConstExpr) -> Result<u64, Error> {
-    let function = |index| Some(FuncRef::new(reference(index)));
-    CompiledExpr::new(expr)
-        .ok()
-        .and_then(|expr| expr.eval_with_context(|_| None, function))
+    constant::evaluate(expr, reference)
         .map(|value| value as u64)
         .ok_or(Error::Unsupported("this constant expression"))
 }
@@ -486,7 +502,7 @@ fn read_elements(section: &ElementSectionReader, parts: &mut Parts) -> Result<()
                 parts.element_segments.push(Segment::passive(references));
                 continue;
             }
-            // v1 keeps nothing of one, its length included
+            // nothing is kept of one, its length included
             ElementKind::Declared => {
                 parts.element_segments.push(Segment::default());
                 continue;

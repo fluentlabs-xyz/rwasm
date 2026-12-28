@@ -9,11 +9,6 @@ use wasmtime::Trap;
 /// - Otherwise the error is treated as an illegal opcode (fallback).
 pub(super) fn map_wasmtime_error(err: wasmtime::Error) -> TrapCode {
     if let Some(trap) = err.downcast_ref::<Trap>() {
-        #[cfg(feature = "debug-print")]
-        eprintln!("wasmtime trap: {:?}", trap);
-
-        // Map Wasmtime trap codes into rWasm trap codes.
-        use wasmtime::Trap;
         match trap {
             Trap::StackOverflow => TrapCode::StackOverflow,
             Trap::MemoryOutOfBounds => TrapCode::MemoryOutOfBounds,
@@ -35,9 +30,6 @@ pub(super) fn map_wasmtime_error(err: wasmtime::Error) -> TrapCode {
         // Our own trap code was propagated through Wasmtime; pass it through.
         *trap
     } else {
-        #[cfg(feature = "debug-print")]
-        eprintln!("wasmtime: unknown error: {:?}", err);
-
         // TODO(dmitry123): Decide which trap code is the best fallback for unknown Wasmtime errors.
         TrapCode::IllegalOpcode
     }

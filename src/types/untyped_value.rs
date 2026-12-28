@@ -1,29 +1,19 @@
-use crate::{
-    ArithmeticOps, ExtendInto, Float, Integer, LittleEndianConvert, LoadInto, SignExtendFrom,
-    StoreFrom, TrapCode, TruncateSaturateInto, TryTruncateInto, WrapInto, F32, F64,
-};
-use bincode::{Decode, Encode};
+use crate::{ArithmeticOps, Integer, SignExtendFrom, TrapCode, F32, F64};
 use core::{
     fmt::{self, Display, Formatter},
-    ops::{Neg, Shl, Shr},
+    ops::{Shl, Shr},
 };
 
-/// An untyped value: one 32-bit slot of the rwasm value stack.
+/// An untyped value: one 32-bit register.
 ///
-/// Provides a dense and simple interface to all functional Wasm operations on 32-bit values.
-///
-/// rwasm is a 32-bit word machine. An `i64` or `f64` occupies two slots (see
-/// [`crate::I64ValueSplit`]), so this type never holds a 64-bit value on its own. There is
-/// deliberately no `From<u64>` or `From<usize>`: a conversion that silently kept the low limb of a
-/// 64-bit value would be a consensus-critical truncation. The `From<i64>`, `From<f64>` and
-/// `From<F64>` impls do keep only the low 32 bits; they serve the legacy single-limb helpers and
-/// call sites that carry a 32-bit value inside a wider integer, and a caller must never hand them
-/// a value that does not fit.
-#[derive(Debug, Copy, Clone, Default, Hash, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+/// rWasm is a 32-bit word machine. An `i64` or `f64` occupies two registers, the low half in the
+/// first, so this type never holds a 64-bit value on its own and nothing 64 bits wide converts into
+/// it: a conversion that silently kept the low half would be a consensus-critical truncation.
+#[derive(Debug, Copy, Clone, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(transparent)]
 pub struct UntypedValue {
-    /// The 32 bits of the slot; `i32`/`f32` values in full, one limb of an `i64`/`f64`.
+    /// The 32 bits of the register; `i32`/`f32` values in full, one limb of an `i64`/`f64`.
     bits: u32,
 }
 
@@ -107,7 +97,6 @@ impl_from_signed_prim!(
     i8 as u8,
     i16 as u16,
     i32 as u32,
-    i64 as u64,
 );
 
 macro_rules! impl_from_float {
@@ -123,7 +112,7 @@ macro_rules! impl_from_float {
         )*
     };
 }
-impl_from_float!(f32, f64, F32, F64);
+impl_from_float!(f32, F32);
 
 macro_rules! op {
     ( $operator:tt ) => {{
@@ -131,393 +120,7 @@ macro_rules! op {
     }};
 }
 
-/// Calculates the effective address of a linear memory access.
-///
-/// # Errors
-///
-/// If the resulting effective address overflows.
-fn effective_address(address: u32, offset: u32) -> Result<usize, TrapCode> {
-    offset
-        .checked_add(address)
-        .map(|address| address as usize)
-        .ok_or(TrapCode::MemoryOutOfBounds)
-}
-
 impl UntypedValue {
-    /// Executes a generic `T.loadN_[s|u]` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    fn load_extend<T, U>(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode>
-    where
-        T: Into<Self>,
-        U: LittleEndianConvert + ExtendInto<T>,
-    {
-        let raw_address = u32::from(address);
-        let address = effective_address(raw_address, offset)?;
-        let mut buffer = <<U as LittleEndianConvert>::Bytes as Default>::default();
-        buffer.load_into(memory, address)?;
-        let value: Self = <U as LittleEndianConvert>::from_le_bytes(buffer)
-            .extend_into()
-            .into();
-        Ok(value)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn load_typed<U>(memory: &[u8], raw_address: u32, offset: u32) -> Result<U, TrapCode>
-    where
-        U: LittleEndianConvert,
-    {
-        let address = effective_address(raw_address, offset)?;
-        let mut buffer = <<U as LittleEndianConvert>::Bytes as Default>::default();
-        buffer.load_into(memory, address)?;
-        let value = <U as LittleEndianConvert>::from_le_bytes(buffer);
-        Ok(value)
-    }
-
-    /// Executes a generic `T.load` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub(crate) fn load<T>(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode>
-    where
-        T: LittleEndianConvert + ExtendInto<T> + Into<Self>,
-    {
-        Self::load_extend::<T, T>(memory, address, offset)
-    }
-
-    /// Executes the `i32.load` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i32_load(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load::<i32>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load::<i64>(memory, address, offset)
-    }
-
-    /// Executes the `f32.load` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn f32_load(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load::<F32>(memory, address, offset)
-    }
-
-    /// Executes the `f64.load` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn f64_load(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load::<F64>(memory, address, offset)
-    }
-
-    /// Executes the `i32.load8_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i32_load8_s(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i32, i8>(memory, address, offset)
-    }
-
-    /// Executes the `i32.load8_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i32_load8_u(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i32, u8>(memory, address, offset)
-    }
-
-    /// Executes the `i32.load16_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i32_load16_s(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i32, i16>(memory, address, offset)
-    }
-
-    /// Executes the `i32.load16_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i32_load16_u(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i32, u16>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load8_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load8_s(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, i8>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load8_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load8_u(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, u8>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load16_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load16_s(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, i16>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load16_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load16_u(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, u16>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load32_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load32_s(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, i32>(memory, address, offset)
-    }
-
-    /// Executes the `i64.load32_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` loads out of bounds from `memory`.
-    pub fn i64_load32_u(memory: &[u8], address: Self, offset: u32) -> Result<Self, TrapCode> {
-        Self::load_extend::<i64, u32>(memory, address, offset)
-    }
-
-    /// Executes a generic `T.store[N]` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    fn store_wrap<T, U>(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode>
-    where
-        T: From<Self> + WrapInto<U>,
-        U: LittleEndianConvert,
-    {
-        let raw_address = u32::from(address);
-        let address = effective_address(raw_address, offset)?;
-        let wrapped = T::from(value).wrap_into();
-        let buffer = <U as LittleEndianConvert>::into_le_bytes(wrapped);
-        buffer.store_from(memory, address)?;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn store_typed<U>(
-        memory: &mut [u8],
-        raw_address: u32,
-        offset: u32,
-        value: U,
-    ) -> Result<(), TrapCode>
-    where
-        U: LittleEndianConvert,
-    {
-        let address = effective_address(raw_address, offset)?;
-        let buffer = <U as LittleEndianConvert>::into_le_bytes(value);
-        buffer.store_from(memory, address)?;
-        Ok(())
-    }
-
-    /// Executes a generic `T.store` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    fn store<T>(memory: &mut [u8], address: Self, offset: u32, value: Self) -> Result<(), TrapCode>
-    where
-        T: From<Self> + WrapInto<T> + LittleEndianConvert,
-    {
-        Self::store_wrap::<T, T>(memory, address, offset, value)
-    }
-
-    /// Executes the `i32.store` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i32_store(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store::<i32>(memory, address, offset, value)
-    }
-
-    /// Executes the `i64.store` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i64_store(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store::<i64>(memory, address, offset, value)
-    }
-
-    /// Executes the `f32.store` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn f32_store(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store::<F32>(memory, address, offset, value)
-    }
-
-    /// Executes the `f64.store` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn f64_store(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store::<F64>(memory, address, offset, value)
-    }
-
-    /// Executes the `i32.store8` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i32_store8(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store_wrap::<i32, i8>(memory, address, offset, value)
-    }
-
-    /// Executes the `i32.store16` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i32_store16(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store_wrap::<i32, i16>(memory, address, offset, value)
-    }
-
-    /// Executes the `i64.store8` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i64_store8(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store_wrap::<i64, i8>(memory, address, offset, value)
-    }
-
-    /// Executes the `i64.store16` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i64_store16(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store_wrap::<i64, i16>(memory, address, offset, value)
-    }
-
-    /// Executes the `i64.store32` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `address + offset` overflows.
-    /// - If `address + offset` stores out of bounds from `memory`.
-    pub fn i64_store32(
-        memory: &mut [u8],
-        address: Self,
-        offset: u32,
-        value: Self,
-    ) -> Result<(), TrapCode> {
-        Self::store_wrap::<i64, i32>(memory, address, offset, value)
-    }
-
     /// Execute an infallible generic operation on `T` that returns an `R`.
     fn execute_unary<T, R>(self, op: fn(T) -> R) -> Self
     where
@@ -525,15 +128,6 @@ impl UntypedValue {
         R: Into<Self>,
     {
         op(T::from(self)).into()
-    }
-
-    /// Execute an infallible generic operation on `T` that returns an `R`.
-    fn try_execute_unary<T, R>(self, op: fn(T) -> Result<R, TrapCode>) -> Result<Self, TrapCode>
-    where
-        T: From<Self>,
-        R: Into<Self>,
-    {
-        op(T::from(self)).map(Into::into)
     }
 
     /// Execute an infallible generic operation on `T` that returns an `R`.
@@ -563,19 +157,9 @@ impl UntypedValue {
         self.execute_binary(rhs, <i32 as ArithmeticOps<i32>>::add)
     }
 
-    /// Execute `i64.add` Wasm operation.
-    pub fn i64_add(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <i64 as ArithmeticOps<i64>>::add)
-    }
-
     /// Execute `i32.sub` Wasm operation.
     pub fn i32_sub(self, rhs: Self) -> Self {
         self.execute_binary(rhs, <i32 as ArithmeticOps<i32>>::sub)
-    }
-
-    /// Execute `i64.sub` Wasm operation.
-    pub fn i64_sub(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <i64 as ArithmeticOps<i64>>::sub)
     }
 
     /// Execute `i32.mul` Wasm operation.
@@ -688,29 +272,9 @@ impl UntypedValue {
         self.execute_binary::<i32, bool>(rhs, op!(==))
     }
 
-    /// Execute `f32.eq` Wasm operation.
-    pub fn f32_eq(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(==))
-    }
-
-    /// Execute `f64.eq` Wasm operation.
-    pub fn f64_eq(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(==))
-    }
-
     /// Execute `i32.ne` Wasm operation.
     pub fn i32_ne(self, rhs: Self) -> Self {
         self.execute_binary::<i32, bool>(rhs, op!(!=))
-    }
-
-    /// Execute `f32.ne` Wasm operation.
-    pub fn f32_ne(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(!=))
-    }
-
-    /// Execute `f64.ne` Wasm operation.
-    pub fn f64_ne(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(!=))
     }
 
     /// Execute `i32.lt_s` Wasm operation.
@@ -723,16 +287,6 @@ impl UntypedValue {
         self.execute_binary::<u32, bool>(rhs, op!(<))
     }
 
-    /// Execute `f32.lt` Wasm operation.
-    pub fn f32_lt(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(<))
-    }
-
-    /// Execute `f64.lt` Wasm operation.
-    pub fn f64_lt(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(<))
-    }
-
     /// Execute `i32.le_s` Wasm operation.
     pub fn i32_le_s(self, rhs: Self) -> Self {
         self.execute_binary::<i32, bool>(rhs, op!(<=))
@@ -741,16 +295,6 @@ impl UntypedValue {
     /// Execute `i32.le_u` Wasm operation.
     pub fn i32_le_u(self, rhs: Self) -> Self {
         self.execute_binary::<u32, bool>(rhs, op!(<=))
-    }
-
-    /// Execute `f32.le` Wasm operation.
-    pub fn f32_le(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(<=))
-    }
-
-    /// Execute `f64.le` Wasm operation.
-    pub fn f64_le(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(<=))
     }
 
     /// Execute `i32.gt_s` Wasm operation.
@@ -763,16 +307,6 @@ impl UntypedValue {
         self.execute_binary::<u32, bool>(rhs, op!(>))
     }
 
-    /// Execute `f32.gt` Wasm operation.
-    pub fn f32_gt(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(>))
-    }
-
-    /// Execute `f64.gt` Wasm operation.
-    pub fn f64_gt(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(>))
-    }
-
     /// Execute `i32.ge_s` Wasm operation.
     pub fn i32_ge_s(self, rhs: Self) -> Self {
         self.execute_binary::<i32, bool>(rhs, op!(>=))
@@ -781,168 +315,6 @@ impl UntypedValue {
     /// Execute `i32.ge_u` Wasm operation.
     pub fn i32_ge_u(self, rhs: Self) -> Self {
         self.execute_binary::<u32, bool>(rhs, op!(>=))
-    }
-
-    /// Execute `f32.ge` Wasm operation.
-    pub fn f32_ge(self, rhs: Self) -> Self {
-        self.execute_binary::<F32, bool>(rhs, op!(>=))
-    }
-
-    /// Execute `f64.ge` Wasm operation.
-    pub fn f64_ge(self, rhs: Self) -> Self {
-        self.execute_binary::<F64, bool>(rhs, op!(>=))
-    }
-
-    /// Execute `f32.abs` Wasm operation.
-    pub fn f32_abs(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::abs)
-    }
-
-    /// Execute `f32.neg` Wasm operation.
-    pub fn f32_neg(self) -> Self {
-        self.execute_unary(<F32 as Neg>::neg)
-    }
-
-    /// Execute `f32.ceil` Wasm operation.
-    pub fn f32_ceil(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::ceil)
-    }
-
-    /// Execute `f32.floor` Wasm operation.
-    pub fn f32_floor(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::floor)
-    }
-
-    /// Execute `f32.trunc` Wasm operation.
-    pub fn f32_trunc(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::trunc)
-    }
-
-    /// Execute `f32.nearest` Wasm operation.
-    pub fn f32_nearest(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::nearest)
-    }
-
-    /// Execute `f32.sqrt` Wasm operation.
-    pub fn f32_sqrt(self) -> Self {
-        self.execute_unary(<F32 as Float<F32>>::sqrt)
-    }
-
-    /// Execute `f32.min` Wasm operation.
-    pub fn f32_min(self, other: Self) -> Self {
-        self.execute_binary(other, <F32 as Float<F32>>::min)
-    }
-
-    /// Execute `f32.max` Wasm operation.
-    pub fn f32_max(self, other: Self) -> Self {
-        self.execute_binary(other, <F32 as Float<F32>>::max)
-    }
-
-    /// Execute `f32.copysign` Wasm operation.
-    pub fn f32_copysign(self, other: Self) -> Self {
-        self.execute_binary(other, <F32 as Float<F32>>::copysign)
-    }
-
-    /// Execute `f64.abs` Wasm operation.
-    pub fn f64_abs(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::abs)
-    }
-
-    /// Execute `f64.neg` Wasm operation.
-    pub fn f64_neg(self) -> Self {
-        self.execute_unary(<F64 as Neg>::neg)
-    }
-
-    /// Execute `f64.ceil` Wasm operation.
-    pub fn f64_ceil(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::ceil)
-    }
-
-    /// Execute `f64.floor` Wasm operation.
-    pub fn f64_floor(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::floor)
-    }
-
-    /// Execute `f64.trunc` Wasm operation.
-    pub fn f64_trunc(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::trunc)
-    }
-
-    /// Execute `f64.nearest` Wasm operation.
-    pub fn f64_nearest(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::nearest)
-    }
-
-    /// Execute `f64.sqrt` Wasm operation.
-    pub fn f64_sqrt(self) -> Self {
-        self.execute_unary(<F64 as Float<F64>>::sqrt)
-    }
-
-    /// Execute `f32.add` Wasm operation.
-    pub fn f32_add(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <F32 as ArithmeticOps<F32>>::add)
-    }
-
-    /// Execute `f32.sub` Wasm operation.
-    pub fn f32_sub(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <F32 as ArithmeticOps<F32>>::sub)
-    }
-
-    /// Execute `f32.mul` Wasm operation.
-    pub fn f32_mul(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <F32 as ArithmeticOps<F32>>::mul)
-    }
-
-    /// Execute `f32.div` Wasm operation.
-    pub fn f32_div(self, rhs: Self) -> Self {
-        self.execute_binary(rhs, <F32 as Float<F32>>::div)
-    }
-
-    /// Execute `i32.wrap_i64` Wasm operation.
-    pub fn i32_wrap_i64(self) -> Self {
-        self.execute_unary(<i64 as WrapInto<i32>>::wrap_into)
-    }
-
-    /// Execute `i32.trunc_f32_s` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `self` is NaN (not a number).
-    /// - If `self` is positive or negative infinity.
-    /// - If the integer value of `self` is out of bounds of the target type.
-    ///
-    /// Read more about the failure cases in the [WebAssembly specification].
-    ///
-    /// [WebAssembly specification]:
-    /// https://webassembly.github.io/spec/core/exec/numerics.html#op-trunc-s
-    pub fn i32_trunc_f32_s(self) -> Result<Self, TrapCode> {
-        self.try_execute_unary(<F32 as TryTruncateInto<i32, TrapCode>>::try_truncate_into)
-    }
-
-    /// Execute `i32.trunc_f32_u` Wasm operation.
-    ///
-    /// # Errors
-    ///
-    /// - If `self` is NaN (not a number).
-    /// - If `self` is positive or negative infinity.
-    /// - If the integer value of `self` is out of bounds of the target type.
-    ///
-    /// Read more about the failure cases in the [WebAssembly specification].
-    ///
-    /// [WebAssembly specification]:
-    /// https://webassembly.github.io/spec/core/exec/numerics.html#op-trunc-s
-    pub fn i32_trunc_f32_u(self) -> Result<Self, TrapCode> {
-        self.try_execute_unary(<F32 as TryTruncateInto<u32, TrapCode>>::try_truncate_into)
-    }
-
-    /// Execute `f32.convert_i32_s` Wasm operation.
-    pub fn f32_convert_i32_s(self) -> Self {
-        self.execute_unary(<i32 as ExtendInto<F32>>::extend_into)
-    }
-
-    /// Execute `f32.convert_i32_u` Wasm operation.
-    pub fn f32_convert_i32_u(self) -> Self {
-        self.execute_unary(<u32 as ExtendInto<F32>>::extend_into)
     }
 
     /// Execute `i32.extend8_s` Wasm operation.
@@ -954,16 +326,6 @@ impl UntypedValue {
     pub fn i32_extend16_s(self) -> Self {
         self.execute_unary(<i32 as SignExtendFrom<i16>>::sign_extend_from)
     }
-
-    /// Execute `i32.trunc_sat_f32_s` Wasm operation.
-    pub fn i32_trunc_sat_f32_s(self) -> Self {
-        self.execute_unary(<F32 as TruncateSaturateInto<i32>>::truncate_saturate_into)
-    }
-
-    /// Execute `i32.trunc_sat_f32_u` Wasm operation.
-    pub fn i32_trunc_sat_f32_u(self) -> Self {
-        self.execute_unary(<F32 as TruncateSaturateInto<u32>>::truncate_saturate_into)
-    }
 }
 
 impl UntypedValue {
@@ -973,25 +335,5 @@ impl UntypedValue {
 
     pub fn as_i32(self) -> i32 {
         i32::from(self)
-    }
-
-    pub fn as_i64(self) -> i64 {
-        i64::from(self)
-    }
-
-    pub fn as_u64(self) -> u64 {
-        u64::from(self)
-    }
-
-    pub fn as_usize(self) -> usize {
-        self.as_u64() as usize
-    }
-
-    pub fn as_f32(self) -> F32 {
-        F32::from(self)
-    }
-
-    pub fn as_f64(self) -> F64 {
-        F64::from(self)
     }
 }

@@ -1,5 +1,4 @@
 use crate::{
-    intrinsic::Intrinsic,
     v2::{
         testgen::{
             corpus::{ARITH_LOOP, COLLATZ, FIB},
@@ -603,7 +602,6 @@ fn rejects_an_import_the_linker_does_not_serve() {
     let name = |field| ImportName::new("env", field);
     linker.insert_function(name("known"), 7, Default::default(), &[ValType::I32], &[]);
     linker.insert_function(name("reference"), 8, Default::default(), REFERENCE, &[]);
-    linker.insert_intrinsic(name("intrinsic"), 9, Intrinsic::Replace(vec![]), &[], &[]);
     let compile = |import: &str| {
         compile_with(
             &linker,
@@ -629,10 +627,6 @@ fn rejects_an_import_the_linker_does_not_serve() {
     assert!(matches!(
         compile(r#""env" "reference" (func (param externref))"#),
         Err(Error::Check(CheckError::ImportReference { .. }))
-    ));
-    assert!(matches!(
-        compile(r#""env" "intrinsic" (func)"#),
-        Err(Error::Unsupported("imports the linker marks intrinsic"))
     ));
 }
 
@@ -1339,7 +1333,7 @@ fn a_branch_that_moves_values_pays_before_it_and_the_code_behind_it_on_its_own()
 }
 
 #[test]
-fn what_v1_charges_nothing_for_is_not_charged() {
+fn operators_that_only_give_structure_are_not_charged() {
     let operators_only = FuelConfig::default();
     let wat = r#"(module (func (export "main") (param i64) (local i64 i32)
         block nop end block return end))"#;

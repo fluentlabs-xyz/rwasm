@@ -2,14 +2,16 @@ use super::{TestDescriptor, TestError, TestProfile, TestSpan};
 use crate::group::TestingInstanceGroup;
 use rwasm::Value;
 use std::collections::HashMap;
-use wast::token::{Id, Span};
+use wast::token::Span;
 
 /// The context of a single Wasm test spec suite run.
 pub struct TestContext<'a> {
     /// The list of all instantiated modules.
-    instances: HashMap<String, TestingInstanceGroup>,
+    ///
+    /// One without an instance is that of a module that rWasm refuses.
+    instances: HashMap<String, Option<TestingInstanceGroup>>,
     /// The last touched module instance.
-    last_instance: Option<TestingInstanceGroup>,
+    last_instance: Option<Option<TestingInstanceGroup>>,
     /// Profiling during the Wasm spec test run.
     profile: TestProfile,
     /// The descriptor of the test.
@@ -64,12 +66,22 @@ impl TestContext<'_> {
             )
         });
         let instance_group = TestingInstanceGroup::new(&wasm)?;
+        self.keep(module_name, Some(instance_group));
+        Ok(())
+    }
+
+    /// Goes on without the module of this name, which rWasm refuses.
+    pub fn leave_out(&mut self, module_name: Option<&str>) {
+        self.profile.left_out().modules += 1;
+        self.keep(module_name, None);
+    }
+
+    fn keep(&mut self, module_name: Option<&str>, instance: Option<TestingInstanceGroup>) {
         if let Some(module_name) = module_name {
             self.instances
-                .insert(module_name.to_string(), instance_group.clone());
+                .insert(module_name.to_string(), instance.clone());
         }
-        self.last_instance = Some(instance_group);
-        Ok(())
+        self.last_instance = Some(instance);
     }
 
     /// Loads the Wasm module instance with the given name.
@@ -77,7 +89,7 @@ impl TestContext<'_> {
     /// # Errors
     ///
     /// If there is no registered module instance with the given name.
-    pub fn instance_by_name(&self, name: &str) -> Result<TestingInstanceGroup, TestError> {
+    pub fn instance_by_name(&self, name: &str) -> Result<Option<TestingInstanceGroup>, TestError> {
         self.instances
             .get(name)
             .cloned()
@@ -94,7 +106,7 @@ impl TestContext<'_> {
     pub fn instance_by_name_or_last(
         &self,
         name: Option<&str>,
-    ) -> Result<TestingInstanceGroup, TestError> {
+    ) -> Result<Option<TestingInstanceGroup>, TestError> {
         name.map(|name| self.instance_by_name(name))
             .unwrap_or_else(|| {
                 self.last_instance
@@ -104,7 +116,7 @@ impl TestContext<'_> {
     }
 
     /// Registers the given [`Instance`] with the given `name` and sets it as the last instance.
-    pub fn register_instance(&mut self, name: &str, instance: TestingInstanceGroup) {
+    pub fn register_instance(&mut self, name: &str, instance: Option<TestingInstanceGroup>) {
         if self.instances.contains_key(name) {
             // Already registered the instance.
             return;
@@ -133,27 +145,9 @@ impl TestContext<'_> {
         func_name: &str,
         args: &[Value],
     ) -> Result<Vec<Value>, TestError> {
-        #[cfg(feature = "debug-print")]
-        println!("\n --- {} --- ", func_name);
         let instances = self.instance_by_name_or_last(module_name)?;
-        instances.execute(func_name, args)
-    }
-
-    /// Returns the current value of the [`Global`] identifier by the given `module_name` and
-    /// `global_name`.
-    ///
-    /// # Errors
-    ///
-    /// - If no module instances can be found.
-    /// - If no global variable identifier with `global_name` can be found.
-    pub fn get_global(
-        &self,
-        _module_name: Option<Id>,
-        _global_name: &str,
-    ) -> Result<Value, TestError> {
-        // We don't support exported globals,
-        // but by hardcoding this value we can mass most of the global unit tests
-        // to cover other functionality
-        Ok(Value::I64(42))
+        instances
+            .ok_or(TestError::Refused)?
+            .execute(func_name, args)
     }
 }

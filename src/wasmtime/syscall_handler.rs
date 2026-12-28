@@ -13,7 +13,7 @@ use wasmtime::{Val, ValRaw};
 /// Wasmtime import trampoline that executes a single runtime syscall.
 ///
 /// Maps input params and results between Wasmtime (`Val`) and rWasm (`Value`),
-/// then calls `invoke_runtime_handler` with a `CallerAdapter` providing memory/context access.
+/// then calls the store's handler with a [`WasmtimeCaller`] providing memory/context access.
 ///
 /// Returns `Ok(())` on success, or a Wasmtime error that may wrap a trap.
 pub fn wasmtime_syscall_handler<'a, T: 'static>(
@@ -41,10 +41,8 @@ pub fn wasmtime_syscall_handler<'a, T: 'static>(
     charge_syscall_fuel(&mut caller, sys_func_idx, mapped_params).map_err(wasmtime::Error::new)?;
     let syscall_handler = caller.data().syscall_handler;
 
-    // Caller adapter provides memory/context operations expected by `invoke_runtime_handler`.
-    let mut caller_adapter = WasmtimeCaller::<'a>::wrap_typed(caller);
     let syscall_result = syscall_handler(
-        &mut caller_adapter,
+        &mut WasmtimeCaller { caller },
         sys_func_idx,
         mapped_params,
         mapped_result,
@@ -114,13 +112,12 @@ pub unsafe fn wasmtime_syscall_handler_raw<'a, T: 'static>(
     buffer.extend(result.iter().copied().map(Value::default));
 
     let (mapped_params, mapped_result) = buffer.split_at_mut(params.len());
-    // Charged in the host function so that indirect and tail calls, an exported import and a
-    // `start` import pay the same syscall fuel as a direct call; see `WasmtimeModule`.
+    // Charged in the host function so that indirect and tail calls and an exported import pay the
+    // same syscall fuel as a direct call; see `WasmtimeModule`.
     charge_syscall_fuel(&mut caller, sys_func_idx, mapped_params).map_err(wasmtime::Error::new)?;
     let syscall_handler = caller.data().syscall_handler;
-    let mut caller_adapter = WasmtimeCaller::<'a>::wrap_typed(caller);
     let syscall_result = syscall_handler(
-        &mut caller_adapter,
+        &mut WasmtimeCaller { caller },
         sys_func_idx,
         mapped_params,
         mapped_result,

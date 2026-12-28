@@ -2,9 +2,13 @@ use super::{
     super::{view::View, GlobalMemory, Pages},
     *,
 };
-use crate::{always_failing_syscall_handler, CompilationConfig, StrategyDefinition};
+use crate::{
+    v2::{Instance, InstanceConfig, Module, Outcome, Source},
+    ImportLinker, TrapCode, N_DEFAULT_MAX_CODE_LEN,
+};
 use alloc::vec;
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::sync::Arc;
 
 const PAGE: usize = 65536;
 /// The most pages of a memory here: a little more than a buffer of `LARGE` has.
@@ -252,31 +256,35 @@ fn a_buffer_that_ends_on_another_thread_changes_owner() {
 /// The instances that stay leave the kept buffer to the one that comes and goes.
 #[test]
 fn a_lasting_instance_takes_no_kept_buffer() {
-    let config = CompilationConfig::default_strategy_compatible()
-        .with_entrypoint_name("main".into())
-        .with_allow_malformed_entrypoint_func_type(true);
     let wasm = r#"(module (memory (export "memory") 2) (func (export "main")
         (i32.store (i32.const 70000) (i32.const 5))))"#;
     let wasm = wat::parse_str(wasm).unwrap();
-    let definition = StrategyDefinition::new_as_rwasm(config, wasm).unwrap();
-    let executor = |is_lasting| {
-        let create = match is_lasting {
-            true => StrategyDefinition::create_lasting_executor,
-            false => StrategyDefinition::create_executor,
+    let (linker, code) = (ImportLinker::default(), N_DEFAULT_MAX_CODE_LEN);
+    let compiled = Module::compile(&wasm, "main", LIMIT, code, &linker, None, Source::LeftOut);
+    let module = Arc::new(compiled.unwrap().module);
+    let instance = |is_lasting| {
+        let config = InstanceConfig {
+            is_lasting,
+            ..InstanceConfig::default()
         };
-        let handler = always_failing_syscall_handler;
-        let mut executor =
-            create(&definition, Default::default(), (), handler, None, None).unwrap();
-        assert!(is_zero(&executor.snapshot_memory().unwrap()));
-        executor.execute("main", &[], &mut []).unwrap();
-        executor
+        let mut instance = Instance::with_config(
+            module.clone(),
+            (),
+            |_, _, _, _| Err(TrapCode::UnknownExternalFunction),
+            config,
+        )
+        .unwrap();
+        assert!(is_zero(instance.memory()));
+        let ended = instance.execute(0, &[], &mut []);
+        assert!(matches!(ended, Ok(Outcome::Ended)), "{ended:?}");
+        instance
     };
     let idle = || KEPT.with_borrow(|kept| kept.idle.len());
-    drop(executor(false));
+    drop(instance(false));
     assert_eq!(idle(), 1);
-    let lasting = [executor(true), executor(true)];
+    let lasting = [instance(true), instance(true)];
     assert_eq!(idle(), 1);
-    let passing = executor(false);
+    let passing = instance(false);
     assert_eq!(idle(), 0);
     drop((lasting, passing));
 }

@@ -53,3 +53,21 @@ fn an_instance_on_a_used_slot_meets_zeros() {
         assert_eq!(left, None, "{write}");
     }
 }
+
+/// A slot that the memory could outgrow would end a `memory.grow` before the limit does.
+#[test]
+fn a_memory_that_can_outgrow_the_slots_has_a_buffer_of_its_own() {
+    let grows = compile_wat(
+        r#"(module (memory 1) (func (export "main") (result i32) (memory.grow (i32.const 2))))"#,
+    );
+    let pool = MemoryPool::new(MemoryPoolConfig {
+        slot_pages: 2,
+        ..MemoryPoolConfig::default()
+    });
+    let config = InstanceConfig {
+        memory_pool: Some(&pool),
+        ..InstanceConfig::default()
+    };
+    let instance = Instance::with_config(grows, (), |_, _, _, _| Ok(()), config);
+    assert_eq!(run_v2(&mut instance.unwrap(), &[]), Ok(vec![1]));
+}

@@ -1,14 +1,14 @@
-//! rWasm v2: register instructions for integer Wasm.
+//! The machine of rWasm: register instructions for integer Wasm.
 //!
 //! A Wasm module compiles into a [`Module`] of frame-relative register code, which an [`Instance`]
 //! runs. The bytes of a stored module are what is run, once the module check has passed them. Left
-//! out are start functions and imports that the linker replaces with instructions of v1. Float
-//! values are moved as bits, and every other float operator traps, as on v1 without its `fpu`
-//! feature. The binary form carries v1's magic with version byte `0x02`.
+//! out are start functions and imports of anything but a function. Float values are moved as bits,
+//! and every other float operator traps. The binary form has version byte `0x02`: 1 and 3 were
+//! those of the stack form, which came before.
 //!
-//! A module compiled with a [`FuelConfig`] charges fuel as v1 does under the same flags: the
-//! operators of a stretch of code without a branch target or a taken branch pay together, before
-//! the first of them has an effect.
+//! A module compiled with a [`FuelConfig`] charges fuel for what it runs: the operators of a stretch
+//! of code without a branch target or a taken branch pay together, before the first of them has an
+//! effect. The amounts are those of the stack form; the workspace `v1-reference` holds them to it.
 //!
 //! A run ends with `StackOverflow` where a function would be entered with 1,024 open calls, one of
 //! the host included unless it is in tail position, or where the function's frame would end behind
@@ -27,7 +27,7 @@ mod module;
 #[cfg(any(test, feature = "v2-testgen"))]
 pub mod testgen;
 
-pub use compiler::MAX_TYPES;
+pub use compiler::{wasm_features, MAX_TYPES};
 pub use error::{CheckError, DecodeError, Error, FunctionRule};
 pub use executor::{Counts, HostCaller, HostHandler, Instance, InstanceConfig, Outcome};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};

@@ -34,7 +34,7 @@ macro_rules! sample {
 macro_rules! samples {
     ($( $code:literal $var:ident { $($field:ident: $ty:ident $kind:ident),* } $rule:ident; )*) => {
         vec![$({
-            #[allow(unused_mut, unused_assignments)]
+            #[allow(unused_mut, unused_variables, unused_assignments)]
             let mut reg = 0;
             ($code as u16, $var { $($field: sample!($ty $kind reg)),* })
         }),*]

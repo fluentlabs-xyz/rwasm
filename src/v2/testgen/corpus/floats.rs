@@ -1,4 +1,4 @@
-//! Floats without v1's `fpu` feature: constants, reinterpretations and moves run as bits, every
+//! Floats: constants, reinterpretations and moves run as bits, every
 //! other operator traps.
 
 use super::{case, Case};
@@ -211,9 +211,6 @@ fn traps() -> Vec<Case> {
 
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = moves();
-    // with the feature v1 computes them
-    if !cfg!(feature = "fpu") {
-        cases.extend(traps());
-    }
+    cases.extend(traps());
     cases
 }

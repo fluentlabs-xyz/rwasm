@@ -1,4 +1,4 @@
-use crate::{CompilationError, TrapCode};
+use crate::TrapCode;
 use alloc::vec::Vec;
 
 pub fn checked_memory_range_end(offset: usize, length: usize) -> Result<usize, TrapCode> {
@@ -7,6 +7,8 @@ pub fn checked_memory_range_end(offset: usize, length: usize) -> Result<usize, T
         .ok_or(TrapCode::MemoryOutOfBounds)
 }
 
+/// What the host reaches of a program: its memory, its fuel and the data `T` that the host keeps
+/// beside it. The machine of [`v2`](crate::v2) and Wasmtime both have it.
 pub trait StoreTr<T> {
     fn memory_read(&mut self, offset: usize, buffer: &mut [u8]) -> Result<(), TrapCode>;
 
@@ -23,25 +25,6 @@ pub trait StoreTr<T> {
     fn remaining_fuel(&self) -> Option<u64>;
 
     fn reset_fuel(&mut self, new_fuel_limit: u64);
-}
-
-pub trait CallerTr<T>: StoreTr<T> {}
-
-#[derive(Debug)]
-pub enum StrategyError {
-    CompilationError(CompilationError),
-    TrapCode(TrapCode),
-}
-
-impl From<CompilationError> for StrategyError {
-    fn from(err: CompilationError) -> Self {
-        StrategyError::CompilationError(err)
-    }
-}
-impl From<TrapCode> for StrategyError {
-    fn from(err: TrapCode) -> Self {
-        StrategyError::TrapCode(err)
-    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
-//! Random programs of the v2 subset, and the hand corpus, for differential tests of rWasm v2
-//! against v1 here and in its consumers.
+//! Random programs of the v2 subset, and the hand corpus, for differential tests of rWasm here and
+//! in its consumers.
 //!
 //! Every generated program is valid Wasm of the subset, exports `main` taking 0 to 3 i32
 //! params and returning one i32, and terminates: a loop only jumps back through a counter

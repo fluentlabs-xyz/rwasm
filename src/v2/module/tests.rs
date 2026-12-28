@@ -7,7 +7,7 @@ use crate::{
         Instruction::*,
         ValueType,
     },
-    RwasmModule, TrapCode, N_DEFAULT_MAX_CODE_LEN,
+    TrapCode, N_DEFAULT_MAX_CODE_LEN,
 };
 use alloc::{format, string::String, vec};
 use rand::{rngs::StdRng, Rng, SeedableRng};

@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rwasm = { path = "..", features = ["std", "fpu", "wasmtime", "e2e"], default-features = false }
+rwasm = { path = "..", default-features = false, features = ["std", "wasmtime"] }
 anyhow = "1.0.71"
 wast = "252.0.0"
-
-[features]
-default = ["rwasm/full-wasm-mode"]
-debug-print = ["rwasm/debug-print"]

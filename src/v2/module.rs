@@ -251,10 +251,10 @@ impl Module {
     /// Its memory holds at most `page_limit` pages, or its declared maximum or
     /// [`N_MAX_ALLOWED_MEMORY_PAGES`] if one of them is smaller: `memory.grow` fails above this
     /// bound. `import_linker` gives each function the module imports the id the host's handler is
-    /// called with, and its type, as it does for v1; a module without imports takes an empty one.
+    /// called with, and its type; a module without imports takes an empty one.
     ///
     /// Its functions hold at most `code_limit` instructions together: compilation stops at the
-    /// first one past it. v1's default is [`crate::N_DEFAULT_MAX_CODE_LEN`].
+    /// first one past it. The default of a chain is [`crate::N_DEFAULT_MAX_CODE_LEN`].
     ///
     /// With a `fuel` the module charges for what it runs, for its operators and for what the
     /// config names beside them; without one it charges nothing and holds no `Fuel`.

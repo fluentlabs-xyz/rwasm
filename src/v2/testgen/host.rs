@@ -1,5 +1,5 @@
-//! A deterministic host for programs that import functions, one for v1 and v2: the handler is
-//! generic over the caller, so a difference between two runs cannot come from it.
+//! A deterministic host for programs that import functions: the handler is generic over the caller,
+//! so a difference between two machines cannot come from it.
 
 use crate::{
     ImportLinker, ImportName, LinearFuelParams, QuadraticFuelParams, StoreTr, SysFuncIdx,
@@ -17,8 +17,8 @@ pub struct Host {
     /// Every call in order, the failing ones included, with floats as their bits: two equal NaNs
     /// are two different floats.
     pub calls: Vec<(SysFuncIdx, Vec<Value>)>,
-    /// Set by a call that fails with [`TrapCode::ExecutionHalted`], which v1's `execute` reports
-    /// as success with zero results.
+    /// Set by a call that fails with [`TrapCode::ExecutionHalted`], which some machines report as
+    /// success with zero results.
     pub halted: bool,
 }
 
@@ -252,7 +252,7 @@ pub fn handler<C: StoreTr<Host>>(
             caller.memory_write(address, &bytes)?;
         }
         (FAIL, &[Value::I32(code)]) => match u8::try_from(code).ok().and_then(TrapCode::from_u8) {
-            // v1 suspends the run on this one instead of ending it
+            // this one pauses a run instead of ending it
             None | Some(TrapCode::InterruptionCalled) => results[0] = Value::I32(code),
             Some(trap) => {
                 caller.data_mut().halted = trap == TrapCode::ExecutionHalted;

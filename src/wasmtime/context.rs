@@ -1,6 +1,5 @@
 use crate::{
-    checked_memory_range_end, CallerTr, StoreTr, SyscallHandler, TrapCode, TypedCaller, Value,
-    N_BYTES_PER_MEMORY_PAGE,
+    checked_memory_range_end, StoreTr, SysFuncIdx, TrapCode, Value, N_BYTES_PER_MEMORY_PAGE,
 };
 use rwasm_fuel_policy::{SyscallFuelParams, FUEL_MAX_LINEAR_X, FUEL_MAX_QUADRATIC_X};
 use std::collections::HashMap;
@@ -60,21 +59,19 @@ pub(crate) fn reset_fuel<T: 'static>(
 /// Computes the syscall fuel `policy` charges for a call with `params`, or `None` when the policy
 /// charges nothing.
 ///
-/// This is the host-side twin of the trampoline prologue `compile_block_params` emits into rwasm
-/// bytecode and follows it operation by operation, including its 32-bit wrapping arithmetic, so a
-/// host call is charged the same amount on both strategies whichever way the guest reached it.
+/// It wraps at 32 bits where the prices of a chain's syscalls do not reach, so that a host call is
+/// charged as an [`Instance`](crate::v2::Instance) charges it whichever way the guest reached it.
 /// The metered parameter is addressed like `LinearFuelParams::param_index` /
 /// `QuadraticFuelParams::local_depth`: counted from the last parameter, `1` being the last.
 ///
 /// # Errors
 ///
 /// - [`TrapCode::IntegerOverflow`] when the metered parameter exceeds the policy's bound
-///   (`FUEL_MAX_LINEAR_X` / `FUEL_MAX_QUADRATIC_X`), the guard the rwasm prologue runs first.
-/// - [`TrapCode::IntegerDivisionByZero`] for a quadratic policy with a zero `divisor`, which the
-///   prologue's `i32.div_u` traps on.
-/// - [`TrapCode::BadSignature`] when the metered parameter does not exist or is not an `i32`:
-///   the rwasm compiler rejects such a linker entry (`InvalidSyscallFuelParam`), so a Wasmtime
-///   executor only sees it through an import linker the module was not compiled with.
+///   (`FUEL_MAX_LINEAR_X` / `FUEL_MAX_QUADRATIC_X`), before anything is charged.
+/// - [`TrapCode::IntegerDivisionByZero`] for a quadratic policy with a zero `divisor`, and
+///   [`TrapCode::BadSignature`] when the metered parameter does not exist or is not an `i32`: the
+///   compiler refuses such a linker entry, so an executor only sees it through an import linker the
+///   module was not compiled with.
 pub(crate) fn syscall_fuel_charge(
     policy: &SyscallFuelParams,
     params: &[Value],
@@ -89,13 +86,13 @@ pub(crate) fn syscall_fuel_charge(
             .map(|value| value as u32)
             .ok_or(TrapCode::BadSignature)
     }
-    // rounds bytes up to 32-byte words with the wrapping `i32.add` the bytecode uses
+    // rounds bytes up to 32-byte words
     fn words(bytes: u32) -> u32 {
         bytes.wrapping_add(31) / 32
     }
     Ok(match policy {
         SyscallFuelParams::None => None,
-        // the bytecode carries the base as a `ConsumeFuel(u32)` immediate
+        // the compiler refuses a schedule with a cost above `u32`
         SyscallFuelParams::Const(base) => Some(u64::from(*base as u32)),
         SyscallFuelParams::LinearFuel(fuel_params) => {
             let bytes = metered_param(params, fuel_params.param_index)?;
@@ -128,9 +125,9 @@ pub(crate) fn syscall_fuel_charge(
 
 /// Whether the parameter that `policy` meters, if it meters one, is an `i32` among `params`.
 ///
-/// The compilers of both rWasm forms refuse a module by the same rule, each while it makes the
-/// charge out of the policy. No charge is made here: the host's trampoline takes the policy itself,
-/// also one that comes with a linker the module was not compiled with.
+/// The compiler refuses a module by the same rule while it makes the charge out of the policy. No
+/// charge is made here: the host's trampoline takes the policy itself, also one that comes with a
+/// linker the module was not compiled with.
 pub(crate) fn meters_an_i32(policy: &SyscallFuelParams, params: &[ValType]) -> bool {
     let metered = match policy {
         SyscallFuelParams::None | SyscallFuelParams::Const(_) => return true,
@@ -164,10 +161,9 @@ pub(crate) fn charge_syscall_fuel<T: 'static>(
 
 /// Store limits that remember which resource denied a grow.
 ///
-/// Wasmtime reports a denied grow during instantiation as a plain error message. The rwasm
-/// entrypoint prologue traps with `MemoryOutOfBounds`/`TableOutOfBounds` for the same module, so
-/// the recorded resource lets [`crate::wasmtime::WasmtimeExecutor::new`] report the matching trap
-/// instead of a generic error.
+/// Wasmtime reports a denied grow during instantiation as a plain error message. The recorded
+/// resource lets [`crate::wasmtime::WasmtimeExecutor::new`] report the trap for it instead of a
+/// generic error.
 pub struct RecordingStoreLimits {
     inner: StoreLimits,
     /// The trap matching the most recently denied grow, if any.
@@ -252,8 +248,8 @@ pub struct WrappedContext<T: 'static> {
     /// runtimes.
     pub(crate) fuel_enabled: bool,
     /// Set when the executor was created without a fuel limit while the engine meters fuel:
-    /// the store then holds `u64::MAX` and reports no remaining fuel, like an rwasm store
-    /// without a limit.
+    /// the store then holds `u64::MAX` and reports no remaining fuel, like an
+    /// [`Instance`](crate::v2::Instance) without a limit.
     pub(crate) fuel_unbounded: bool,
     /// The instance's exported memory, resolved once per instantiation so host calls don't
     /// look it up by name.
@@ -267,25 +263,23 @@ pub struct WrappedContext<T: 'static> {
     pub(crate) data: T,
 }
 
-pub struct WasmtimeCaller<'a, T: 'static> {
-    caller: wasmtime::Caller<'a, WrappedContext<T>>,
-}
+/// Serves the calls that compiled code makes to the host: it gets the host's function id, the
+/// params, and one zero per result, which it overwrites.
+pub type SyscallHandler<T> =
+    fn(&mut WasmtimeCaller<'_, T>, SysFuncIdx, &[Value], &mut [Value]) -> Result<(), TrapCode>;
 
-impl<'a, T: 'static> WasmtimeCaller<'a, T> {
-    pub fn wrap_typed(caller: wasmtime::Caller<'a, WrappedContext<T>>) -> TypedCaller<'a, T> {
-        TypedCaller::Wasmtime(Self { caller })
-    }
-    pub fn unwrap(self) -> wasmtime::Caller<'a, WrappedContext<T>> {
-        self.caller
-    }
+/// What a host function reaches of the instance that called it: the guest's memory, its fuel and
+/// the host's data.
+pub struct WasmtimeCaller<'a, T: 'static> {
+    pub(super) caller: wasmtime::Caller<'a, WrappedContext<T>>,
 }
 
 /// Host access to a module that exports no memory.
 ///
-/// The rwasm VM gives every instance a memory of zero pages, so an empty access at offset 0
-/// succeeds there and every other range is out of bounds. Answer the same way instead of
-/// failing every access, or a guest that hands the host an empty range would run on one
-/// strategy and trap on the other.
+/// An [`Instance`](crate::v2::Instance) of a module without a memory has one of zero pages, so an
+/// empty access at offset 0 succeeds there and every other range is out of bounds. Answer the same
+/// way instead of failing every access, or a guest that hands the host an empty range would run on
+/// one machine and trap on the other.
 pub(crate) fn missing_memory_access(offset: usize, length: usize) -> Result<(), TrapCode> {
     if offset == 0 && length == 0 {
         Ok(())
@@ -350,8 +344,6 @@ impl<'a, T: 'static> StoreTr<T> for WasmtimeCaller<'a, T> {
     }
 }
 
-impl<'a, T: 'static> CallerTr<T> for WasmtimeCaller<'a, T> {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,10 +366,8 @@ mod tests {
         })
     }
 
-    /// The host-side charge is the amount the rwasm trampoline prologue would charge for the
-    /// same call, so a syscall reached through a table entry pays what a direct call pays.
     #[test]
-    fn charge_follows_the_trampoline_prologue() {
+    fn charge_follows_the_schedule() {
         assert_eq!(syscall_fuel_charge(&SyscallFuelParams::None, &[]), Ok(None));
         assert_eq!(
             syscall_fuel_charge(&SyscallFuelParams::Const(17), &[]),
@@ -400,7 +390,7 @@ mod tests {
         );
     }
 
-    /// The prologue's overflow guard runs before anything is charged.
+    /// The bound holds before anything is charged.
     #[test]
     fn oversized_parameter_traps_with_integer_overflow() {
         assert_eq!(
@@ -418,7 +408,7 @@ mod tests {
             ),
             Err(TrapCode::IntegerOverflow)
         );
-        // a negative i32 is a huge unsigned length, like the `i32.gt_u` in the prologue sees it
+        // a negative i32 is a huge unsigned length
         assert_eq!(
             syscall_fuel_charge(&linear(1), &[Value::I32(-1)]),
             Err(TrapCode::IntegerOverflow)
