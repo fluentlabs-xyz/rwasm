@@ -235,3 +235,61 @@ fn no_large_number_in_a_module_wraps() {
     println!("{} modules", both.count);
     both.end();
 }
+
+/// The interpreter of a proved program keeps the memory of an instance that ended for a later one,
+/// with the data of its module: whoever ran before, an instance begins with its module's memory.
+#[test]
+fn a_kept_memory_begins_anew_on_a_32_bit_machine() {
+    let data = r#"(memory 1 3) (data (i32.const 8) "abc") (data (i32.const 13002) "ghi")
+        (data (i32.const 20470) "jklmnopqrstu") (data (i32.const 20476) "vw") (data $late "xyz")"#;
+    let large = format!(
+        r#"(memory 12) (data (i32.const 5) "{}")"#,
+        "seven b".repeat(100_000)
+    );
+    let empty = "(memory 2)";
+    let mut bytes = Vec::new();
+    for (fields, code) in [
+        // over the edge of a piece of 4096 bytes, there and in the next one
+        (data, "(i64.store (i32.const 4092) (i64.const -1))"),
+        (data, "(i32.store8 (i32.const 20471) (i32.const 1))"),
+        (
+            data,
+            "(memory.fill (i32.const 12000) (i32.const 7) (i32.const 9000))",
+        ),
+        (
+            data,
+            "(memory.copy (i32.const 40000) (i32.const 0) (i32.const 25000))",
+        ),
+        (
+            data,
+            "(memory.init $late (i32.const 65533) (i32.const 0) (i32.const 3))",
+        ),
+        (
+            data,
+            "(drop (memory.grow (i32.const 2))) (i32.store (i32.const 65534) (i32.const -1))
+             (i32.store (i32.const 196604) (i32.const -1))",
+        ),
+        (&large, "(i64.store (i32.const 700000) (i64.const -1))"),
+        (empty, "(i32.store (i32.const 131068) (i32.const -1))"),
+        (empty, ""),
+    ] {
+        let wat = format!(r#"(module {fields} (func (export "main") {code}))"#);
+        let compiled = Module::compile(
+            &wat::parse_str(wat).unwrap(),
+            "main",
+            99,
+            99,
+            &Default::default(),
+            None,
+            rwasm::v2::Source::LeftOut,
+        );
+        let module = compiled.unwrap().module.encode();
+        bytes.extend((module.len() as u32).to_le_bytes());
+        bytes.extend(module);
+    }
+    let mut started = Guest::new().start();
+    let room = started.room(bytes.len());
+    started.write(room, &bytes);
+    let (count, _) = started.call("first_memories", room, bytes.len());
+    assert_eq!(count, 4 * 9 * 2);
+}

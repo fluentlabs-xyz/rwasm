@@ -24,7 +24,8 @@ const MARKED: usize = 4096;
 /// The bytes of a word. A mark is written as a byte, and they are read by the word.
 const WORD: usize = size_of::<u32>();
 /// The most bytes that a thread's kept buffers hold together, those that are lent included. A larger
-/// buffer is never kept. Lent ones count, or small memories could wait in one large buffer each.
+/// buffer is never kept. Lent ones count, or small memories could wait in one large buffer each. The
+/// first contents of an idle buffer do not: they are the module's, which whoever runs it is to keep.
 const MOST_KEPT: usize = 4 << 20;
 /// A memory that passes `LARGE / 2` has a buffer of `LARGE` at once. Growing by copies, it would need
 /// the room of two buffers of nearly that size.

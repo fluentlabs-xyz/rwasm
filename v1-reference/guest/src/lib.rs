@@ -3,6 +3,7 @@
 
 use rwasm::v2;
 use rwasm_v1::{CompilationConfig, Opcode, RwasmModule, StateRouterConfig};
+use std::sync::Arc;
 use wasmparser::{FuncType, Parser, Payload, TypeRef};
 
 /// What tells the two states of a contract apart, as a chain has them: the numbers change nothing
@@ -44,6 +45,46 @@ pub unsafe extern "C" fn verdict(bytes: *const u8, len: u32) -> *const u8 {
             Vec::leak(answer).as_ptr()
         }
     }
+}
+
+/// Runs the modules at `bytes`, each behind its length, in turn and each twice in a row, and returns
+/// how many instances that were.
+///
+/// # Panics
+///
+/// If an instance does not begin with the first memory of its module.
+///
+/// # Safety
+///
+/// `len` bytes are at `bytes`, which nothing changes meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn first_memories(bytes: *const u8, len: u32) -> u32 {
+    // SAFETY: as the caller says.
+    let mut rest = unsafe { given(bytes, len) };
+    let mut modules = Vec::new();
+    while let Some((len, behind)) = rest.split_first_chunk() {
+        let (module, behind) = behind.split_at(u32::from_le_bytes(*len) as usize);
+        modules.push(Arc::new(v2::Module::decode(module).expect("a module")));
+        rest = behind;
+    }
+    let mut count = 0;
+    for _ in 0..4 {
+        for module in modules.iter().flat_map(|module| [module; 2]) {
+            let memory = module.memory();
+            let len = memory.initial_pages * rwasm::N_BYTES_PER_MEMORY_PAGE;
+            let mut first = vec![0; len as usize];
+            for segment in &memory.data {
+                let start = segment.offset as usize;
+                first[start..start + segment.bytes.len()].copy_from_slice(&segment.bytes);
+            }
+            let mut instance = v2::Instance::new(module.clone());
+            assert!(instance.memory() == first, "another first memory");
+            let end = instance.execute(0, &[], &mut []);
+            assert!(matches!(end, Ok(v2::Outcome::Ended)), "it returns");
+            count += 1;
+        }
+    }
+    count
 }
 
 /// The linker of a version that gives each import of the Wasm the number of its place, for no

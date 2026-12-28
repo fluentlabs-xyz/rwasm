@@ -98,7 +98,11 @@ pub(super) struct Left {
     calls: Vec<(SysFuncIdx, Vec<Value>)>,
 }
 
-pub(super) fn left<T>(instance: &Instance<T>, end: Result<Vec<i32>, TrapCode>, host: &Host) -> Left {
+pub(super) fn left<T>(
+    instance: &Instance<T>,
+    end: Result<Vec<i32>, TrapCode>,
+    host: &Host,
+) -> Left {
     Left {
         end,
         memory: instance.memory().to_vec(),
