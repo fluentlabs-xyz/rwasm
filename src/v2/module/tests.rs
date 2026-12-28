@@ -86,6 +86,36 @@ fn a_module_says_where_it_ends() {
     }
 }
 
+/// A cache that took a module for smaller than it is would hold more than its limit.
+#[test]
+fn the_size_of_a_module_counts_all_that_it_holds() {
+    let size = |fields: &str, source| {
+        let wasm = wat::parse_str(format!(
+            r#"(module (memory 1) {fields} (func (export "main")))"#
+        ));
+        let (wasm, linker) = (wasm.unwrap(), ImportLinker::default());
+        let compiled = Module::compile(&wasm, "main", 1, 999, &linker, None, source).unwrap();
+        (compiled.module.heap_size(), wasm.len())
+    };
+    let (alone, _) = size("", Source::LeftOut);
+    let bytes = "x".repeat(400);
+    for fields in [
+        "(table 100 funcref)".into(),
+        format!(r#"(data "{bytes}")"#),
+        format!(r#"(data (i32.const 0) "{bytes}")"#),
+        format!("(func $f) (elem func {})", "$f ".repeat(100)),
+        format!(
+            "(func {})",
+            "(i32.store (i32.const 0) (i32.const 1))".repeat(50)
+        ),
+    ] {
+        let (more, _) = size(&fields, Source::LeftOut);
+        assert!(more >= alone + 400, "{more} against {alone}: {fields}");
+    }
+    let (with_source, source) = size("", Source::Included);
+    assert_eq!(with_source, alone + source);
+}
+
 const EVERY_CHARGE: FuelConfig = FuelConfig {
     bulk_operations: true,
     params_and_locals: true,

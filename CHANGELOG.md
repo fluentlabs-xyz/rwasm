@@ -28,7 +28,7 @@ are in `.claude/skills/bump-version/SKILL.md`.
   - `Module::compile` takes an `Entry` (one name, or several of which each may have a type), whether
     the module carries its `Source`, and gives a `Compiled`: the module, its bytes and what its Wasm
     carries as constructor params. `Module::decode_prefix` says where a module ends that has other
-    bytes behind it. `Module::from_parts` and the decoder run one check; `Error::EntryType`,
+    bytes behind it, `Module::heap_size` what a cache of modules counts one for. `Module::from_parts` and the decoder run one check; `Error::EntryType`,
     `Error::NoEntry` and `FunctionRule` name what they refuse.
   - `Instance::execute` takes the place of an entry, and gives `Outcome::Paused` where the host's
     handler returns `TrapCode::InterruptionCalled`; `Instance::resume` goes on with the results of

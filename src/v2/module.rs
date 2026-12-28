@@ -354,6 +354,39 @@ impl Module {
         &self.parts.memory
     }
 
+    /// The bytes that the module holds on the heap, as whoever keeps many of them counts them. They
+    /// can be more than those of its encoding, where a table is as short as what fills it.
+    pub fn heap_size(&self) -> usize {
+        fn of<T>(items: &[T]) -> usize {
+            size_of_val(items)
+        }
+        let parts = &self.parts;
+        let memory = &parts.memory.data;
+        let in_segments = memory
+            .iter()
+            .map(|segment| of(&segment.bytes))
+            .chain(parts.data_segments.iter().map(|segment| of(&segment.items)))
+            .chain(
+                parts
+                    .element_segments
+                    .iter()
+                    .map(|segment| of(&segment.items)),
+            )
+            .chain(parts.tables.iter().map(|table| of(&table.entries)));
+        of(self.instructions())
+            + of(&parts.source)
+            + of(&parts.functions)
+            + of(&parts.entries)
+            + of(&parts.signatures)
+            + of(&parts.imports)
+            + of(&parts.globals)
+            + of(memory)
+            + of(&parts.data_segments)
+            + of(&parts.element_segments)
+            + of(&parts.tables)
+            + in_segments.sum::<usize>()
+    }
+
     /// The initial values of the global cells `GlobalGet` and `GlobalSet` name by index.
     pub fn globals(&self) -> &[u32] {
         &self.parts.globals
