@@ -34,11 +34,20 @@ const _: () = assert!(MAX_STACK_SLOTS * REGISTER_BYTES as usize <= u16::MAX as u
 pub struct Signature {
     params: Vec<WasmType>,
     results: Vec<WasmType>,
+    // Wasm lets a call of two bytes name a type of 2,000 params and results: whatever asks at each
+    // call reads these instead of adding the types up
+    param_words: usize,
+    result_words: usize,
 }
 
 impl Signature {
     pub(crate) fn new(params: Vec<WasmType>, results: Vec<WasmType>) -> Self {
-        Self { params, results }
+        Self {
+            param_words: words(&params),
+            result_words: words(&results),
+            params,
+            results,
+        }
     }
 
     pub fn params(&self) -> &[WasmType] {
@@ -51,12 +60,12 @@ impl Signature {
 
     /// The registers the parameters occupy.
     pub fn param_words(&self) -> usize {
-        words(&self.params)
+        self.param_words
     }
 
     /// The registers the results occupy.
     pub fn result_words(&self) -> usize {
-        words(&self.results)
+        self.result_words
     }
 
     /// The registers a call uses from its `base` on: for the params, then for the results.
@@ -450,10 +459,12 @@ fn check_types(
         WasmType::I32 | WasmType::I64 | WasmType::F32 | WasmType::F64 => false,
         WasmType::FuncRef | WasmType::ExternRef => true,
     };
-    let takes_references = |import: &Import| {
-        let Signature { params, results } = &signatures[import.signature as usize];
-        params.iter().chain(results).any(reference)
-    };
+    // found once for a signature, however many imports have it
+    let with_references: Vec<bool> = signatures
+        .iter()
+        .map(|it| it.params.iter().chain(&it.results).any(reference))
+        .collect();
+    let takes_references = |import: &Import| with_references[import.signature as usize];
     if let Some(import) = imports.iter().position(takes_references) {
         return Err(CheckError::ImportReference { import });
     }

@@ -112,7 +112,10 @@ pub(super) fn write<F>(parts: &Parts<F>, head: impl Fn(&F) -> Head, words: &[u32
         writer.u32(entry.unwrap_or(NO_ENTRY));
     }
     writer.count(parts.signatures.len());
-    for Signature { params, results } in &parts.signatures {
+    for Signature {
+        params, results, ..
+    } in &parts.signatures
+    {
         // the module check bounds the registers of both, and so their counts, by `u16::MAX`
         writer.u16(params.len() as u16);
         writer.u16(results.len() as u16);

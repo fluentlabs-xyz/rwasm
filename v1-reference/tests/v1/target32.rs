@@ -125,6 +125,74 @@ fn code_lengths_that_pass_32_bits_are_refused() {
     both.end();
 }
 
+/// What names a signature, and what a module can have many of.
+#[derive(Clone, Copy, Debug)]
+enum Piece {
+    Instruction([u16; 4]),
+    Function,
+    Import,
+}
+
+/// The operations that the decoder takes for a module of `count` pieces, each with a signature of
+/// `types` params and as many results.
+fn work(guest: &Guest, piece: Piece, count: usize, types: u16) -> u64 {
+    const REGISTERS: u16 = 1000;
+    let ret = [0x84, 0, types, 0];
+    let mut stage = Stage {
+        metered: false,
+        signatures: vec![[types; 2]],
+        imports: vec![0],
+        globals: 0,
+        tables: 1,
+        segments: [0, 0],
+        functions: vec![(0, REGISTERS, vec![ret])],
+    };
+    match piece {
+        Piece::Instruction(code) => {
+            stage.functions[0].2 = vec![code; count];
+            stage.functions[0].2.push(ret);
+        }
+        Piece::Function => stage.functions = vec![stage.functions[0].clone(); count],
+        Piece::Import => stage.imports = vec![0; count],
+    }
+    let bytes = stage.in_v2_form();
+    let mut started = guest.start();
+    let room = started.room(bytes.len());
+    started.write(room, &bytes);
+    let (answer, operations) = started.call("verdict", room, bytes.len());
+    assert_eq!(answer, 0, "{piece:?}, {types} types");
+    operations
+}
+
+/// A call takes two bytes of Wasm, and its type can have 1,000 params and 1,000 results: a check
+/// that goes through them for each call takes hundreds of times as long for the same bytes.
+#[test]
+fn the_check_of_a_call_does_not_depend_on_the_number_of_its_types() {
+    let guest = Guest::new();
+    let pieces = [
+        // each with signature, function or import 0 and register 0
+        Piece::Instruction([0x86, 0, 0, 0]),
+        Piece::Instruction([0x87, 0, 0, 0]),
+        Piece::Instruction([0x8e, 0, 0, 0]),
+        Piece::Instruction([0x0a, 0, 0, 0]),
+        Piece::Instruction([0x0b, 0, 0, 0]),
+        Piece::Instruction([0x0c, 0, 0, 0]),
+        Piece::Function,
+        Piece::Import,
+    ];
+    let mut slow = Vec::new();
+    for piece in pieces {
+        // what the signature itself takes is the same for both counts
+        let of_1000 = |types| work(&guest, piece, 2000, types) - work(&guest, piece, 1000, types);
+        let (few, many) = (of_1000(1), of_1000(1000));
+        println!("{piece:?}: {few} and {many} operations for 1000");
+        if many > few + few / 10 {
+            slow.push(format!("{piece:?}: {few} of one type, {many} of 1000"));
+        }
+    }
+    assert!(slow.is_empty(), "{}", slow.join("\n"));
+}
+
 /// Every four bytes of a module as a number that a sum or a product takes past 32 bits.
 #[test]
 fn no_large_number_in_a_module_wraps() {

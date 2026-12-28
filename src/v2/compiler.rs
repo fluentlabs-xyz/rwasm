@@ -295,14 +295,14 @@ impl Declarations {
                 return Err(Error::Unsupported("imports the linker marks intrinsic"));
             }
             let signature = self.signature_of_type(ty);
-            let params = self.signatures[signature as usize].params();
+            let types = &self.signatures[signature as usize];
             let mut costs = (0, HostSchedule::None);
             if let Some(config) = self.fuel {
                 if config.params_and_locals {
-                    costs.0 = fuel::params_cost(params);
+                    costs.0 = fuel::params_cost(types);
                 }
                 if config.host_schedules {
-                    costs.1 = fuel::schedule(&entity.syscall_fuel_param, params)
+                    costs.1 = fuel::schedule(&entity.syscall_fuel_param, types.params())
                         .ok_or(Error::ImportSchedule(name))?;
                 }
             }

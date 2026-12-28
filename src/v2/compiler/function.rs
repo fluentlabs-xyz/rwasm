@@ -178,8 +178,8 @@ impl<'a> FunctionTranslator<'a> {
             .fuel
             .is_some_and(|fuel| fuel.params_and_locals)
         {
-            let params = signature.params();
-            entry_cost += params_cost(params) + locals_cost(self.locals.len() - params.len());
+            let declared = self.locals.len() - signature.params().len();
+            entry_cost += params_cost(signature) + locals_cost(declared);
         }
         self.pay(entry_cost)?;
         let mut reader = body.get_operators_reader()?;
