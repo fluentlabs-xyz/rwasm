@@ -1,7 +1,7 @@
 //! The linear memory as the interpreter's loop holds it between two operations that may change it.
 use super::Marks;
 use crate::{TrapCode, UntypedValue};
-use core::ptr::NonNull;
+use core::{hint::black_box, ptr::NonNull};
 
 const PAGE_SIZE: u32 = 65536;
 
@@ -40,7 +40,7 @@ impl<'m> View<'m> {
     fn at<const SIZE: u32>(&self, address: UntypedValue, offset: u32) -> Result<usize, TrapCode> {
         let at = address.to_bits().wrapping_add(offset);
         if at < offset || at >= self.len || self.len - at < SIZE {
-            return Err(TrapCode::MemoryOutOfBounds);
+            return Err(out_of_bounds());
         }
         Ok(at as usize)
     }
@@ -85,6 +85,14 @@ impl<'m> View<'m> {
         }
         Ok(())
     }
+}
+
+/// The trap of an access that the memory does not have. The optimizer does not get to see which it
+/// is: it would put the constant into its register ahead of the test, for every access.
+#[cold]
+#[inline(never)]
+fn out_of_bounds() -> TrapCode {
+    black_box(TrapCode::MemoryOutOfBounds)
 }
 
 /// # Safety
