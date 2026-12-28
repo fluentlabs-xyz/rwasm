@@ -131,7 +131,8 @@ macro_rules! define_visits {
         $(
             fn $visit(&mut self $($(, $arg: $ty)*)?) -> Self::Output {
                 self.validator.visitor(self.offset).$visit($($($arg.clone()),*)?)?;
-                // only a `try_table` owns memory, which the validator has just refused
+                // Without the drop. The operators that own memory, a `select` of several types,
+                // `try_table` and the resumes, the validator has just refused.
                 let operator = ManuallyDrop::new(Operator::$op $({ $($arg),* })?);
                 self.translator.visit(&operator)
             }
