@@ -1,4 +1,4 @@
-# rWasm held against its version 1, the release of the tag `v1-reference`. A workspace of its own, so
+# rWasm held against its version 1, at the commit that stands below. A workspace of its own, so
 # that nothing that depends on rWasm sees a second one.
 [workspace]
 members = ["guest"]
@@ -9,7 +9,7 @@ publish = false
 
 [workspace.dependencies]
 rwasm = { path = "..", default-features = false }
-rwasm-v1 = { package = "rwasm", git = "file:///home/djadjka/Work/rwasm", tag = "v1-reference", default-features = false }
+rwasm-v1 = { package = "rwasm", git = "https://github.com/fluentlabs-xyz/rwasm.git", rev = "d74c824dd83fc83ee16be311b6f85173c2d4ba91", default-features = false }
 
 [package]
 name = "v1-reference"

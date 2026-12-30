@@ -617,7 +617,7 @@ name = "guest"
 version = "0.0.0"
 dependencies = [
  "rwasm 0.7.3",
- "rwasm 0.7.3 (git+file:///home/djadjka/Work/rwasm?tag=v1-reference)",
+ "rwasm 0.7.3 (git+https://github.com/fluentlabs-xyz/rwasm.git?rev=d74c824dd83fc83ee16be311b6f85173c2d4ba91)",
  "wasmparser 0.248.0",
 ]
 
@@ -1075,7 +1075,7 @@ dependencies = [
 [[package]]
 name = "rwasm"
 version = "0.7.3"
-source = "git+file:///home/djadjka/Work/rwasm?tag=v1-reference#d74c824dd83fc83ee16be311b6f85173c2d4ba91"
+source = "git+https://github.com/fluentlabs-xyz/rwasm.git?rev=d74c824dd83fc83ee16be311b6f85173c2d4ba91#d74c824dd83fc83ee16be311b6f85173c2d4ba91"
 dependencies = [
  "bincode",
  "bitvec",
@@ -1392,7 +1392,7 @@ name = "v1-reference"
 version = "0.0.0"
 dependencies = [
  "rwasm 0.7.3",
- "rwasm 0.7.3 (git+file:///home/djadjka/Work/rwasm?tag=v1-reference)",
+ "rwasm 0.7.3 (git+https://github.com/fluentlabs-xyz/rwasm.git?rev=d74c824dd83fc83ee16be311b6f85173c2d4ba91)",
  "wasmparser 0.248.0",
  "wasmtime-rwasm",
  "wat",

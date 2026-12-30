@@ -43,7 +43,7 @@ them and the results to those of 0.7.
 - `RwasmModule`, `Opcode`, `ModuleParser`, `RwasmStore`, `RwasmInstance`, `ExecutionEngine`, `Strategy…`,
   the value stack and the tracer. In their place: `v2::Module` and `v2::Instance`, or
   `wasmtime::compile_wasmtime_module` and `wasmtime::WasmtimeExecutor`. The last revision with them
-  has the tag `v1-reference`.
+  is d74c824d.
 - `WasmtimeExecutor::resume`: compiled code cannot pause.
 - The features `fpu`, `full-wasm-mode`, `e2e`, `tracing`, `debug-print` and `pooling-allocator`.
 

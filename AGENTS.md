@@ -47,6 +47,6 @@ For small documentation-only changes, `git diff --check` is a reasonable local v
 - `tests/` holds the interpreter and Wasmtime side by side.
 - `e2e/` runs the WebAssembly test suite on both.
 - `fuzz/` contains the fuzz targets.
-- `v1-reference/` holds the machine to the prices and results of rWasm 0.7, the tag `v1-reference`; a workspace of its own, run with `cargo test --manifest-path v1-reference/Cargo.toml`.
+- `v1-reference/` holds the machine to the prices and results of rWasm 0.7, at the commit that its `Cargo.toml` names; a workspace of its own, run with `cargo test --manifest-path v1-reference/Cargo.toml`.
 - `examples/` contains sample modules and programs.
 - `.github/workflows/` contains CI, clippy, coverage, fuzz, and publish workflows.
