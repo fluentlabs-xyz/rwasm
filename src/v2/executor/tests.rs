@@ -1,4 +1,6 @@
 mod accesses;
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+mod apart;
 #[cfg(feature = "wasmtime")]
 mod compiled;
 mod first_memory;

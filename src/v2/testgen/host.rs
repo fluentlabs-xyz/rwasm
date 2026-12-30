@@ -282,6 +282,6 @@ pub fn handler<C: StoreTr<Host>>(
 }
 
 /// A module that imports every function of the host, with `body` after the imports.
-pub(super) fn module(body: &str) -> String {
+pub(crate) fn module(body: &str) -> String {
     format!("(module{} {body})", imports())
 }

@@ -45,6 +45,12 @@ impl Code {
         Ok(Self { words })
     }
 
+    /// That of a module without functions.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn none() -> Self {
+        Self { words: Vec::new() }
+    }
+
     pub(super) fn words(&self) -> &[u32] {
         &self.words
     }

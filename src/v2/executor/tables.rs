@@ -29,8 +29,25 @@ fn is_declared<T>(segment: &Segment<T>, start: u32, len: u32) -> bool {
     left.is_some_and(|left| len <= left)
 }
 
+/// The size of `table` with `delta` entries more than `old`, once they are paid; `None` and no
+/// charge past its limit.
+pub(super) fn grown(
+    module: &Module,
+    fuel: &mut FuelMeter,
+    table: usize,
+    old: u32,
+    delta: u32,
+) -> Result<Option<u32>, TrapCode> {
+    let limit = module.tables()[table].limit;
+    let size = old.checked_add(delta).filter(|&size| size <= limit);
+    if size.is_some() {
+        charge(module, fuel, delta)?;
+    }
+    Ok(size)
+}
+
 /// Takes the fuel for an instruction on `len` entries.
-fn charge(module: &Module, fuel: &mut FuelMeter, len: u32) -> Result<(), TrapCode> {
+pub(super) fn charge(module: &Module, fuel: &mut FuelMeter, len: u32) -> Result<(), TrapCode> {
     if module.metering().charges_bulk() {
         fuel.charge(entries_cost(len))?;
     }
@@ -50,8 +67,12 @@ fn items<T>(segment: &Segment<T>, dropped: bool) -> &[T] {
 impl Tables {
     pub(super) fn new(module: &Module) -> Self {
         let tables = module.tables().iter();
+        Self::of(module, tables.map(|table| table.entries.clone()).collect())
+    }
+
+    fn of(module: &Module, tables: Vec<Vec<u32>>) -> Self {
         Self {
-            tables: tables.map(|table| table.entries.clone()).collect(),
+            tables,
             dropped_elements: vec![false; module.element_segments().len()],
             dropped_data: vec![false; module.data_segments().len()],
         }
@@ -95,11 +116,9 @@ impl Tables {
         delta: u32,
     ) -> Result<u32, TrapCode> {
         let old = self.size(table);
-        let limit = module.tables()[table].limit;
-        let Some(size) = old.checked_add(delta).filter(|&size| size <= limit) else {
+        let Some(size) = grown(module, fuel, table, old, delta)? else {
             return Ok(u32::MAX);
         };
-        charge(module, fuel, delta)?;
         self.tables[table].resize(size as usize, value);
         Ok(old)
     }
@@ -142,18 +161,29 @@ impl Tables {
         segment: usize,
         [dst, src, len]: [u32; 3],
     ) -> Result<(), TrapCode> {
+        let from = self.elements(module, fuel, segment, src, len)?;
+        part_mut(&mut self.tables[table], dst, len)
+            .ok_or(TrapCode::TableOutOfBounds)?
+            .copy_from_slice(from);
+        Ok(())
+    }
+
+    /// The references that `table.init` copies, once it has paid for `len` of them.
+    pub(super) fn elements<'m>(
+        &self,
+        module: &'m Module,
+        fuel: &mut FuelMeter,
+        segment: usize,
+        src: u32,
+        len: u32,
+    ) -> Result<&'m [u32], TrapCode> {
         let from = &module.element_segments()[segment];
         if !is_declared(from, src, len) {
             return Err(TrapCode::TableOutOfBounds);
         }
         charge(module, fuel, len)?;
-        let from = part(items(from, self.dropped_elements[segment]), src, len);
-        let to = part_mut(&mut self.tables[table], dst, len);
-        let (Some(from), Some(to)) = (from, to) else {
-            return Err(TrapCode::TableOutOfBounds);
-        };
-        to.copy_from_slice(from);
-        Ok(())
+        part(items(from, self.dropped_elements[segment]), src, len)
+            .ok_or(TrapCode::TableOutOfBounds)
     }
 
     /// The bytes that `memory.init` copies, once `charge` has taken what `len` of them cost.
@@ -171,6 +201,21 @@ impl Tables {
         }
         charge()?;
         part(items(from, self.dropped_data[segment]), src, len).ok_or(TrapCode::MemoryOutOfBounds)
+    }
+
+    /// Those of an instance that has the entries of table 0 elsewhere: here it is empty.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn behind_first(module: &Module) -> Self {
+        let mut tables: Vec<_> = module.tables().iter().map(|_| vec![]).collect();
+        let behind = tables.iter_mut().zip(module.tables()).skip(1);
+        behind.for_each(|(to, from)| to.clone_from(&from.entries));
+        Self::of(module, tables)
+    }
+
+    /// The entries of a table.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn entries(&mut self, table: usize) -> &mut Vec<u32> {
+        &mut self.tables[table]
     }
 
     pub(super) fn drop_elements(&mut self, segment: usize) {

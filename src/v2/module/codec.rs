@@ -40,6 +40,8 @@ use super::{
     check_memory, check_types, tables, Body, DataSegment, Function, Import, Memory, Module, Parts,
     Segment, Signature, Table,
 };
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+use crate::v2::executor::apart::Carried;
 use crate::{
     v2::{CheckError, DecodeError, Error, FunctionRule, HostSchedule, Metering, WasmType},
     TrapCode, RWASM_MAGIC_BYTES,
@@ -88,6 +90,16 @@ pub(super) struct Head {
     pub(super) registers: u16,
     /// The number of its instructions.
     pub(super) len: u32,
+}
+
+/// What the encoding has of a module behind its code: the lists before it and the heads of its
+/// functions.
+struct Lists {
+    parts: Parts<Head>,
+    /// The code of all functions.
+    code: Vec<u32>,
+    /// The number of bytes of the encoding.
+    len: usize,
 }
 
 /// Writes a module of these `parts`, whose functions have these heads and the code in `words`.
@@ -248,28 +260,146 @@ impl Module {
     ///
     /// Those of [`Self::decode`] but for trailing bytes.
     pub fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), Error> {
+        let Lists { parts, code, len } = Lists::read(bytes)?;
+        let Parts {
+            metering,
+            entries,
+            signatures,
+            imports,
+            functions: heads,
+            memory,
+            globals,
+            tables,
+            element_segments,
+            data_segments,
+            instantiation_trap,
+            source,
+        } = parts;
+        check_types(metering, &signatures, &imports)?;
+        let functions = functions(&heads, &signatures)?;
+        let missing = |&entry: &u32| entry as usize >= functions.len();
+        if let Some(entry) = entries.iter().flatten().copied().find(missing) {
+            return Err(CheckError::EntryOutOfRange {
+                entry,
+                functions: functions.len(),
+            }
+            .into());
+        }
+        check_memory(&memory)?;
+        let callees = imports.len() + functions.len();
+        tables::check(&tables, &element_segments, &data_segments, callees)?;
+        let context = Context {
+            metering,
+            signatures: &signatures,
+            imports: &imports,
+            functions: &functions,
+            globals: globals.len(),
+            tables: tables.len(),
+            element_segments: element_segments.len(),
+            data_segments: data_segments.len(),
+        };
+        let code = Code::checked(code, &functions, &context)?;
+        let module = Self {
+            parts: Parts {
+                metering,
+                entries,
+                signatures,
+                imports,
+                functions,
+                memory,
+                globals,
+                tables,
+                element_segments,
+                data_segments,
+                instantiation_trap,
+                source,
+            },
+            code,
+            #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+            machine: None,
+        };
+        Ok((module, len))
+    }
+
+    /// Encodes the module as [`Self::encode`] does, but as one without functions and without its
+    /// Wasm: for a machine that has its code.
+    pub fn encode_head(&self) -> Vec<u8> {
+        let parts = Parts::<Function> {
+            functions: Vec::new(),
+            source: Vec::new(),
+            ..self.parts.clone()
+        };
+        write(&parts, |_| unreachable!("there is no function"), &[])
+    }
+
+    /// See [`Self::for_machine`].
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn decode_head(
+        bytes: &[u8],
+        machine: Carried,
+    ) -> Result<(Self, usize), DecodeError> {
+        let Lists { parts, len, .. } = Lists::read(bytes)?;
+        let Parts {
+            metering,
+            entries,
+            signatures,
+            imports,
+            functions: _,
+            memory,
+            globals,
+            tables,
+            element_segments,
+            data_segments,
+            instantiation_trap,
+            source: _,
+        } = parts;
+        let module = Self {
+            parts: Parts {
+                metering,
+                entries,
+                signatures,
+                imports,
+                functions: Vec::new(),
+                memory,
+                globals,
+                tables,
+                element_segments,
+                data_segments,
+                instantiation_trap,
+                source: Vec::new(),
+            },
+            code: Code::none(),
+            machine: Some(machine),
+        };
+        Ok((module, len))
+    }
+}
+
+impl Lists {
+    /// Reads the module that `bytes` begin with, and checks nothing but its form.
+    fn read(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut reader = Reader { bytes };
         if reader.take::<2>()? != RWASM_MAGIC_BYTES {
-            return Err(DecodeError::MagicMismatch.into());
+            return Err(DecodeError::MagicMismatch);
         }
         let [version] = reader.take::<1>()?;
         if STACK_FORM.contains(&version) {
-            return Err(DecodeError::StackForm(version).into());
+            return Err(DecodeError::StackForm(version));
         }
         if version != RWASM_VERSION_V2 {
-            return Err(DecodeError::UnsupportedVersion(version).into());
+            return Err(DecodeError::UnsupportedVersion(version));
         }
         let metering = match reader.take()? {
             [METERING_OFF] => Metering::Off,
             [METERING_OPERATORS] => Metering::Operators,
             [METERING_BULK] => Metering::OperatorsAndBulk,
-            [byte] => return Err(DecodeError::UnknownMetering(byte).into()),
+            [byte] => return Err(DecodeError::UnknownMetering(byte)),
         };
         let instantiation_trap = match reader.take()? {
             [INSTANTIATES] => None,
             [MEMORY_TRAP] => Some(TrapCode::MemoryOutOfBounds),
             [TABLE_TRAP] => Some(TrapCode::TableOutOfBounds),
-            [byte] => return Err(DecodeError::UnknownInstantiation(byte).into()),
+            [byte] => return Err(DecodeError::UnknownInstantiation(byte)),
         };
         let entries = reader.list(4, |reader| {
             Ok(Some(reader.u32()?).filter(|&entry| entry != NO_ENTRY))
@@ -294,7 +424,7 @@ impl Module {
                 schedule: reader.schedule()?,
             })
         })?;
-        let heads = reader.list(10, |reader| {
+        let functions = reader.list(10, |reader| {
             Ok(Head {
                 signature: reader.u16()?,
                 locals: reader.u16()?,
@@ -334,41 +464,17 @@ impl Module {
         let read = bytes.len() - reader.bytes.len();
         let padding = reader.split(read.next_multiple_of(CODE_ALIGNMENT) - read)?;
         if padding.iter().any(|&byte| byte != 0) {
-            return Err(DecodeError::NonzeroPadding.into());
+            return Err(DecodeError::NonzeroPadding);
         }
         // there are fewer functions than bytes, so the sum of their `u32` lengths fits
-        let instructions: u64 = heads.iter().map(|head| u64::from(head.len)).sum();
+        let instructions: u64 = functions.iter().map(|head| u64::from(head.len)).sum();
         if instructions > (reader.bytes.len() / RECORD_BYTES) as u64 {
-            return Err(DecodeError::UnexpectedEnd.into());
+            return Err(DecodeError::UnexpectedEnd);
         }
-        let words = copy_words(reader.split(instructions as usize * RECORD_BYTES)?);
+        let code = copy_words(reader.split(instructions as usize * RECORD_BYTES)?);
         let source = reader.bytes()?.to_vec();
         let len = bytes.len() - reader.bytes.len();
-        check_types(metering, &signatures, &imports)?;
-        let functions = functions(&heads, &signatures)?;
-        let missing = |&entry: &u32| entry as usize >= functions.len();
-        if let Some(entry) = entries.iter().flatten().copied().find(missing) {
-            return Err(CheckError::EntryOutOfRange {
-                entry,
-                functions: functions.len(),
-            }
-            .into());
-        }
-        check_memory(&memory)?;
-        let callees = imports.len() + functions.len();
-        tables::check(&tables, &element_segments, &data_segments, callees)?;
-        let context = Context {
-            metering,
-            signatures: &signatures,
-            imports: &imports,
-            functions: &functions,
-            globals: globals.len(),
-            tables: tables.len(),
-            element_segments: element_segments.len(),
-            data_segments: data_segments.len(),
-        };
-        let code = Code::checked(words, &functions, &context)?;
-        let module = Self {
+        Ok(Self {
             parts: Parts {
                 metering,
                 entries,
@@ -384,8 +490,8 @@ impl Module {
                 source,
             },
             code,
-        };
-        Ok((module, len))
+            len,
+        })
     }
 }
 
