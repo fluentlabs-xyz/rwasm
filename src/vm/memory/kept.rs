@@ -10,6 +10,10 @@
 //! where the buffer has none. The marks cover the whole buffer: the interpreter's loop sets them
 //! without a check. An idle buffer still holds what was written last; [`Buffer::restore`] stands
 //! between it and every memory that takes it, so behind the length of a memory there are zeros.
+//!
+//! A buffer has its marks in one of two [forms](Marked). A memory that another machine than the
+//! interpreter writes has them below its first byte, where that machine finds them. A buffer has its
+//! form for good, and goes only to a memory of the same form.
 use crate::v2::{DataSegment, Memory};
 use alloc::{collections::TryReserveError, sync::Arc, vec::Vec};
 use core::{
@@ -20,9 +24,21 @@ use core::{
 };
 
 /// The bytes that one mark stands for.
-const MARKED: usize = 4096;
-/// The bytes of a word. A mark is written as a byte, and they are read by the word.
+pub(crate) const MARKED: usize = 4096;
+/// The bytes of the marks below a memory, right in front of its first byte: a word for each
+/// [`MARKED`] bytes, the first at the lowest address, which is 1 where something was written.
+pub(crate) const MARKS_BELOW: usize = 1 << 16;
+/// The bytes of a word. A mark beside the memory is written as a byte, and they are read by the word.
 const WORD: usize = size_of::<u32>();
+/// The words of marks below a memory: as many as its largest size has pieces.
+const BELOW: usize = MARKS_BELOW / WORD;
+/// The words behind a memory with marks below it, which its machine may write as they are.
+const BEHIND: usize = 2;
+/// The marks below a memory that are looked at together: those of a page.
+const TOGETHER: usize = 65536 / MARKED;
+
+// the whole buffer is a multiple of a page, and so many marks cover a memory of the largest size
+const _: () = assert!(LARGE / MARKED <= BELOW);
 /// The most bytes that a thread's kept buffers hold together, those that are lent included. A larger
 /// buffer is never kept. Lent ones count, or small memories could wait in one large buffer each. The
 /// first contents of an idle buffer do not: they are the module's, which whoever runs it is to keep.
@@ -31,13 +47,27 @@ const MOST_KEPT: usize = 4 << 20;
 /// the room of two buffers of nearly that size.
 const LARGE: usize = 64 << 20;
 
+/// Where a buffer has its marks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Marked {
+    /// In a list of their own, a byte each, for the interpreter.
+    #[default]
+    Beside,
+    /// In front of the memory, a word each, for another machine.
+    Below,
+}
+
 /// What a memory's bytes stand in.
 #[derive(Default)]
 pub(super) struct Buffer {
-    /// Words, so that the first byte lies where a word may.
+    /// Words, so that the first byte lies where a word may. Where the marks are
+    /// [below](Marked::Below), [`BELOW`] of them are in front of the memory and [`BEHIND`] words of
+    /// zeros behind it.
     words: Vec<u32>,
-    /// For each piece of the buffer whether it may hold anything but its first contents.
+    /// For each piece of the buffer whether it may hold anything but its first contents. Empty where
+    /// they are below the memory.
     marks: Vec<u32>,
+    marked: Marked,
     /// What stands where nothing is marked; zeros where there is none.
     first: Option<First>,
     /// Set where the buffer counts among the kept ones of a thread.
@@ -51,6 +81,31 @@ struct First {
     memory: Arc<Memory>,
     /// How many bytes its segments have together.
     bytes: usize,
+}
+
+impl First {
+    /// Writes them over the marked pieces of `buffer`, which are clear.
+    #[inline(always)]
+    fn put_back(&self, buffer: &mut [u8], is_marked: impl Fn(usize) -> bool) {
+        // in their order, since a later segment covers an earlier one
+        for DataSegment { offset, bytes } in &self.memory.data {
+            let (start, end) = (*offset as usize, *offset as usize + bytes.len());
+            let mut at = start;
+            while at < end {
+                let mut behind = (at / MARKED + 1) * MARKED;
+                if is_marked(at / MARKED) {
+                    // marked pieces that follow one another are one copy
+                    while behind < end && is_marked(behind / MARKED) {
+                        behind += MARKED;
+                    }
+                    let these = at..behind.min(end);
+                    let source = these.start - start..these.end - start;
+                    buffer[these].copy_from_slice(&bytes[source]);
+                }
+                at = behind;
+            }
+        }
+    }
 }
 
 /// The marks of a buffer for the stores of an interpreter's loop. Nothing else can reach them
@@ -136,13 +191,29 @@ impl Buffer {
         buffer
     }
 
-    /// The first byte of the buffer, aligned as a word is.
+    /// An empty buffer whose marks will be there.
+    pub(super) fn marked(marked: Marked) -> Self {
+        Self {
+            marked,
+            ..Self::default()
+        }
+    }
+
+    /// The first byte of the memory, aligned as a word is.
     pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr().cast()
+        let below = match self.marked {
+            Marked::Below if !self.words.is_empty() => BELOW,
+            Marked::Below | Marked::Beside => 0,
+        };
+        self.words[below..].as_mut_ptr().cast()
     }
 
     /// The first mark, a byte; there is one for each [`MARKED`] bytes of the buffer.
     fn first_mark(&mut self) -> *mut u8 {
+        debug_assert!(
+            self.marked == Marked::Beside,
+            "the interpreter has no other marks"
+        );
         self.marks.as_mut_ptr().cast()
     }
 
@@ -154,9 +225,13 @@ impl Buffer {
         }
     }
 
-    /// Its size in bytes.
+    /// The bytes that it has for a memory.
     fn size(&self) -> usize {
-        self.words.len() * WORD
+        let beside = match self.marked {
+            Marked::Below if !self.words.is_empty() => BELOW + BEHIND,
+            Marked::Below | Marked::Beside => 0,
+        };
+        (self.words.len() - beside) * WORD
     }
 
     /// Makes room for a memory of `len` bytes. Where it has none yet, it may be a kept buffer if
@@ -167,7 +242,7 @@ impl Buffer {
     /// Where the heap has no room; the buffer is then what it was.
     pub(super) fn try_grow(&mut self, len: usize, takes_kept: bool) -> Result<(), TryReserveError> {
         if self.words.is_empty() && takes_kept {
-            if let Some(mut lent) = with_kept(|kept| kept.lend(len)).flatten() {
+            if let Some(mut lent) = with_kept(|kept| kept.lend(self.marked, len)).flatten() {
                 lent.forget_first();
                 lent.restore();
                 *self = lent;
@@ -182,9 +257,19 @@ impl Buffer {
             with_kept(|kept| kept.idle.clear());
         }
         let words = len.div_ceil(WORD);
-        self.words.try_reserve_exact(words - self.words.len())?;
-        self.words.resize(words, 0);
-        self.marks.resize(len.div_ceil(MARKED * WORD), 0);
+        match self.marked {
+            Marked::Beside => {
+                self.words.try_reserve_exact(words - self.words.len())?;
+                self.words.resize(words, 0);
+                self.marks.resize(len.div_ceil(MARKED * WORD), 0);
+            }
+            Marked::Below => {
+                // what was behind the memory comes to be a part of it, and is all zeros
+                let words = BELOW + words + BEHIND;
+                self.words.try_reserve_exact(words - self.words.len())?;
+                self.words.resize(words, 0);
+            }
+        }
         self.share = None;
         Ok(())
     }
@@ -196,6 +281,10 @@ impl Buffer {
             return;
         }
         let (first, last) = (offset / MARKED, (offset + len - 1) / MARKED);
+        if self.marked == Marked::Below {
+            self.words[..BELOW][first..=last].fill(1);
+            return;
+        }
         let marks = bytes_of(&mut self.marks);
         if first == last {
             marks[first] = 1;
@@ -206,7 +295,7 @@ impl Buffer {
 
     /// Takes, for a memory that has no buffer yet, one that holds these first contents, if any does.
     pub(super) fn take_waiting(&mut self, first: &Arc<Memory>) -> bool {
-        let Some(mut lent) = with_kept(|kept| kept.lend_with(first)).flatten() else {
+        let Some(mut lent) = with_kept(|kept| kept.lend_with(self.marked, first)).flatten() else {
             return false;
         };
         lent.restore();
@@ -221,7 +310,13 @@ impl Buffer {
         if bytes != 0 {
             let memory = first.clone();
             self.first = Some(First { memory, bytes });
-            self.marks.fill(0);
+            match self.marked {
+                Marked::Beside => self.marks.fill(0),
+                Marked::Below => {
+                    let pieces = self.size().div_ceil(MARKED);
+                    self.words[..pieces].fill(0);
+                }
+            }
         }
     }
 
@@ -236,6 +331,9 @@ impl Buffer {
 
     /// Puts the marked pieces back to the first contents, and marks nothing.
     fn restore(&mut self) {
+        if self.marked == Marked::Below {
+            return self.restore_below();
+        }
         // the words of marks from the first that is not zero to the last
         let mut marked = self.marks.len()..self.marks.len();
         let words = self.words.chunks_mut(MARKED);
@@ -256,26 +354,38 @@ impl Buffer {
         }
         if let Some(first) = &self.first {
             let (buffer, marks) = (bytes_of(&mut self.words), bytes_of(&mut self.marks));
-            // in their order, since a later segment covers an earlier one
-            for DataSegment { offset, bytes } in &first.memory.data {
-                let (start, end) = (*offset as usize, *offset as usize + bytes.len());
-                let mut at = start;
-                while at < end {
-                    let mut behind = (at / MARKED + 1) * MARKED;
-                    if marks[at / MARKED] != 0 {
-                        // marked pieces that follow one another are one copy
-                        while behind < end && marks[behind / MARKED] != 0 {
-                            behind += MARKED;
-                        }
-                        let these = at..behind.min(end);
-                        let source = these.start - start..these.end - start;
-                        buffer[these].copy_from_slice(&bytes[source]);
-                    }
-                    at = behind;
+            first.put_back(buffer, |piece| marks[piece] != 0);
+        }
+        self.marks[marked].fill(0);
+    }
+
+    /// [`Self::restore`] where the marks are below the memory.
+    fn restore_below(&mut self) {
+        let pieces = self.size().div_ceil(MARKED);
+        if pieces == 0 {
+            return;
+        }
+        let (marks, memory) = self.words.split_at_mut(BELOW);
+        let marks = &mut marks[..pieces];
+        // from the first page with a mark to the last
+        let mut marked = pieces..pieces;
+        let pages = memory.chunks_mut(TOGETHER * MARKED / WORD);
+        for (at, (marks, page)) in marks.chunks(TOGETHER).zip(pages).enumerate() {
+            if marks.iter().fold(0, |any, mark| any | mark) == 0 {
+                continue;
+            }
+            let start = at * TOGETHER;
+            marked = marked.start.min(start)..start + marks.len();
+            for (mark, piece) in marks.iter().zip(page.chunks_mut(MARKED / WORD)) {
+                if *mark != 0 {
+                    piece.fill(0);
                 }
             }
         }
-        self.marks[marked].fill(0);
+        if let Some(first) = &self.first {
+            first.put_back(bytes_of(memory), |piece| marks[piece] != 0);
+        }
+        marks[marked].fill(0);
     }
 
     /// Ends the memory: the buffer is kept, or goes back to the heap.
@@ -291,23 +401,23 @@ impl Buffer {
 }
 
 impl Kept {
-    /// The idle buffer that holds `len` bytes and that others miss least: a small one, with few first
-    /// contents that would have to be cleared now and copied again later.
-    fn lend(&mut self, len: usize) -> Option<Buffer> {
+    /// The idle buffer of this form that holds `len` bytes and that others miss least: a small one,
+    /// with few first contents that would have to be cleared now and copied again later.
+    fn lend(&mut self, marked: Marked, len: usize) -> Option<Buffer> {
         let fitting = self.idle.iter().enumerate();
         let (at, _) = fitting
-            .filter(|(_, buffer)| buffer.size() >= len)
+            .filter(|(_, buffer)| buffer.marked == marked && buffer.size() >= len)
             .min_by_key(|(_, buffer)| {
                 buffer.size() + buffer.first.as_ref().map_or(0, |first| first.bytes)
             })?;
         Some(self.idle.remove(at))
     }
 
-    /// The idle buffer used last of those with these first contents.
-    fn lend_with(&mut self, memory: &Arc<Memory>) -> Option<Buffer> {
+    /// The idle buffer of this form used last of those with these first contents.
+    fn lend_with(&mut self, marked: Marked, memory: &Arc<Memory>) -> Option<Buffer> {
         let holds = |buffer: &Buffer| {
             let first = buffer.first.as_ref();
-            first.is_some_and(|first| Arc::ptr_eq(&first.memory, memory))
+            first.is_some_and(|first| Arc::ptr_eq(&first.memory, memory)) && buffer.marked == marked
         };
         let at = self.idle.iter().rposition(holds)?;
         Some(self.idle.remove(at))
