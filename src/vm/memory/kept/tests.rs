@@ -14,9 +14,19 @@ const PAGE: usize = 65536;
 /// The most pages of a memory here: a little more than a buffer of `LARGE` has.
 const LIMIT: u32 = (LARGE / PAGE) as u32 + 40;
 
-/// An idle buffer: its size, and which of the modules' memories it holds as its first contents.
+/// The most pages of a memory here whose marks are there.
+fn limit(marked: Marked) -> usize {
+    match marked {
+        Marked::Beside => LIMIT as usize,
+        Marked::Below => BELOW * MARKED / PAGE,
+    }
+}
+
+/// An idle buffer: its form, its size, and which of the modules' memories it holds as its first
+/// contents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Idle {
+    marked: Marked,
     size: usize,
     first: Option<usize>,
 }
@@ -40,6 +50,7 @@ impl Account {
 
 /// A memory, what it must hold, and its buffer with whether that counts.
 struct Twin {
+    marked: Marked,
     memory: GlobalMemory,
     bytes: Vec<u8>,
     buffer: usize,
@@ -89,10 +100,17 @@ fn first_contents(random: &mut StdRng) -> Vec<Arc<Memory>> {
 
 impl Twin {
     /// The memory of an instance of the module whose memory is `modules[of]`.
-    fn begun(is_lasting: bool, of: usize, modules: &[Arc<Memory>], account: &mut Account) -> Self {
-        let mut twin = Self::new(is_lasting);
+    fn begun(
+        marked: Marked,
+        is_lasting: bool,
+        of: usize,
+        modules: &[Arc<Memory>],
+        account: &mut Account,
+    ) -> Self {
+        let mut twin = Self::new(marked, is_lasting);
         let first = &modules[of];
-        let waiting = account.idle.iter().rposition(|it| it.first == Some(of));
+        let is_it = |it: &Idle| it.first == Some(of) && it.marked == marked;
+        let waiting = account.idle.iter().rposition(is_it);
         if let Some(at) = waiting.filter(|_| !is_lasting) {
             twin.buffer = account.idle.remove(at).size;
             twin.counts = true;
@@ -106,12 +124,17 @@ impl Twin {
         twin
     }
 
-    fn new(is_lasting: bool) -> Self {
-        let mut memory = GlobalMemory::new(Pages::new_unchecked(0), Pages::new_unchecked(LIMIT));
+    fn new(marked: Marked, is_lasting: bool) -> Self {
+        let limit = Pages::new_unchecked(limit(marked) as u32);
+        let mut memory = match marked {
+            Marked::Beside => GlobalMemory::new(Pages::new_unchecked(0), limit),
+            Marked::Below => GlobalMemory::marked_below(limit),
+        };
         if is_lasting {
             memory.set_lasting();
         }
         Self {
+            marked,
             memory,
             bytes: vec![],
             buffer: 0,
@@ -123,7 +146,7 @@ impl Twin {
     fn grow(&mut self, pages: usize, modules: &[Arc<Memory>], account: &mut Account) {
         let len = self.bytes.len() + pages * PAGE;
         let grown = self.memory.grow(Pages::new_unchecked(pages as u32));
-        if len > LIMIT as usize * PAGE {
+        if len > limit(self.marked) * PAGE {
             assert!(grown.is_none());
             return;
         }
@@ -136,9 +159,9 @@ impl Twin {
     fn gets_room(&mut self, len: usize, modules: &[Arc<Memory>], account: &mut Account) {
         if self.buffer == 0 && len != 0 && !self.memory.is_lasting {
             let price = |it: &Idle| it.size + it.first.map_or(0, |of| data_bytes(&modules[of]));
-            let fitting = account.idle.iter().filter(|it| it.size >= len);
-            if let Some(least) = fitting.map(price).min() {
-                let is_it = |it: &Idle| it.size >= len && price(it) == least;
+            let fits = |it: &&Idle| it.size >= len && it.marked == self.marked;
+            if let Some(least) = account.idle.iter().filter(fits).map(price).min() {
+                let is_it = |it: &Idle| fits(&it) && price(it) == least;
                 let at = account.idle.iter().position(is_it);
                 let lent = account.idle.remove(at.unwrap());
                 account.gone += usize::from(lent.first.is_some());
@@ -194,6 +217,13 @@ impl Twin {
                 // as the interpreter's loop stores a pair of words, a word, a half and a byte
                 let way = random.random_range(0..4);
                 let value: u64 = random.random();
+                if self.marked == Marked::Below {
+                    let bytes = &value.to_le_bytes()[..8 >> way];
+                    if at + bytes.len() <= size {
+                        self.write_apart(at, bytes);
+                    }
+                    return;
+                }
                 let mut view = self.memory.view();
                 let stored = if way == 0 {
                     view.store64((at as u32).into(), 0, value)
@@ -216,17 +246,44 @@ impl Twin {
         self.bytes[at..at + new.len()].copy_from_slice(&new);
     }
 
+    /// Writes as another machine does: past the memory's own functions, with the marks of the first
+    /// and of the last byte, and the words behind as they are.
+    fn write_apart(&mut self, at: usize, bytes: &[u8]) {
+        let origin = self.memory.origin();
+        for at in [at, at + bytes.len() - 1] {
+            // SAFETY: the marks are there, a word for each piece, and nothing else has the memory.
+            unsafe {
+                let marks = origin.sub(MARKS_BELOW).cast::<u32>();
+                marks.add(at / MARKED).write(1);
+            }
+        }
+        // SAFETY: the memory has the bytes at `at`, its buffer as many behind its end, which lies on
+        // a word.
+        unsafe {
+            origin.add(at).copy_from(bytes.as_ptr(), bytes.len());
+            let behind = origin.add(self.bytes.len()).cast::<u64>();
+            behind.write_unaligned(behind.read_unaligned());
+        }
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// The memory holds what it must, and its buffer nothing behind it.
     fn check(&self) {
         let buffer = &self.memory.buffer;
         assert_eq!(buffer.size(), self.buffer, "size of the buffer");
         assert_eq!(buffer.share.is_some(), self.counts);
-        assert!(buffer.marks.len() * WORD * MARKED >= self.buffer);
+        let mut words = &buffer.words[..];
+        match self.marked {
+            Marked::Beside => assert!(buffer.marks.len() * WORD * MARKED >= self.buffer),
+            Marked::Below if self.buffer == 0 => assert!(words.is_empty()),
+            Marked::Below => {
+                assert!(is_zero(&words[self.buffer.div_ceil(MARKED)..BELOW]));
+                words = &words[BELOW..];
+                assert_eq!(words.len(), self.buffer / WORD + BEHIND);
+            }
+        }
         assert!(self.memory.data() == self.bytes, "bytes of the memory");
-        assert!(
-            is_zero(&buffer.words[self.bytes.len() / WORD..]),
-            "bytes behind"
-        );
+        assert!(is_zero(&words[self.bytes.len() / WORD..]), "bytes behind");
         assert!(self.bytes.len() <= 32 << 20 || self.buffer >= 64 << 20);
     }
 
@@ -243,6 +300,7 @@ impl Twin {
             account.count += self.buffer;
         }
         account.idle.push(Idle {
+            marked: self.marked,
             size: self.buffer,
             first: self.first,
         });
@@ -258,12 +316,19 @@ fn is_zero<N: Copy + Into<u32>>(numbers: &[N]) -> bool {
 fn is_as_marked(buffer: &mut Buffer) -> bool {
     let first = buffer.first.as_ref().map(|first| first.memory.clone());
     let image = first_bytes(&first.unwrap_or_default(), buffer.size());
-    let marks = bytes_of(&mut buffer.marks);
-    let mut pieces = bytes_of(&mut buffer.words)
+    let (marks, memory) = match buffer.marked {
+        Marked::Beside => (bytes_of(&mut buffer.marks).to_vec(), &mut buffer.words[..]),
+        Marked::Below => {
+            let (marks, memory) = buffer.words.split_at_mut(BELOW);
+            assert!(marks.iter().all(|mark| *mark <= 1));
+            (marks.iter().map(|mark| *mark as u8).collect(), memory)
+        }
+    };
+    let mut pieces = bytes_of(memory)
         .chunks(MARKED)
         .zip(image.chunks(MARKED))
         .zip(marks);
-    pieces.all(|((piece, image), mark)| *mark != 0 || piece == image)
+    pieces.all(|((piece, image), mark)| mark != 0 || piece == image)
 }
 
 fn pages(random: &mut StdRng) -> usize {
@@ -283,7 +348,7 @@ fn pages(random: &mut StdRng) -> usize {
 #[test]
 fn a_kept_buffer_is_as_good_as_a_new_one() {
     let seed = std::env::var("SEED").map(|seed| seed.parse().unwrap());
-    let seeds = seed.map_or(0..40, |seed: u64| seed..seed + 1);
+    let seeds = seed.map_or(0..50, |seed: u64| seed..seed + 1);
     let is_whole_run = seeds.end - seeds.start > 1;
     let (mut met, mut gone) = (0, 0);
     for seed in seeds {
@@ -297,11 +362,12 @@ fn a_kept_buffer_is_as_good_as_a_new_one() {
             let at = random.random_range(0..=memories.len().min(6));
             if at >= memories.len() {
                 let is_lasting = random.random_range(0..8) == 0;
+                let marked = [Marked::Beside, Marked::Below][random.random_range(0..2)];
                 memories.push(match random.random_range(0..4) {
-                    0 => Twin::new(is_lasting),
+                    0 => Twin::new(marked, is_lasting),
                     _ => {
                         let of = random.random_range(0..modules.len());
-                        Twin::begun(is_lasting, of, &modules, &mut account)
+                        Twin::begun(marked, is_lasting, of, &modules, &mut account)
                     }
                 });
                 memories[at].check();
@@ -320,6 +386,7 @@ fn a_kept_buffer_is_as_good_as_a_new_one() {
             }
             KEPT.with_borrow_mut(|kept| {
                 let idle = kept.idle.iter().map(|it| Idle {
+                    marked: it.marked,
                     size: it.size(),
                     first: it.first.as_ref().map(|first| {
                         let is_it = |memory| Arc::ptr_eq(memory, &first.memory);

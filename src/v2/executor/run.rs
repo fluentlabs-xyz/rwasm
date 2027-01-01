@@ -1,14 +1,12 @@
 //! The loop that interprets the code of a module.
 
-use super::{registers::Position, Counts, Instance, Outcome, Pause};
+use super::{bulk, registers::Position, Counts, Instance, Outcome, Pause};
 use crate::{
     v2::{
-        fuel::{bulk_cost, pages_cost, FuelMeter},
-        i64_ops,
-        instruction::for_each_instruction_family,
-        Callee, Function, Instruction, Module, Place,
+        fuel::FuelMeter, i64_ops, instruction::for_each_instruction_family, Callee, Function,
+        Instruction, Module, Place,
     },
-    Pages, TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
+    TrapCode, UntypedValue, N_MAX_RECURSION_DEPTH,
 };
 use core::hint::unreachable_unchecked;
 
@@ -157,6 +155,7 @@ macro_rules! define_run {
                 registers,
                 calls,
                 paused,
+                ..
             } = instance;
             let module: &Module = module;
             let functions = module.functions();
@@ -352,9 +351,7 @@ macro_rules! define_run {
                         stack.byte_add(start.bytes()),
                         signature.window_words(),
                     );
-                    fuel.charge(import.params_cost)?;
-                    fuel.charge(import.schedule.cost(window)?)?;
-                    match host.call(memory, fuel, import.id, signature, window) {
+                    match bulk::call_host(host, memory, fuel, import, signature, window) {
                         Ok(()) => view = memory.view(),
                         Err(TrapCode::InterruptionCalled) => {
                             $open;
@@ -490,42 +487,25 @@ macro_rules! define_run {
                         set!(dst, view.pages())
                     }
                     Instruction::MemoryGrow { dst, delta } => {
-                        let delta = get!(delta);
-                        // no charge where the new size, as a signed number, is above the limit
-                        let size = view.pages().wrapping_add(delta);
-                        if charges_bulk && size as i32 <= module.memory().page_limit as i32 {
-                            fuel.charge(pages_cost(delta))?;
-                        }
-                        let old = Pages::new(delta).and_then(|delta| memory.grow(delta));
+                        let (pages, delta) = (view.pages(), get!(delta));
+                        let old = bulk::grow(module, memory, fuel, charges_bulk, pages, delta)?;
                         view = memory.view();
-                        set!(dst, old.map_or(u32::MAX, u32::from))
+                        set!(dst, old)
                     }
                     Instruction::MemoryCopy { dst, src, len } => {
-                        if charges_bulk {
-                            fuel.charge(bulk_cost(get!(len)))?;
-                        }
-                        memory.copy_within(get!(src) as usize, get!(dst) as usize, get!(len) as usize)?;
+                        let range = [get!(dst), get!(src), get!(len)];
+                        bulk::copy(memory, fuel, charges_bulk, range)?;
                         view = memory.view();
                     }
                     Instruction::MemoryFill { dst, value, len } => {
-                        if charges_bulk {
-                            fuel.charge(bulk_cost(get!(len)))?;
-                        }
-                        memory
-                            .tracked_mut(get!(dst) as usize, get!(len) as usize)?
-                            .fill(get!(value) as u8);
+                        let range = [get!(dst), get!(value), get!(len)];
+                        bulk::fill(memory, fuel, charges_bulk, range)?;
                         view = memory.view();
                     }
                     Instruction::MemoryInit { dst, src, len } => {
                         let (_, segment) = objects!();
-                        let (dst, src, len) = (get!(dst), get!(src), get!(len));
-                        let bytes = tables.data(module, segment, src, len, || {
-                            if charges_bulk {
-                                fuel.charge(bulk_cost(len))?;
-                            }
-                            Ok(())
-                        })?;
-                        memory.tracked_mut(dst as usize, len as usize)?.copy_from_slice(bytes);
+                        let range = [get!(dst), get!(src), get!(len)];
+                        bulk::init(module, tables, memory, fuel, charges_bulk, segment, range)?;
                         view = memory.view();
                         ip = ip.add(1);
                     }

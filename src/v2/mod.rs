@@ -29,6 +29,8 @@ pub mod testgen;
 
 pub use compiler::{wasm_features, MAX_TYPES};
 pub use error::{CheckError, DecodeError, Error, FunctionRule};
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub use executor::apart;
 pub use executor::{Counts, HostCaller, HostHandler, Instance, InstanceConfig, Outcome};
 pub use fuel::{FuelConfig, HostSchedule, Metering, MAX_CHARGE};
 pub use instruction::{

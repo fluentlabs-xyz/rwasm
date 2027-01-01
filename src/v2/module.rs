@@ -5,6 +5,11 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+use crate::v2::{
+    executor::apart::{Carried, Machine},
+    DecodeError,
+};
 use crate::{
     v2::{
         compiler::compile, instruction::REGISTER_BYTES, Access, CheckError, Error, Family,
@@ -69,7 +74,7 @@ impl Signature {
     }
 
     /// The registers a call uses from its `base` on: for the params, then for the results.
-    pub(crate) fn window_words(&self) -> usize {
+    pub fn window_words(&self) -> usize {
         self.param_words().max(self.result_words())
     }
 }
@@ -237,6 +242,9 @@ pub(crate) struct Parts<F = Body> {
 pub struct Module {
     parts: Parts<Function>,
     code: Code,
+    /// What runs the module in place of its functions, which are not here then.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    machine: Option<Carried>,
 }
 
 impl Module {
@@ -297,6 +305,45 @@ impl Module {
             fuel,
             source,
         )
+    }
+
+    /// The module that [`Self::encode_head`] wrote at the start of `bytes`, whose code `machine` has,
+    /// and the number of its bytes.
+    ///
+    /// Its parts are not checked, as those of [`Self::decode`] are: the caller knows that they are of a
+    /// module that was. The interpreter never runs it, for it has no function.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] as [`Self::decode`].
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub fn for_machine(
+        bytes: &[u8],
+        machine: Arc<dyn Machine>,
+    ) -> Result<(Self, usize), DecodeError> {
+        Self::decode_head(bytes, Carried(machine))
+    }
+
+    /// The machine that has the code of the module, if one does.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(crate) fn machine(&self) -> Option<&Arc<dyn Machine>> {
+        self.machine.as_ref().map(|carried| &carried.0)
+    }
+
+    /// The words of the params and of the results of a function.
+    pub(crate) fn words_of(&self, function: u32) -> (u16, u16) {
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        if let Some(machine) = self.machine() {
+            let reference = reference(self.imports().len() as u32 + function);
+            let signature = &self.signatures()[usize::from(machine.signature(reference))];
+            // the check of the module bounds both
+            return (
+                signature.param_words() as u16,
+                signature.result_words() as u16,
+            );
+        }
+        let function = &self.functions()[function as usize];
+        (function.params(), function.results())
     }
 
     pub fn metering(&self) -> Metering {

@@ -98,6 +98,19 @@ pub(super) struct Left {
     calls: Vec<(SysFuncIdx, Vec<Value>)>,
 }
 
+impl Left {
+    /// The fuel that is left of the limit.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn remaining(&self) -> u64 {
+        self.fuel.1.expect("a limit")
+    }
+
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(super) fn is_end(&self) -> bool {
+        self.end.is_ok()
+    }
+}
+
 pub(super) fn left<T>(
     instance: &Instance<T>,
     end: Result<Vec<i32>, TrapCode>,

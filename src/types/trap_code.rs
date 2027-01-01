@@ -1,5 +1,6 @@
 use core::fmt::Formatter;
 use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, FromPrimitive)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -23,6 +24,13 @@ pub enum TrapCode {
     // this trap code is only used for external calls to terminate the execution,
     // but this error can't be returned from an execution cycle
     ExecutionHalted = 0xff,
+}
+
+impl TrapCode {
+    /// The trap whose number this is, as an instruction or an exit code has it.
+    pub fn numbered(number: u8) -> Option<Self> {
+        Self::from_u8(number)
+    }
 }
 
 impl core::fmt::Display for TrapCode {

@@ -16,7 +16,9 @@ mod view;
 #[cfg(all(test, feature = "proved-interpreter", not(feature = "memory-pool")))]
 pub(crate) use kept::drain_zero_buffers;
 #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
-use kept::{Buffer, Marks};
+use kept::{Buffer, Marked, Marks};
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub(crate) use kept::{MARKED, MARKS_BELOW};
 #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
 use plain::Buffer;
 #[cfg(all(
@@ -102,6 +104,33 @@ impl GlobalMemory {
     /// memories that come and go. Without kept buffers it says nothing.
     pub(crate) fn set_lasting(&mut self) {
         self.is_lasting = true;
+    }
+
+    /// A memory without pages that another machine than the interpreter writes: its marks are in the
+    /// [`MARKS_BELOW`] bytes in front of its first byte, and a few bytes behind it can be written as
+    /// they are. No [`View`] is made of it.
+    ///
+    /// # Panics
+    ///
+    /// If its limit has more pages than can have a mark there.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(crate) fn marked_below(limit: Pages) -> Self {
+        let largest = limit
+            .to_bytes()
+            .expect("rwasm: not supported target pointer width");
+        assert!(
+            largest / MARKED <= MARKS_BELOW / size_of::<u32>(),
+            "a memory of {largest} bytes has no room for its marks"
+        );
+        let mut memory = Self::new(Pages::new_unchecked(0), limit);
+        memory.buffer = Buffer::marked(Marked::Below);
+        memory
+    }
+
+    /// The first byte of the memory, for the machine that writes it.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(crate) fn origin(&mut self) -> *mut u8 {
+        self.base.as_ptr()
     }
 
     /// The address of a `Vec`'s heap block (dangling, but non-null and aligned, when empty).

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+pub mod apart;
+mod bulk;
 mod host;
 mod registers;
 mod run;
@@ -34,6 +37,10 @@ pub struct Instance<T = ()> {
     /// At most [`N_MAX_RECURSION_DEPTH`](crate::N_MAX_RECURSION_DEPTH).
     calls: Vec<Caller>,
     paused: Option<Pause>,
+    /// Where another machine than the interpreter runs the code, which has the globals, the table 0
+    /// and the registers then: here they stay empty.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    apart: Option<apart::Apart>,
 }
 
 /// What an instance is made with beside its module and its host.
@@ -169,20 +176,39 @@ impl<T> Instance<T> {
             let consumed = fuel.consumed();
             return Err(Error::Instantiation { code, consumed });
         }
-        let mut memory = empty_memory(Pages::new_unchecked(first.page_limit), &config);
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let (module, apart) = match module.machine().map(|it| it.clone().begin(&module)) {
+            Some(Ok(run)) => (module, Some(apart::Apart::new(run))),
+            Some(Err(instead)) => (instead, None),
+            None => (module, None),
+        };
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        let is_apart = apart.is_some();
+        #[cfg(not(all(feature = "proved-interpreter", not(feature = "memory-pool"))))]
+        let is_apart = false;
+        let first = module.shared_memory();
+        let limit = Pages::new_unchecked(first.page_limit);
+        let mut memory = empty_memory(limit, &config, is_apart);
         // the module check holds the initial pages to the limit
         if memory.begin(first).is_none() {
             panic!("no room for a memory of {} pages", first.initial_pages);
         }
+        let (globals, tables) = match is_apart {
+            #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+            true => (Vec::new(), Tables::behind_first(&module)),
+            _ => (module.globals().to_vec(), Tables::new(&module)),
+        };
         Ok(Self {
             host: Host { data, handler },
             memory,
-            globals: module.globals().to_vec(),
-            tables: Tables::new(&module),
+            globals,
+            tables,
             fuel,
             registers: Registers::default(),
             calls: Vec::new(),
             paused: None,
+            #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+            apart,
             module,
         })
     }
@@ -211,7 +237,8 @@ impl<T> Instance<T> {
     }
 
     /// As [`Instance::execute`], on a slower run loop that counts what it executes; the counts
-    /// are returned whether the run traps or not. Those of a run that pauses end there.
+    /// are returned whether the run traps or not. Those of a run that pauses end there, and there are
+    /// none of one that [another machine](apart) makes.
     ///
     /// # Errors
     ///
@@ -246,8 +273,7 @@ impl<T> Instance<T> {
         }
         let entries = self.module.entries();
         let &index = entries.get(entry).ok_or(Error::NoEntry { entry })?;
-        let function = index.map(|index| &self.module.functions()[index as usize]);
-        let (expected, returned) = function.map_or((0, 0), |it| (it.params(), it.results()));
+        let (expected, returned) = index.map_or((0, 0), |index| self.module.words_of(index));
         if params.len() != usize::from(expected) {
             return Err(Error::ParamCount {
                 expected,
@@ -260,9 +286,14 @@ impl<T> Instance<T> {
                 given: results.len(),
             });
         }
-        let (Some(index), Some(function)) = (index, function) else {
+        let Some(index) = index else {
             return Ok(Outcome::Ended);
         };
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        if self.apart.is_some() {
+            return self.start_apart(entry, params, results);
+        }
+        let function = &self.module.functions()[index as usize];
         self.registers.start(function.registers());
         self.calls.clear();
         let window = self.registers.window(Position::START, params.len());
@@ -310,6 +341,10 @@ impl<T> Instance<T> {
             });
         }
         self.paused = None;
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        if self.apart.is_some() {
+            return self.resume_apart(returned, results);
+        }
         let window = self.registers.window(pause.window, returned.len());
         for (register, word) in window.iter_mut().zip(returned) {
             *register = word.to_bits();
@@ -326,6 +361,10 @@ impl<T> Instance<T> {
 
     /// How many words the entry function of a paused run returns.
     fn entry_results(&self, pause: &Pause) -> u16 {
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        if let Some(results) = self.results_apart() {
+            return results;
+        }
         // a function that a tail call put in the place of another returns as many
         let first = self.calls.first();
         first.map_or(pause.results, |entry| {
@@ -388,7 +427,7 @@ impl<T> Instance<T> {
         self.fuel = FuelMeter::new(Some(fuel_limit));
     }
 
-    /// The global cells as the last run left them.
+    /// The global cells as the last run left them; none where [another machine](apart) has them.
     pub fn globals(&self) -> &[u32] {
         &self.globals
     }
@@ -439,8 +478,8 @@ impl<T> StoreTr<T> for Instance<T> {
 }
 
 /// A memory without pages. Whoever grows it from there gets a buffer that an ended memory left,
-/// where such are kept.
-fn empty_memory(limit: Pages, config: &InstanceConfig<'_>) -> GlobalMemory {
+/// where such are kept. One that another machine writes has its marks below.
+fn empty_memory(limit: Pages, config: &InstanceConfig<'_>, is_apart: bool) -> GlobalMemory {
     #[cfg(all(feature = "memory-pool", unix))]
     if let Some(lease) = config
         .memory_pool
@@ -448,7 +487,11 @@ fn empty_memory(limit: Pages, config: &InstanceConfig<'_>) -> GlobalMemory {
     {
         return GlobalMemory::pooled(lease, limit);
     }
-    let mut memory = GlobalMemory::new(Pages::new_unchecked(0), limit);
+    let mut memory = match is_apart {
+        #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+        true => GlobalMemory::marked_below(limit),
+        _ => GlobalMemory::new(Pages::new_unchecked(0), limit),
+    };
     if config.is_lasting {
         memory.set_lasting();
     }

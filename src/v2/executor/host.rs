@@ -62,7 +62,8 @@ pub(super) struct Host<T> {
     pub(super) handler: HostHandler<T>,
 }
 
-impl<T> Host<T> {
+/// A host, whatever its data are.
+pub(super) trait Serves {
     /// Calls the host's function `id` of type `signature`: the params are the first words of
     /// `window`, and the results replace them. The module check lets no reference into a
     /// `signature`.
@@ -70,8 +71,19 @@ impl<T> Host<T> {
     /// # Errors
     ///
     /// The handler's own; [`TrapCode::BadSignature`] if it leaves a result of another type.
+    fn call(
+        &mut self,
+        memory: &mut GlobalMemory,
+        fuel: &mut FuelMeter,
+        id: SysFuncIdx,
+        signature: &Signature,
+        window: &mut [u32],
+    ) -> Result<(), TrapCode>;
+}
+
+impl<T> Serves for Host<T> {
     #[inline(never)]
-    pub(super) fn call(
+    fn call(
         &mut self,
         memory: &mut GlobalMemory,
         fuel: &mut FuelMeter,

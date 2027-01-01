@@ -162,6 +162,10 @@ pub(crate) fn pages_cost(pages: u32) -> u32 {
     pages.wrapping_mul(N_BYTES_PER_MEMORY_PAGE) >> MEMORY_BYTES_PER_FUEL_LOG2
 }
 
+/// The most that the near part of a meter holds. A machine beside the interpreter keeps it in a word
+/// that it proves to be below 2^29.
+pub(crate) const MOST_NEAR: u32 = (1 << 29) - 1;
+
 /// The fuel of an instance. Without a limit, or under one of `u64::MAX`, consumption saturates
 /// and no charge fails.
 #[derive(Debug, Clone, Copy)]
@@ -186,7 +190,7 @@ impl FuelMeter {
     }
 
     fn set(&mut self, left: u64) {
-        self.near = left.min(MAX_CHARGE.into()) as u32;
+        self.near = left.min(MOST_NEAR.into()) as u32;
         self.far = left - u64::from(self.near);
     }
 
@@ -219,6 +223,19 @@ impl FuelMeter {
 
     fn full(&self) -> u64 {
         self.limit.unwrap_or(u64::MAX)
+    }
+
+    /// The part that most charges take from.
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(crate) fn near(&self) -> u32 {
+        self.near
+    }
+
+    /// Says what charges past the meter have left of [`Self::near`].
+    #[cfg(all(feature = "proved-interpreter", not(feature = "memory-pool")))]
+    pub(crate) fn set_near(&mut self, near: u32) {
+        debug_assert!(near <= self.near, "a charge gives no fuel");
+        self.near = near;
     }
 
     pub(crate) fn consumed(&self) -> u64 {
