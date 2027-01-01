@@ -389,17 +389,8 @@ fn every_changed_byte_of_a_module_is_refused_or_kept() {
 #[test]
 fn a_changed_byte_of_a_large_module_is_refused_or_kept() {
     let wasm = include_bytes!("../../../../tests/assets/panic-stack-ub.wasm");
-    let module = Module::compile(
-        wasm,
-        crate::v2::Entry::AnyOf(&["main", "deploy"]),
-        1024,
-        N_DEFAULT_MAX_CODE_LEN,
-        &host::linker_of(wasm),
-        Some(EVERY_CHARGE),
-        Source::LeftOut,
-    )
-    .unwrap()
-    .module;
+    let entry = crate::v2::Entry::AnyOf(&["main", "deploy"]);
+    let module = compile_wasm(wasm, entry, &host::linker_of(wasm), Some(EVERY_CHARGE));
     let mut bytes = module.encode();
     let mut random = StdRng::seed_from_u64(1);
     for _ in 0..3000 {

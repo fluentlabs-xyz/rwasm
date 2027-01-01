@@ -14,6 +14,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 
 mod encoding;
 mod records;
+mod registers;
 mod tables;
 
 /// An instruction as the tests write it, with registers by number.
@@ -25,17 +26,19 @@ fn compile(wat: &str) -> Module {
 
 fn compile_with(wat: &str, fuel: Option<FuelConfig>) -> Module {
     let wasm = wat::parse_str(wat).unwrap();
-    Module::compile(
-        &wasm,
-        "main",
-        1024,
-        N_DEFAULT_MAX_CODE_LEN,
-        &host::import_linker(),
-        fuel,
-        Source::LeftOut,
-    )
-    .unwrap()
-    .module
+    compile_wasm(&wasm, "main", &host::import_linker(), fuel)
+}
+
+fn compile_wasm<'a>(
+    wasm: &[u8],
+    entry: impl Into<crate::v2::Entry<'a>>,
+    linker: &ImportLinker,
+    fuel: Option<FuelConfig>,
+) -> Module {
+    let limit = N_DEFAULT_MAX_CODE_LEN;
+    Module::compile(wasm, entry, 1024, limit, linker, fuel, Source::LeftOut)
+        .unwrap()
+        .module
 }
 
 fn small() -> Module {
