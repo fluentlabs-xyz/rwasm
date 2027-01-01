@@ -100,12 +100,17 @@ impl Walk {
     fn over(&mut self, name: &str, compile: impl Fn(Option<FuelConfig>) -> Module) {
         for fuel in [None, Some(EVERY_CHARGE)] {
             let module = compile(fuel);
+            let charges = if fuel.is_some() {
+                "with every charge"
+            } else {
+                "without fuel"
+            };
             for (index, function) in module.functions().iter().enumerate() {
                 let code = module.code(function);
                 for (pc, reg) in unset_reads(&module, function, code, &mut self.opcodes) {
                     let instruction = code[pc].numbered();
                     self.unset.push(format!(
-                        "{name}: function {index} reads r{reg} at {pc}, {instruction:?}"
+                        "{name}, {charges}: function {index} reads r{reg} at {pc}, {instruction:?}"
                     ));
                 }
             }
@@ -114,9 +119,10 @@ impl Walk {
 }
 
 /// Entries of the operand stack of each kind that the compiler has, in each width: the locals 0, an
-/// i32, and 1, an i64, constants, and what an instruction computed.
-const KEPT: [(&str, &str); 6] = [
+/// i32, and 1, an i64, the low half of an i64 local, constants, and what an instruction computed.
+const KEPT: [(&str, &str); 7] = [
     ("i32", "local.get 0"),
+    ("i32", "local.get 1 i32.wrap_i64"),
     ("i32", "i32.const 70000"),
     ("i32", "local.get 0 i32.const 1 i32.add"),
     ("i64", "local.get 1"),
@@ -242,8 +248,9 @@ fn compiled_code_reads_no_register_that_nothing_wrote() {
         walk.over(&case.name, |fuel| compile_with(&case.wat, fuel));
     }
     for seed in 0..300 {
-        for program in [generate(seed), generate_with_host(seed)] {
-            walk.over(&format!("seed {seed}"), |fuel| {
+        let (alone, hosted) = (generate(seed), generate_with_host(seed));
+        for (of, program) in [("generate", alone), ("generate_with_host", hosted)] {
+            walk.over(&format!("{of}({seed})"), |fuel| {
                 compile_with(&program.wat, fuel)
             });
         }

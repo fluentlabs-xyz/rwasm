@@ -70,7 +70,7 @@ pub(super) const ENTRY_COST: u32 = FuelCosts::BASE;
 
 /// The fuel of a call's params: one for each of their registers.
 pub(super) fn params_cost(signature: &Signature) -> u32 {
-    // the module check bounds the params of a signature by `MAX_REGISTERS`
+    // the module check bounds the params of a signature by `MAX_STACK_SLOTS`
     FuelCosts::fuel_for_locals(signature.param_words() as u32)
 }
 
